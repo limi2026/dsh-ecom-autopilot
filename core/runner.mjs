@@ -4280,9 +4280,10 @@ export function createTaskRunner({ store, service, selectorsStore, getDshCtx = (
       appendLog(task.taskId, `[${i + 1}/${targets.length}] 正在上架「${m.title}」(${m.douyinProductId})`, 1);
       const authShot = makeAuthScreenshotTarget(task.taskId);
       const proofShot = makeProofScreenshotTarget(task.taskId, 'relist');
-      const res = await runEgoScript('douyin-relist.mjs', {
+      const relistExec = resolveExec({ platform: DEFAULT_PLATFORM, contentType: 'card', action: 'relist' });
+      const res = await runEgoScript(relistExec.script, {
         taskSpaceName: selectors.taskSpaceName || 'ecom-autopilot',
-        selectors: selectors.douyin,
+        selectors: selectors[relistExec.selectors] || {},
         douyinProductId: m.douyinProductId,
         ...authShot,
         ...proofShot,
@@ -4304,7 +4305,7 @@ export function createTaskRunner({ store, service, selectorsStore, getDshCtx = (
           runnerMode: 'agent_fallback',
           error: res.reason,
           fallbackContext: {
-            site: 'douyin',
+            site: relistExec.site,
             code: res.code,
             stage: res.stage,
             reason: res.reason,
