@@ -226,6 +226,18 @@ export function createHttpHandler({ store, service, runner = null, selectorsStor
         return;
       }
 
+      // Platform packs（S5）：已装平台清单 + 装/卸开关（只切启用位，store 数据原样保留）
+      if (method === 'GET' && route === '/platforms') {
+        sendJson(res, 200, { ok: true, data: service.listPlatforms() });
+        return;
+      }
+      if (method === 'POST' && route.startsWith('/platforms/')) {
+        const id = decodeURIComponent(route.slice('/platforms/'.length));
+        const body = await readJson(req);
+        sendJson(res, 200, { ok: true, data: service.updatePlatform({ id, enabled: body.enabled }) });
+        return;
+      }
+
       // Resolve context chips for global Command Bot (⌘K)
       if (method === 'POST' && route === '/bot-context') {
         const body = await readJson(req);

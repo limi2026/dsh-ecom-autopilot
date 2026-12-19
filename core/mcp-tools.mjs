@@ -50,7 +50,8 @@ import {
   resolveRaceComboMeta,
   variantAxisLabel,
 } from './gpm-loop.mjs';
-import { getPlatform, isPlatformEnabled, listEnabledPlatforms } from './platforms/registry.mjs';
+import { ensurePlatformState, getPlatform, isPlatformEnabled, listEnabledPlatforms, listPlatforms as listPlatformPacks } from './platforms/registry.mjs';
+import { scopeStateByPlatforms } from './platforms/visibility.mjs';
 import {
   GuardError,
   assertDailyQuota,
@@ -639,7 +640,10 @@ export function createService(store, options = {}) {
 
   // ── 3. list_viral_refs ─────────────────────────────────────────────────────
   function listViralRefs({ sortBy = 'hasOrder' } = {}) {
-    const state = store.read();
+    return buildViralRefs(store.read(), { sortBy });
+  }
+
+  function buildViralRefs(state, { sortBy = 'hasOrder' } = {}) {
     const items = [...state.viralRefs];
     if (sortBy === 'hasOrder') {
       items.sort((a, b) => Number(b.hasOrder) - Number(a.hasOrder) || String(b.updatedAt).localeCompare(String(a.updatedAt)));
@@ -651,7 +655,11 @@ export function createService(store, options = {}) {
 
   // ── 4. get_race_metrics ────────────────────────────────────────────────────
   function getRaceMetrics({ onlyZeroExposure = false } = {}) {
-    const state = store.read();
+    return buildRaceInfo(store.read(), { onlyZeroExposure });
+  }
+
+  // 赛马读模型：接受已按平台裁剪的 state 视图，保证 getFullState 的隐藏口径与列表一致。
+  function buildRaceInfo(state, { onlyZeroExposure = false } = {}) {
     const cleanDays = Number(state.quota.cleanDays || 7);
     const mainCardCodes = getMainCardCodes(state);
     const gpmBaseline = computeAccountGpmBaseline(state.raceMetrics);
@@ -4599,16 +4607,18 @@ export function createService(store, options = {}) {
     if (thumbSynced || pubSynced || sceneStatsSynced) {
       store.persist();
     }
-    const raceInfo = getRaceMetrics();
+    // 卸载语义（S5）：停用平台的数据从读模型里完全隐藏（不做灰色只读历史），store.json 原样保留，装回即恢复。
+    const scoped = scopeStateByPlatforms(state);
+    const raceInfo = buildRaceInfo(scoped);
     return {
-      baseProfiles: state.baseProfiles,
-      graphicNotes: ensureGraphicNotes(state),
-      shortVideos: ensureShortVideos(state),
-      copyPacks: ensureCopyPacks(state),
+      baseProfiles: scoped.baseProfiles,
+      graphicNotes: ensureGraphicNotes(scoped),
+      shortVideos: ensureShortVideos(scoped),
+      copyPacks: ensureCopyPacks(scoped),
       sceneLibrary: listSceneLibrary(),
       mediaAssets: listMediaAssets(state),
-      viralRefs: listViralRefs({ sortBy: 'hasOrder' }).items,
-      queue: state.queue,
+      viralRefs: buildViralRefs(scoped, { sortBy: 'hasOrder' }).items,
+      queue: scoped.queue,
       // 已装平台读模型：前端只渲染这个列表里的平台入口（未启用即不出现）。
       platforms: listEnabledPlatforms(state).map((p) => ({
         id: p.id,
@@ -4632,11 +4642,37 @@ export function createService(store, options = {}) {
       modelConfig: normalizeModelConfig(state.modelConfig),
       uiConfig: normalizeUiConfig(state.uiConfig),
       autopilot: normalizeAutopilotState(state.autopilot),
-      funnel: computeFunnel(state),
-      dailyPlan: buildDailyPlan(state),
+      funnel: computeFunnel(scoped),
+      dailyPlan: buildDailyPlan(scoped),
       importedSeedImages: state.importedSeedImages || [],
       updatedAt: state.updatedAt,
     };
+  }
+
+  // 平台装/卸开关（S5）：只切启用位，不删数据；停用即隐藏，装回即恢复。
+  function updatePlatform({ id, enabled } = {}) {
+    const pack = getPlatform(id);
+    if (!pack) throw new GuardError('PLATFORM_NOT_INSTALLED', `未安装平台包：${id}`);
+    const nextEnabled = Boolean(enabled);
+    return store.mutate((state) => {
+      ensurePlatformState(state);
+      state.platforms[pack.id] = { ...(state.platforms[pack.id] || {}), enabled: nextEnabled };
+      return { id: pack.id, label: pack.label, enabled: nextEnabled, platforms: listPlatformRows(state) };
+    });
+  }
+
+  function listPlatformRows(state) {
+    return listPlatformPacks().map((p) => ({
+      id: p.id,
+      label: p.label,
+      channel: p.channel,
+      enabled: isPlatformEnabled(state, p.id),
+      capabilities: Object.keys(p.capabilities || {}),
+    }));
+  }
+
+  function listPlatforms() {
+    return listPlatformRows(store.read());
   }
 
   function updateSiteSelectors({ site, patch } = {}) {
@@ -4746,5 +4782,7 @@ export function createService(store, options = {}) {
     attachTaskSession,
     getTask,
     getFullState,
+    listPlatforms,
+    updatePlatform,
   };
 }
