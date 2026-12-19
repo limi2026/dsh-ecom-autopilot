@@ -17,7 +17,7 @@
   "capabilities": {
     "note.publish": {
       "script": "xhs-note-publish.mjs",
-      "skill": "publish-note-xhs",
+      "skill": "publish-note",
       "selectors": "xhsArk",
       "site": "xhsArkNote",
       "publishUrl": "https://ark.xiaohongshu.com/app-note/publisher?source=noteCreation-CreateCard"

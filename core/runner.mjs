@@ -43,13 +43,20 @@ import {
   resolveSellingPoints,
 } from './drafting.mjs';
 import { getAdapter } from './adapters/index.mjs';
-import { findScriptFile } from './platforms/registry.mjs';
+import { findScriptFile, resolve as resolvePlatformCapability } from './platforms/registry.mjs';
 import { sanitizeBannedWords } from './guards.mjs';
 import { buildComboKey, normalizeVariantAxis, resolveRaceComboMeta, variantAxisLabel } from './gpm-loop.mjs';
 import { normalizeAudienceTags, normalizeImageEditMode, normalizeNoteType, nowIso, resolveImageSetMedia } from './models.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const SCRIPTS_DIR = path.resolve(__dirname, '..', 'scripts');
+const DEFAULT_PLATFORM = 'douyin';
+
+// 平台能力查表：平台包未声明该能力时回落默认平台，保持既有「非小红书即抖店」行为逐字段等价。
+function resolveExec({ platform, contentType, action }) {
+  return resolvePlatformCapability({ platform, contentType, action })
+    || resolvePlatformCapability({ platform: DEFAULT_PLATFORM, contentType, action });
+}
 
 export function findEgoBrowserCli() {
   const home = os.homedir();
@@ -4440,6 +4447,7 @@ export function createTaskRunner({ store, service, selectorsStore, getDshCtx = (
 
       if (cType === 'note') {
         const publishPlatform = String(task.contextRefs?.publishPlatform || 'douyin').toLowerCase();
+        const notePubExec = resolveExec({ platform: publishPlatform, contentType: 'note', action: 'publish' });
         const isXhsPub = publishPlatform === 'xhs';
         const note = (state.graphicNotes || []).find((n) => n.id === qItem.noteId);
         const noteType = normalizeNoteType(note?.noteType || qItem.noteType, 'cart');
@@ -4464,12 +4472,11 @@ export function createTaskRunner({ store, service, selectorsStore, getDshCtx = (
         const safeCartTitle = String(profile?.shortTitle || profile?.title || note?.title || qItem.title || '')
           .replace(/[\r\n\s]+/g, '')
           .slice(0, 10);
-        const pubScript = isXhsPub ? 'xhs-note-publish.mjs' : adapter.executors.publish;
-        const res = await runEgoScript(pubScript, {
+        const res = await runEgoScript(notePubExec.script, {
           _taskId: task.taskId,
           taskSpaceName: selectors.taskSpaceName || 'ecom-autopilot',
-          selectors: isXhsPub ? (selectors.xhsArk || {}) : selectors.douyinNote,
-          ...(isXhsPub ? { publisherUrl: 'https://ark.xiaohongshu.com/app-note/publisher?source=noteCreation-CreateCard' } : {}),
+          selectors: selectors[notePubExec.selectors] || {},
+          ...(notePubExec.publishUrl ? { publisherUrl: notePubExec.publishUrl } : {}),
           noteId: note?.id || qItem.noteId || '',
           noteType,
           mountProductId,
@@ -4497,9 +4504,9 @@ export function createTaskRunner({ store, service, selectorsStore, getDshCtx = (
             updateTaskState(task.taskId, {
               authPrompt: buildAuthPrompt(
                 res,
-                isXhsPub
-                  ? 'https://ark.xiaohongshu.com/app-note/publisher?source=noteCreation-CreateCard'
-                  : (selectors.douyinNote?.creationUrl || 'https://fxg.jinritemai.com/login/common'),
+                notePubExec.publishUrl
+                  || selectors.douyinNote?.creationUrl
+                  || 'https://fxg.jinritemai.com/login/common',
               ),
               elapsedMs: Date.now() - started,
             });
@@ -4515,13 +4522,13 @@ export function createTaskRunner({ store, service, selectorsStore, getDshCtx = (
             runnerMode: 'agent_fallback',
             error: res.reason,
             fallbackContext: {
-              site: isXhsPub ? 'xhsArkNote' : 'douyinNote',
+              site: notePubExec.site,
               contentType: 'note',
-              skillName: adapter.skills.publish,
+              skillName: notePubExec.skill,
               code: res.code,
               stage: res.stage,
               reason: res.reason,
-              url: res.url || (isXhsPub ? 'https://ark.xiaohongshu.com/app-note/publisher?source=noteCreation-CreateCard' : ''),
+              url: res.url || notePubExec.publishUrl || '',
               snapshot: res.snapshot || '',
               queueId: qid,
               noteId: note?.id || qItem.noteId || '',
