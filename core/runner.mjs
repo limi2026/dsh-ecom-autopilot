@@ -4488,6 +4488,9 @@ export function createTaskRunner({ store, service, selectorsStore, getDshCtx = (
           noteId: note?.id || qItem.noteId || '',
           noteType,
           mountProductId,
+          // 挂车搜索用：小红书取千帆店铺商品 ID（精确命中），抖店沿用抖店商品 ID；完整标题兜底，禁用截断短标题
+          productId: String((isXhsPub ? (profile?.xhsProductId || note?.xhsProductId || '') : mountProductId) || '').trim(),
+          productTitle: String(profile?.title || '').trim(),
           title: note?.title || qItem.title,
           cartTitle: safeCartTitle,
           productShortTitle: profile?.shortTitle || '',
