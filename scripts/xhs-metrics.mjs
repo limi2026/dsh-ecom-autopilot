@@ -1,0 +1,224 @@
+// Deterministic Ego (Lite) Script-First XHR/Fetch scraper for Xiaohongshu Creator + Ark (千帆).
+// Fetches published note analytics (exposure, views/clicks, likes, saves, comments) from
+// creator.xiaohongshu.com and optionally enriches commerce orders/GMV from ark.xiaohongshu.com.
+// Never uses Network.getCookies; strictly uses same-origin fetch(..., { credentials: 'include' }).
+
+const CREATOR_HOME = 'https://creator.xiaohongshu.com/statistics/data-analysis';
+const ARK_HOME = 'https://ark.xiaohongshu.com';
+
+async function main() {
+  const spaceName = (CONFIG && CONFIG.taskSpaceName) || 'ecom-autopilot';
+  const task = await acquireTaskSpace(spaceName);
+
+  emitLog(1, '正在连接小红书创作者服务平台抓取已发布笔记数据…');
+  const page = await getOrOpenDomainPage(task, 'creator.xiaohongshu.com', CREATOR_HOME);
+  try {
+    const curUrl = await page.url();
+    if (!curUrl || !curUrl.includes('creator.xiaohongshu.com') || curUrl.includes('/login')) {
+      await page.goto(CREATOR_HOME, { timeout: 30000 });
+    }
+  } catch {}
+  await new Promise((r) => setTimeout(r, 2000));
+
+  const loginCheck = await page.evaluate(() => {
+    const u = String(location.href || '');
+    const txt = String(document.body?.innerText || '').slice(0, 1200);
+    const isLogin = u.includes('/login')
+      || /扫码登录|短信登录|手机号登录|登录小红书创作/.test(txt);
+    return { url: u, isLogin };
+  });
+
+  if (loginCheck && loginCheck.isLogin) {
+    let authScreenshot = '';
+    try {
+      if (CONFIG && CONFIG.authScreenshotPath) {
+        await page.screenshot({ path: CONFIG.authScreenshotPath });
+        authScreenshot = CONFIG.authScreenshotFilename || '';
+      }
+    } catch {}
+    emitResult({
+      ok: false,
+      code: 'WAITING_AUTH',
+      stage: 'xhs_creator_login',
+      url: loginCheck.url || CREATOR_HOME,
+      reason: '小红书创作者服务平台未登录或登录已失效，请在 Ego (Lite) 扫码登录后继续',
+      authScreenshot,
+    });
+    return;
+  }
+
+  // 1. Same-origin XHR fetch against Creator Data Analysis & Posted Notes APIs
+  const creatorData = await page.evaluate(async () => {
+    const out = { records: [], sources: [], errors: [] };
+    const toNum = (v) => {
+      if (typeof v === 'number' && Number.isFinite(v)) return v;
+      const s = String(v ?? '').replace(/,/g, '').trim();
+      if (!s) return 0;
+      const m = s.match(/^([0-9.]+)\s*(万|w|W)$/);
+      if (m) return Math.round(Number(m[1]) * 10000);
+      const n = Number(s.replace(/[^0-9.-]/g, ''));
+      return Number.isFinite(n) ? n : 0;
+    };
+
+    const byId = new Map();
+    const upsert = (raw) => {
+      const id = String(raw.id || raw.note_id || raw.noteId || '').trim();
+      const title = String(raw.title || raw.display_title || raw.note_title || '').trim();
+      if (!id && !title) return;
+      const key = id || `t:${title.slice(0, 32)}`;
+      const prev = byId.get(key) || {
+        contentType: 'note',
+        platform: 'xhs',
+        xhsNoteId: id,
+        douyinNoteId: id,
+        title,
+        exposure: 0,
+        clicks: 0,
+        likes: 0,
+        saves: 0,
+        comments: 0,
+        orders: 0,
+        gmv: 0,
+        publishedAt: '',
+      };
+      const imp = toNum(raw.imp_count ?? raw.impression ?? raw.exposure ?? raw.expose_count);
+      const read = toNum(raw.read_count ?? raw.view_count ?? raw.views ?? raw.click_count);
+      const likes = toNum(raw.like_count ?? raw.likes);
+      const favs = toNum(raw.fav_count ?? raw.collect_count ?? raw.collected_count ?? raw.saves);
+      const comments = toNum(raw.comment_count ?? raw.comments);
+      const orders = toNum(raw.order_count ?? raw.orders ?? raw.pay_order_cnt);
+      const gmv = toNum(raw.gmv ?? raw.pay_gmv ?? raw.order_amount);
+      byId.set(key, {
+        ...prev,
+        xhsNoteId: id || prev.xhsNoteId,
+        douyinNoteId: id || prev.douyinNoteId,
+        title: title || prev.title,
+        exposure: Math.max(prev.exposure, imp || read),
+        clicks: Math.max(prev.clicks, read),
+        likes: Math.max(prev.likes, likes),
+        saves: Math.max(prev.saves, favs),
+        comments: Math.max(prev.comments, comments),
+        orders: Math.max(prev.orders, orders),
+        gmv: Math.max(prev.gmv, gmv),
+        publishedAt: String(raw.post_time || raw.time || raw.create_time || prev.publishedAt || ''),
+      });
+    };
+
+    const endpoints = [
+      '/api/galaxy/creator/datacenter/note/analyze/list?page_num=1&page_size=50&sort_by=time&sort_order=desc&type=0',
+      '/api/galaxy/creator/note/user/posted?tab=0&page=0',
+    ];
+
+    for (const ep of endpoints) {
+      try {
+        const resp = await fetch(ep, { credentials: 'include' });
+        if (!resp.ok) {
+          out.errors.push(`${ep}: HTTP ${resp.status}`);
+          continue;
+        }
+        const json = await resp.json();
+        const data = json?.data || {};
+        const list = Array.isArray(data.note_infos) ? data.note_infos
+          : (Array.isArray(data.notes) ? data.notes
+            : (Array.isArray(data.list) ? data.list : []));
+        if (list.length > 0) {
+          out.sources.push(`${ep}(${list.length})`);
+          for (const item of list) upsert(item);
+        }
+      } catch (e) {
+        out.errors.push(`${ep}: ${String(e && e.message || e)}`);
+      }
+    }
+
+    // Fallback: parse visible note rows from DOM if APIs returned empty
+    if (byId.size === 0) {
+      const rows = Array.from(document.querySelectorAll('tr, [class*="note-item"], [class*="note-card"]'));
+      for (const row of rows) {
+        const text = String(row.innerText || '').trim();
+        if (!text || text.length < 4) continue;
+        const lines = text.split('\n').map((s) => s.trim()).filter(Boolean);
+        const title = lines.find((l) => l.length >= 4 && !/^\d+(\.\d+)?[万wW%]?$/.test(l)) || '';
+        const nums = lines.filter((l) => /^\d+(?:[.,]\d+)?[万wW]?$/.test(l)).map(toNum);
+        if (title && nums.length >= 1) {
+          upsert({ title, imp_count: nums[0] || 0, read_count: nums[1] || nums[0] || 0, like_count: nums[2] || 0 });
+        }
+      }
+      if (byId.size > 0) out.sources.push(`dom(${byId.size})`);
+    }
+
+    out.records = Array.from(byId.values());
+    return out;
+  });
+
+  emitLog(2, `创作者后台已拉取 ${creatorData.records.length} 条小红书笔记数据`);
+
+  // 2. Passive enrichment from Xiaohongshu Ark (千帆) if user has an open/logged-in session
+  let arkEnriched = false;
+  if (CONFIG && CONFIG.enableArkEnrich !== false) {
+    try {
+      const pages = await task.pages();
+      let arkPage = null;
+      for (const info of pages || []) {
+        const p = task.page(info.label);
+        const u = await p.url().catch(() => '');
+        if (u && u.includes('ark.xiaohongshu.com') && !u.includes('/login')) {
+          arkPage = p;
+          break;
+        }
+      }
+      if (arkPage) {
+        const arkRes = await arkPage.evaluate(async () => {
+          const items = [];
+          const endpoints = [
+            '/api/edith/data/note/list?page_no=1&page_size=50',
+            '/api/ark/data/content/note/list?page_no=1&page_size=50',
+          ];
+          for (const ep of endpoints) {
+            try {
+              const r = await fetch(ep, { credentials: 'include' });
+              if (!r.ok) continue;
+              const j = await r.json();
+              const list = j?.data?.list || j?.data?.notes || j?.data?.items || [];
+              if (Array.isArray(list) && list.length > 0) {
+                for (const it of list) items.push(it);
+                break;
+              }
+            } catch {}
+          }
+          return items;
+        });
+        if (Array.isArray(arkRes) && arkRes.length > 0) {
+          arkEnriched = true;
+          const byId = new Map(creatorData.records.map((r) => [r.xhsNoteId, r]));
+          for (const a of arkRes) {
+            const nid = String(a.note_id || a.noteId || a.id || '').trim();
+            const hit = nid ? byId.get(nid) : null;
+            if (hit) {
+              hit.orders = Math.max(hit.orders || 0, Number(a.pay_order_cnt || a.order_count || a.orders || 0) || 0);
+              hit.gmv = Math.max(hit.gmv || 0, Number(a.pay_gmv || a.gmv || a.order_amount || 0) || 0);
+              hit.clicks = Math.max(hit.clicks || 0, Number(a.goods_click_cnt || a.product_clicks || 0) || 0);
+            }
+          }
+          emitLog(2, `已同步千帆后台 ${arkRes.length} 条挂车成交数据`);
+        }
+      }
+    } catch {}
+  }
+
+  emitResult({
+    ok: true,
+    platform: 'xhs',
+    arkEnriched,
+    sources: creatorData.sources,
+    records: creatorData.records,
+  });
+}
+
+main().catch((err) => {
+  emitResult({
+    ok: false,
+    code: 'SCRIPT_ERROR',
+    stage: 'xhs_metrics_main',
+    reason: String(err && err.message ? err.message : err),
+  });
+});

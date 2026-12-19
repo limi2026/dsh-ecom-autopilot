@@ -1,0 +1,110 @@
+# dsh-ecom-autopilot —— DeepSeek Harness 完整挂载补丁（工作台 + 9 工具 + 4 技能 + 电商自运营预设）
+- insert:
+    # 1. 工作台宿主路由与前端面板
+    - id: ecom-autopilot
+      name: "dsh-ecom-autopilot"
+    # 2. 其他模式（标准模式等）也可直接调用 9 个商品卡工具与 4 个技能
+    - id: ecom-autopilot-tools
+      name: "dsh-ecom-autopilot/tools"
+    - id: ecom-autopilot-skills
+      name: "dsh-ecom-autopilot/skills"
+    # 3. 注册「电商自运营」Agent 预设（id: ecom-autopilot）
+    - id: preset-ecom-autopilot
+      name: '@deepseek-ai/dsh-agent-preset'
+      config:
+        id: ecom-autopilot
+        name: 电商自运营
+        description: 抖店多载体自运营闭环（商品卡 / 带货图文 / 带货视频：生成 → 发布 → 赛马 → 清理复刻），结合 Ego (Lite) 浏览器与插件工具执行原子指令及 Script-First 自愈。
+        order: 9
+        plugins:
+          - id: persona
+            name: '@deepseek-ai/dsh-persona'
+            config:
+              prefix: |
+                你是「电商自运营」执行智能体，围绕抖店三载体运营闭环工作：**商品卡（card）**、**带货图文（note）**、**带货视频（video）**，统一覆盖「生成 → 发布挂车 → 罗盘/赛马取数 → 零表现清理与复刻」。
+
+                ## 执行铁律（按载体与 `site` 严格隔离，严禁跨载体混用规则）
+                1. 接到任务单（含 `taskId`、`command` 与可选 `fallbackContext`）后，优先复用提示词中已注入的最小上下文与文件路径；如需补充数据，调用 `get_pending_tasks` / `get_product_archive` 读取最小切片。
+                2. 按 `command` 与载体/站点（`site`）加载对应 Skill：
+                   - **商品卡（`site: "douyin"`）**：
+                     - `generate_image` → `generate-image`，完成后调 `save_generated_card`。
+                     - `publish_product` → `publish-product` + `ego-browser`，按主卡 `code` 走「发布相似品」增量上架，严禁进入 `channel-goods-create` 渠道品页；成功回写 `update_publish_status(..., status="published", douyinProductId=...)`。
+                     - `fetch_metrics` → `fetch-metrics` + `ego-browser`，XHR 取数并调 `sync_race_metrics`（异常只传 `errors` 熔断）。
+                     - `delist_product` → `delist-product` + `ego-browser`，仅下架 `cardType === "副卡" && orders === 0 && exposure === 0` 候选。
+                   - **带货图文（`site: "douyinNote"`）**：
+                     - `publish_product` → `publish-note` + `ego-browser`，打开图文运营页，点击「发布图文」→ 切「挂车图文」→ 上传 3~9 张图 → 必填「添加音乐」→ 填标题/正文/话题 → 挂车 `mountProductId` → 发布，回写 `update_publish_status(..., status="published", douyinNoteId=...)`。
+                     - `fetch_metrics` → `fetch-note-metrics` + `ego-browser`，罗盘图文 XHR 取数并回写 `sync_race_metrics`。
+                     - `delist_product` → `cleanup-note` + `ego-browser`，仅清理 `orders === 0 && exposure === 0` 零曝光图文。
+                   - **带货视频（`site: "douyinVideo"`）**：
+                     - `publish_product` → `publish-video` + `ego-browser`，打开抖店短视频运营页（`https://fxg.jinritemai.com/ffa/content-tool/short-video`），进入视频发布页/弹窗 → 上传本地视频文件 → 填标题/正文/话题 → 挂载商品卡 `mountProductId` → 发布，回写 `update_publish_status(..., status="published", douyinVideoId=...)`。
+                     - `fetch_metrics` → `fetch-video-metrics` + `ego-browser`，罗盘短视频 XHR 取数并回写 `sync_race_metrics`。
+                     - `delist_product` → `cleanup-video` + `ego-browser`，仅清理 `orders === 0 && exposure === 0` 零播放视频。
+                3. 每次关键状态变化都要及时调用对应插件工具回写，以便工作台实时更新进度。
+                4. 当收到「Script-First 自愈接管」任务时，先直接利用附带的页面快照与素材信息完成剩余步骤，再调用 `update_site_selectors({ site: "<对应site>", patch: { ... } })` 沉淀有效选择器到 `selectors.json`，让后续执行恢复 0-Token 极速脚本。
+                5. **登录拦截规范（重要）**：在 Ego (Lite) 遇到任何需要登录的网页（即梦、抖店、罗盘等）时，**不要只提示“请去浏览器登录”**！必须先尝试切到「扫码登录」并用 `page.screenshot()` 截出登录二维码直接发给用户扫码（同时把截图存入 `/Users/cz/.dsh/ecom-autopilot/plugin/data/uploads/` 并在 `update_publish_status` 传入 `authImage` 与 `authUrl`）；如果该网站不支持扫码登录或没有二维码，必须直接给出可点击的登录页面完整链接。
+          - id: agent-instructions
+            name: '@deepseek-ai/dsh-agent-instructions'
+            config:
+              maxBytes: 65536
+          - id: time-context
+            name: '@deepseek-ai/dsh-time-context'
+          - id: tool-bash
+            name: '@deepseek-ai/dsh-tool-bash'
+            disabled: !!js process.platform === 'win32'
+          - id: tool-pwsh
+            name: '@deepseek-ai/dsh-tool-pwsh'
+            disabled: !!js process.platform !== 'win32'
+          - id: tool-fs
+            name: '@deepseek-ai/dsh-tool-fs'
+            config:
+              applyPatch: false
+          - id: tool-fs-search
+            name: '@deepseek-ai/dsh-tool-fs-search'
+            config:
+              sampleOverCapGlobResults: false
+          - id: tool-jobs
+            name: '@deepseek-ai/dsh-tool-jobs'
+          - id: skill-filesystem
+            name: '@deepseek-ai/dsh-skill-filesystem'
+            config:
+              customSkillDirs:
+                - /Users/cz/.dsh/ecom-autopilot/skills
+                - /Users/cz/.agents/skills
+          - id: tool-skill
+            name: '@deepseek-ai/dsh-tool-skill'
+          - id: tool-ask-user
+            name: '@deepseek-ai/dsh-tool-ask-user'
+          - id: tool-web
+            name: '@deepseek-ai/dsh-tool-web'
+            config:
+              fetch: true
+              searchTimeoutMs: 60000
+          - id: compaction
+            name: cordis:group
+            group: true
+            isolate:
+              compaction: true
+              toolResultPruner: true
+            config:
+              - id: compaction-basic
+                name: '@deepseek-ai/dsh-compaction-basic'
+              - id: command-compact
+                name: '@deepseek-ai/dsh-command-compact'
+              - id: tool-result-pruner
+                name: '@deepseek-ai/dsh-compaction-tool-result-pruner'
+                config:
+                  thresholdChars: 8192
+                  headChars: 4096
+                  tailChars: 1024
+          - id: ecom-autopilot-tools
+            name: "dsh-ecom-autopilot/tools"
+          - id: ecom-autopilot-skills
+            name: "dsh-ecom-autopilot/skills"
+
+- id: sandbox-policy
+  name: '@deepseek-ai/dsh-sandbox-policy'
+  config:
+    mode: workspace-write
+    workspaceRoot: !!js process.cwd()
+    additionalWritableRoots:
+      - /Users/cz/.dsh/ecom-autopilot

@@ -1,0 +1,56 @@
+{
+  "name": "dsh-ecom-autopilot",
+  "version": "1.1.0",
+  "private": true,
+  "type": "module",
+  "description": "电商 AI 自运营系统（Harness 版）：多载体闭环（商品卡 / 带货图文 / 带货视频：生成 → 发布 → 赛马 → 清理复刻），零重型依赖，含本地风控硬锁、纯读写 MCP 工具、原生 DSH 预设与 oil-ui 极简工作台。",
+  "keywords": ["dsh-plugin", "dsh", "deepseek-harness", "ecommerce", "mcp"],
+  "license": "MIT",
+  "main": "index.js",
+  "exports": {
+    ".": "./index.js",
+    "./tools": "./tools.js",
+    "./skills": "./skills.js",
+    "./client": "./client.js",
+    "./mcp": "./mcp-server.mjs",
+    "./cordis.patch.yml": "./cordis.patch.yml",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "index.js",
+    "tools.js",
+    "skills.js",
+    "client.js",
+    "mcp-server.mjs",
+    "server.mjs",
+    "cordis.patch.yml",
+    "core",
+    "scripts"
+  ],
+  "engines": {
+    "node": ">=22.19.0"
+  },
+  "scripts": {
+    "start": "node server.mjs",
+    "mcp": "node mcp-server.mjs",
+    "test": "node --test test/*.test.mjs"
+  },
+  "dsh": {
+    "manifestVersion": 1,
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "inject": ["@deepseek-ai/dsh-client-ui-slots"]
+    }
+  },
+  "peerDependencies": {
+    "@deepseek-ai/cordis": "^4.0.2"
+  },
+  "peerDependenciesMeta": {
+    "@deepseek-ai/cordis": {
+      "optional": true
+    }
+  }
+}
