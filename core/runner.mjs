@@ -4849,6 +4849,8 @@ export function createTaskRunner({ store, service, selectorsStore, getDshCtx = (
       return;
     }
 
+    const detailErrors = Array.isArray(res.errors) ? res.errors : [];
+    for (const line of detailErrors.slice(0, 8)) appendLog(task.taskId, `⚠ 跳过：${line}`, 2);
     const imported = service.importShopProducts({
       taskId: task.taskId,
       products: res.products || [],
@@ -5051,6 +5053,18 @@ export function createTaskRunner({ store, service, selectorsStore, getDshCtx = (
       }
 
       const xhsRecords = Array.isArray(xhsRes.records) ? xhsRes.records : [];
+      // 空结果语义（S10）：区分「账号确实没笔记」与「接口全挂」，后者不得静默 ok。
+      const noteCountHint = String(xhsRes.noteCountHint || '');
+      if (noteCountHint === 'api_failed') {
+        updateTaskState(task.taskId, { error: '小红书笔记数据接口全部未命中，本次未覆盖历史数据' });
+        appendLog(
+          task.taskId,
+          `⚠ 小红书笔记数据接口未命中：${(xhsRes.noteErrors || []).join('；') || '无可用返回'}（历史数据保持原样）`,
+          2,
+        );
+      } else if (noteCountHint === 'account_empty') {
+        appendLog(task.taskId, '创作者后台确认：该账号暂未发布笔记（健康空结果，非接口故障）', 3);
+      }
       const claimed = claimPublishedXhsNotes(xhsRecords);
       const syncOut = service.syncRaceMetrics({
         taskId: task.taskId,

@@ -49,7 +49,7 @@ async function main() {
 
   // 1. Same-origin XHR fetch against Creator Data Analysis & Posted Notes APIs
   const creatorData = await page.evaluate(async () => {
-    const out = { records: [], sources: [], errors: [] };
+    const out = { records: [], sources: [], errors: [], okEndpoints: [] };
     const toNum = (v) => {
       if (typeof v === 'number' && Number.isFinite(v)) return v;
       const s = String(v ?? '').replace(/,/g, '').trim();
@@ -117,6 +117,8 @@ async function main() {
           continue;
         }
         const json = await resp.json();
+        // 200 但空列表 = 账号真的没笔记（健康空结果），必须与接口失败区分开
+        out.okEndpoints.push(ep);
         const data = json?.data || {};
         const list = Array.isArray(data.note_infos) ? data.note_infos
           : (Array.isArray(data.notes) ? data.notes
@@ -147,10 +149,25 @@ async function main() {
     }
 
     out.records = Array.from(byId.values());
+    out.apiOk = {
+      analyze: out.okEndpoints.some((s) => s.includes('analyze/list')),
+      posted: out.okEndpoints.some((s) => s.includes('user/posted')),
+    };
     return out;
   });
 
   emitLog(2, `创作者后台已拉取 ${creatorData.records.length} 条小红书笔记数据`);
+
+  // 空结果必须区分「账号真的没发过笔记」与「接口失败」：前者健康空结果，后者要让上层看见。
+  const errorText = (creatorData.errors || []).join('；');
+  const emptyCountHint = creatorData.records.length > 0
+    ? 'ok'
+    : (creatorData.apiOk && creatorData.apiOk.posted ? 'account_empty' : 'api_failed');
+  if (emptyCountHint === 'account_empty') {
+    emitLog(3, '创作者后台确认该账号暂未发布任何笔记（接口返回空列表，属健康空结果）');
+  } else if (emptyCountHint === 'api_failed') {
+    emitLog(3, `笔记数据接口全部未命中，无法判定账号是否有笔记：${errorText || '无可用接口返回'}`);
+  }
 
   // 2. Passive enrichment from Xiaohongshu Ark (千帆) if user has an open/logged-in session
   let arkEnriched = false;
@@ -210,6 +227,10 @@ async function main() {
     platform: 'xhs',
     arkEnriched,
     sources: creatorData.sources,
+    noteCount: creatorData.records.length,
+    // ok | account_empty（账号确实没笔记）| api_failed（接口全挂，不代表没笔记）
+    noteCountHint: emptyCountHint,
+    noteErrors: creatorData.errors || [],
     records: creatorData.records,
   });
 }

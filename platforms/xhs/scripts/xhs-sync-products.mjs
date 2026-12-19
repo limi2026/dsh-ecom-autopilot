@@ -83,15 +83,16 @@ async function main() {
         price: toYuan(sk.price ?? sk.basePriceInfo?.price ?? it.minPrice ?? it.price) || 19.9,
         stock: Math.max(0, Number(sk.stock ?? sk.baseStockInfos?.[0]?.stock ?? 100) || 100),
       }));
+      // 列表接口(shelf)只回 item_id/item_name：拿不到真实价就留 0，绝不编造 19.9（由详情补充决定是否跳过）
       const minP = specs.length > 0
         ? Math.min(...specs.map((s) => s.price).filter((p) => p > 0))
-        : (toYuan(it.minPrice ?? it.price ?? it.min_price) || 19.9);
+        : (toYuan(it.minPrice ?? it.price ?? it.min_price) || 0);
 
       items.push({
         id: id || `xhs_item_${Date.now().toString(36)}_${items.length}`,
         title,
         imageUrls: rawImgs.slice(0, 6),
-        specs: specs.length > 0 ? specs : [{ color: '默认款', model: '标准版', price: minP, stock: 100 }],
+        specs,
         minPrice: minP,
       });
     };
@@ -157,13 +158,54 @@ async function main() {
 
   emitLog(1, `小红书千帆扫描到 ${allScanned.length} 条在售商品，其中新增缺失 ${missing.length} 条，本次导入 ${batch.length} 条`);
 
+  // 详情补充（只读）：shelf 列表接口只回 item_id/item_name，真实售价、库存、主图只在列表行里，
+  // 按商品 ID 逐行补齐；补不到就不落库，绝不用 19.9 之类兜底价污染价格底线硬锁。
+  const domDetail = await page.evaluate(() => {
+    const map = {};
+    const rows = Array.from(document.querySelectorAll('tr'));
+    for (const tr of rows) {
+      const txt = String(tr.innerText || '');
+      const idM = txt.match(/商品ID[：:\s]*([a-zA-Z0-9]{8,32})/i) || txt.match(/(?:商品\s*)?ID[：:\s]*([a-zA-Z0-9]{8,32})/i);
+      if (!idM) continue;
+      const cells = Array.from(tr.querySelectorAll('td')).map((td) => String(td.innerText || '').trim());
+      const priceM = (cells.find((c) => /^[¥￥]\s*[0-9]/.test(c)) || txt).match(/[¥￥]\s*([0-9]+(?:\.[0-9]+)?)/);
+      const stockCell = cells.find((c) => /^[0-9]+$/.test(c));
+      const img = tr.querySelector('img');
+      const rawSrc = img ? String(img.getAttribute('src') || img.getAttribute('data-src') || '').trim() : '';
+      map[idM[1]] = {
+        price: priceM ? Number(priceM[1]) : 0,
+        stock: stockCell ? Math.max(0, Number(stockCell)) : 0,
+        imageUrl: rawSrc ? rawSrc.split('?')[0] : '',
+        onSale: /售卖中|在售/.test(txt),
+      };
+    }
+    return map;
+  }).catch(() => ({}));
+
+  const errors = [];
   const imported = [];
   for (let i = 0; i < batch.length; i += 1) {
     const it = batch[i];
+    const det = (domDetail && domDetail[String(it.id)]) || null;
+    const price = Number(det && det.price) || Number(it.minPrice) || 0;
+    if (!price) {
+      errors.push(`${it.id} 未取到真实售价（列表行与接口均无价格），已跳过`);
+      emitLog(2, `跳过「${String(it.title).slice(0, 18)}」：未取到真实售价`);
+      continue;
+    }
+    const stock = Number(det && det.stock) || Number(it.specs?.[0]?.stock) || 0;
+    const imgUrls = (Array.isArray(it.imageUrls) && it.imageUrls.length > 0)
+      ? it.imageUrls
+      : ((det && det.imageUrl) ? [det.imageUrl] : []);
+    if (imgUrls.length === 0) {
+      errors.push(`${it.id} 未取到主图（详情行与接口均无图片），已跳过`);
+      emitLog(2, `跳过「${String(it.title).slice(0, 18)}」：未取到主图`);
+      continue;
+    }
     const savedImgs = [];
-    if (uploadsDir && Array.isArray(it.imageUrls)) {
-      for (let k = 0; k < Math.min(5, it.imageUrls.length); k += 1) {
-        const imgUrl = it.imageUrls[k];
+    if (uploadsDir) {
+      for (let k = 0; k < Math.min(5, imgUrls.length); k += 1) {
+        const imgUrl = imgUrls[k];
         try {
           const resp = await fetch(imgUrl);
           if (resp.ok) {
@@ -177,6 +219,14 @@ async function main() {
         } catch {}
       }
     }
+    if (savedImgs.length === 0) {
+      errors.push(`${it.id} 主图下载失败（${imgUrls[0].slice(0, 80)}），已跳过`);
+      emitLog(2, `跳过「${String(it.title).slice(0, 18)}」：主图下载失败`);
+      continue;
+    }
+    const specs = (Array.isArray(it.specs) && it.specs.length > 0)
+      ? it.specs.map((sp) => ({ ...sp, stock: Number(sp.stock) || stock }))
+      : [{ color: '默认款', model: '标准版', price, stock }];
     const productPayload = {
       code: String(it.id),
       douyinProductId: String(it.id),
@@ -185,11 +235,11 @@ async function main() {
       title: String(it.title).slice(0, 60),
       shortTitle: String(it.title).slice(0, 18),
       cardType: '主卡',
-      publishStatus: 'published',
-      mainImages: savedImgs.length > 0 ? savedImgs : ['001.jpg'],
-      detailImages: savedImgs.length > 0 ? savedImgs : ['001.jpg'],
-      specs: it.specs,
-      minPrice: Math.max(1, Number(it.minPrice) || 19.9),
+      publishStatus: det && det.onSale === false ? 'delisted' : 'published',
+      mainImages: savedImgs,
+      detailImages: savedImgs,
+      specs,
+      minPrice: price,
       _batchTotal: batch.length,
     };
     emitItem(productPayload);
@@ -210,6 +260,9 @@ async function main() {
     totalScanned: allScanned.length,
     remainingNew,
     products: imported,
+    // 详情补不齐的商品只跳过不臆造：逐条原因回传，由 runner 记日志（不整批熔断）
+    skippedDetail: errors.length,
+    errors,
     proofImage,
   });
 }

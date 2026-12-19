@@ -483,6 +483,9 @@ export function normalizeProfile(input = {}, existing = null) {
     brand: String(input.brand ?? base.brand ?? '通用').trim(),
     publishStatus,
     douyinProductId: String(input.douyinProductId ?? base.douyinProductId ?? '').trim(),
+    // 平台归属：商品来自哪个平台店铺（xhs / douyin），缺省空串保持历史数据不变
+    platform: String(input.platform ?? base.platform ?? '').trim().toLowerCase(),
+    xhsProductId: String(input.xhsProductId ?? base.xhsProductId ?? '').trim(),
     publishedAt: String(input.publishedAt ?? base.publishedAt ?? '').trim(),
     updatedAt: nowIso(),
   };

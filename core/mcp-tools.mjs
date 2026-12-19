@@ -1786,6 +1786,7 @@ export function createService(store, options = {}) {
       for (const p of state.baseProfiles) {
         if (p.code) existingIds.add(String(p.code).trim());
         if (p.douyinProductId) existingIds.add(String(p.douyinProductId).trim());
+        if (p.xhsProductId) existingIds.add(String(p.xhsProductId).trim());
       }
 
       const imported = [];
@@ -1793,9 +1794,13 @@ export function createService(store, options = {}) {
 
       for (const raw of (Array.isArray(products) ? products : [])) {
         if (!raw || typeof raw !== 'object') continue;
-        const pid = String(raw.douyinProductId || raw.code || raw.productId || '').trim();
+        const pid = String(raw.douyinProductId || raw.xhsProductId || raw.code || raw.productId || '').trim();
         const title = String(raw.title || raw.name || '').trim();
         if (!pid || !title) continue;
+        // 平台归属：脚本显式声明 platform（或给出 xhsProductId）即按小红书落库，skuCode 前缀随平台
+        const rawPlat = String(raw.platform || '').trim().toLowerCase();
+        const platform = (rawPlat === 'xhs' || rawPlat === 'xiaohongshu' || (!rawPlat && raw.xhsProductId)) ? 'xhs' : 'douyin';
+        const skuPrefix = platform === 'xhs' ? 'XHS' : 'DY';
 
         // Strictly never overwrite or touch any existing product in Product Library
         if (existingIds.has(pid)) {
@@ -1824,10 +1829,10 @@ export function createService(store, options = {}) {
             model: String(sp.model || sp.fitModel || '通用型号').trim(),
             price: Math.max(0.01, Number(sp.price) || rawPrice),
             stock: Math.max(0, Math.round(Number(sp.stock ?? stock))),
-            skuCode: String(sp.skuCode || `DY-${pid.slice(-6)}-${idx + 1}`).trim(),
+            skuCode: String(sp.skuCode || `${skuPrefix}-${pid.slice(-6)}-${idx + 1}`).trim(),
             previewImg: String(sp.previewImg || sp.skuImg || mainImages[0] || img).trim(),
           }))
-          : [{ color: String(raw.skuBind || '默认款'), model: '通用型号', price: rawPrice, stock, skuCode: `DY-${pid.slice(-6)}`, previewImg: mainImages[0] }];
+          : [{ color: String(raw.skuBind || '默认款'), model: '通用型号', price: rawPrice, stock, skuCode: `${skuPrefix}-${pid.slice(-6)}`, previewImg: mainImages[0] }];
 
         const mainVideo = String(raw.mainVideo || '').trim();
         const mainVideoCover = String(raw.mainVideoCover || '').trim();
@@ -1861,6 +1866,8 @@ export function createService(store, options = {}) {
           parentId: raw.cardType === '副卡' ? (raw.parentId || null) : null,
           code: pid,
           douyinProductId: pid,
+          xhsProductId: platform === 'xhs' ? pid : '',
+          platform,
           publishStatus,
           publishedAt: raw.publishedAt || nowIso(),
           title,
