@@ -1,5 +1,5 @@
 // Short-Video (带货视频) content adapter (core/adapters/video.mjs)
-// Thin declarative adapter over the single-core loop: mount-product & video hard lock, cleanup guard, CLI mapping.
+// Thin declarative adapter over the single-core loop: mount-product & video hard lock + cleanup guard.
 import {
   assertVideoCleanupAllowed,
   assertVideoPublishReadiness,
@@ -10,18 +10,6 @@ import {
 export const videoAdapter = {
   contentType: 'video',
   label: '视频',
-  executors: {
-    generate: 'jimeng-video-gen.mjs',
-    publish: 'douyin-video-publish.mjs',
-    sync: 'douyin-video-metrics.mjs',
-    cleanup: 'douyin-video-cleanup.mjs',
-  },
-  skills: {
-    generate: 'generate-image',
-    publish: 'publish-video',
-    sync: 'fetch-video-metrics',
-    cleanup: 'cleanup-video',
-  },
   validateQueueItem({ queueItem, profile, video, requirePublishedProduct = true, requireVideoFile = true, resolveVideoFile = null, extraRedlines = [] }) {
     const resolvedVideo = video || {
       title: queueItem?.title,

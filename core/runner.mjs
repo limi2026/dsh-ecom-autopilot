@@ -42,7 +42,6 @@ import {
   resolveDistinctSceneVisual,
   resolveSellingPoints,
 } from './drafting.mjs';
-import { getAdapter } from './adapters/index.mjs';
 import { findScriptFile, resolve as resolvePlatformCapability } from './platforms/registry.mjs';
 import { sanitizeBannedWords } from './guards.mjs';
 import { buildComboKey, normalizeVariantAxis, resolveRaceComboMeta, variantAxisLabel } from './gpm-loop.mjs';
@@ -4354,9 +4353,9 @@ export function createTaskRunner({ store, service, selectorsStore, getDshCtx = (
       const cType = qItem.contentType === 'video' || qItem.videoId
         ? 'video'
         : (qItem.contentType === 'note' || qItem.noteId ? 'note' : 'card');
-      const adapter = getAdapter(cType);
 
       if (cType === 'video') {
+        const videoPubExec = resolveExec({ platform: DEFAULT_PLATFORM, contentType: 'video', action: 'publish' });
         const video = (state.shortVideos || []).find((v) => v.id === qItem.videoId);
         const mountProductId = String(video?.douyinProductId || qItem.douyinProductId || profile?.douyinProductId || '').trim();
         const videoPath = store.resolveVideoFile(video?.videoFile || '');
@@ -4366,10 +4365,10 @@ export function createTaskRunner({ store, service, selectorsStore, getDshCtx = (
 
         const authShot = makeAuthScreenshotTarget(task.taskId);
         const proofShot = makeProofScreenshotTarget(task.taskId, 'video_pub');
-        const res = await runEgoScript(adapter.executors.publish, {
+        const res = await runEgoScript(videoPubExec.script, {
           _taskId: task.taskId,
           taskSpaceName: selectors.taskSpaceName || 'ecom-autopilot',
-          selectors: selectors.douyinVideo,
+          selectors: selectors[videoPubExec.selectors] || {},
           videoId: video?.id || qItem.videoId || '',
           mountProductId,
           title: video?.title || qItem.title,
@@ -4403,9 +4402,9 @@ export function createTaskRunner({ store, service, selectorsStore, getDshCtx = (
             runnerMode: 'agent_fallback',
             error: res.reason,
             fallbackContext: {
-              site: 'douyinVideo',
+              site: videoPubExec.site,
               contentType: 'video',
-              skillName: adapter.skills.publish,
+              skillName: videoPubExec.skill,
               code: res.code,
               stage: res.stage,
               reason: res.reason,
@@ -5262,7 +5261,7 @@ export function createTaskRunner({ store, service, selectorsStore, getDshCtx = (
       const isVideo = m.contentType === 'video' || Boolean(m.videoId);
       const isNote = !isVideo && (m.contentType === 'note' || Boolean(m.noteId));
       const cType = isVideo ? 'video' : (isNote ? 'note' : 'card');
-      const adapter = getAdapter(cType);
+      const cleanupExec = resolveExec({ platform: DEFAULT_PLATFORM, contentType: cType, action: 'cleanup' });
       appendLog(
         task.taskId,
         isVideo
@@ -5275,11 +5274,11 @@ export function createTaskRunner({ store, service, selectorsStore, getDshCtx = (
       const authShot = makeAuthScreenshotTarget(task.taskId);
       const proofShot = makeProofScreenshotTarget(task.taskId, isVideo ? 'video_cleanup' : (isNote ? 'note_cleanup' : 'delist'));
       const res = await runEgoScript(
-        adapter.executors.cleanup,
+        cleanupExec.script,
         isVideo
           ? {
             taskSpaceName: selectors.taskSpaceName || 'ecom-autopilot',
-            selectors: selectors.douyinVideo,
+            selectors: selectors[cleanupExec.selectors] || {},
             douyinVideoId: m.douyinVideoId || '',
             title: m.title || '',
             ...authShot,
@@ -5288,7 +5287,7 @@ export function createTaskRunner({ store, service, selectorsStore, getDshCtx = (
           : (isNote
             ? {
               taskSpaceName: selectors.taskSpaceName || 'ecom-autopilot',
-              selectors: selectors.douyinNote,
+              selectors: selectors[cleanupExec.selectors] || {},
               douyinNoteId: m.douyinNoteId || '',
               title: m.title || '',
               ...authShot,
@@ -5296,7 +5295,7 @@ export function createTaskRunner({ store, service, selectorsStore, getDshCtx = (
             }
             : {
               taskSpaceName: selectors.taskSpaceName || 'ecom-autopilot',
-              selectors: selectors.douyin,
+              selectors: selectors[cleanupExec.selectors] || {},
               douyinProductId: m.douyinProductId,
               ...authShot,
               ...proofShot,
@@ -5330,8 +5329,8 @@ export function createTaskRunner({ store, service, selectorsStore, getDshCtx = (
           runnerMode: 'agent_fallback',
           error: res.reason,
           fallbackContext: {
-            site: isVideo ? 'douyinVideo' : (isNote ? 'douyinNote' : 'douyin'),
-            skillName: adapter.skills.cleanup,
+            site: cleanupExec.site,
+            skillName: cleanupExec.skill,
             code: res.code,
             stage: res.stage,
             reason: res.reason,
