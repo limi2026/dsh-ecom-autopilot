@@ -1448,10 +1448,13 @@ test('自愈隔离与预设防回归：预设支持三载体、自愈上下文�
   const { MCP_TOOL_DEFINITIONS } = await import('../core/mcp-tools.mjs');
   const { DEFAULT_SELECTORS } = await import('../core/selectors.mjs');
 
-  // 1. Agent 预设 cordis.patch.yml 严禁残留「严禁涉及短视频」等旧单载体限制，必须覆盖三载体
+  // 1. Agent 预设 persona 由已装平台包生成：严禁残留旧单载体限制，抖店图文/视频站点必须由清单渲染
   const patchYml = fs.readFileSync('/Users/cz/.dsh/ecom-autopilot/plugin/cordis.patch.yml', 'utf8');
   assert.equal(patchYml.includes('严禁涉及短视频'), false, 'Agent 预设不得残留拒绝短视频的旧约束');
-  assert.ok(patchYml.includes('douyinNote') && patchYml.includes('douyinVideo'), 'Agent 预设必须覆盖图文与视频站点');
+  const { createRequire } = await import('node:module');
+  const personaSource = createRequire(import.meta.url)('../core/platforms/persona.cjs').buildPersonaPrefix();
+  assert.ok(personaSource.includes('douyinNote') && personaSource.includes('douyinVideo'), 'Agent 预设必须覆盖图文与视频站点');
+  assert.equal(patchYml.includes('site: "douyin'), false, '预设不得写死抖店站点，须按已装平台包生成');
 
   // 2. MCP 工具 Schema 必须放行 douyinNote/douyinVideo 与 douyinNoteId/douyinVideoId
   const selTool = MCP_TOOL_DEFINITIONS.find((t) => t.name === 'update_site_selectors');

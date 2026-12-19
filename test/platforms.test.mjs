@@ -77,3 +77,16 @@ test('computeFunnel({platform})：按已装平台分渠道统计，未装平台�
   assert.equal(douyin.published7d, 0);
   assert.equal(douyin.orders, 0);
 });
+
+test('预设 persona 按已装平台包生成，不再写死抖店站点', async () => {
+  const { createRequire } = await import('node:module');
+  const { buildPersonaPrefix } = createRequire(import.meta.url)('../core/platforms/persona.cjs');
+  const text = buildPersonaPrefix();
+  const patchYml = fs.readFileSync(new URL('../cordis.patch.yml', import.meta.url), 'utf8');
+
+  assert.equal(patchYml.includes('site: "douyin'), false, '预设不得写死抖店站点');
+  assert.ok(patchYml.includes('persona.cjs') && patchYml.includes('buildPersonaPrefix'), 'persona 必须由平台清单同步生成');
+  assert.ok(text.includes('小红书（商品卡 / 带货图文）'), '已装小红书包必须出现在载体清单');
+  assert.ok(text.includes('xhsArkNote'), '已装小红书包必须渲染站点');
+  assert.ok(text.includes('douyinNote') && text.includes('douyinVideo'), '已装抖音包必须渲染图文/视频站点');
+});
