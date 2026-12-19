@@ -7366,7 +7366,8 @@ export function createTaskRunner({ store, service, selectorsStore, getDshCtx = (
       || (firstProf ? `${String(firstProf.shortTitle || firstProf.title || '').slice(0, 12)} 实况` : '苹果18手机壳 实况');
     const existingUrls = (st.viralRefs || []).map((v) => String(v?.sourceUrl || '').trim()).filter(Boolean);
     const authShot = makeAuthScreenshotTarget(`patrol_${Date.now().toString(36)}`);
-    const res = await runEgoScript('xhs-patrol.mjs', {
+    const patrolExec = resolveExec({ platform: 'xhs', action: 'case.patrol' });
+    const res = await runEgoScript(patrolExec.script, {
       taskSpaceName: selectors.taskSpaceName || 'ecom-autopilot',
       keyword: inferredKw,
       minLikes: Math.max(0, Number(minLikes) || 0),
