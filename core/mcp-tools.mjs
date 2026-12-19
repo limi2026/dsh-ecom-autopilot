@@ -50,8 +50,8 @@ import {
   resolveRaceComboMeta,
   variantAxisLabel,
 } from './gpm-loop.mjs';
-import { ensurePlatformState, getPlatform, isPlatformEnabled, listEnabledPlatforms, listPlatforms as listPlatformPacks } from './platforms/registry.mjs';
-import { scopeStateByPlatforms } from './platforms/visibility.mjs';
+import { ensurePlatformState, getPlatform, isPlatformEnabled, listEnabledPlatforms, listPlatforms as listPlatformPacks, readPlatformIcon } from './platforms/registry.mjs';
+import { profilePlatform, scopeStateByPlatforms } from './platforms/visibility.mjs';
 import {
   GuardError,
   assertDailyQuota,
@@ -1868,6 +1868,7 @@ export function createService(store, options = {}) {
           douyinProductId: pid,
           xhsProductId: platform === 'xhs' ? pid : '',
           platform,
+          mainVideoMeta: raw.mainVideoMeta && typeof raw.mainVideoMeta === 'object' ? raw.mainVideoMeta : null,
           publishStatus,
           publishedAt: raw.publishedAt || nowIso(),
           title,
@@ -1883,6 +1884,8 @@ export function createService(store, options = {}) {
             ? raw.sellingPoints
             : (raw.tags !== undefined ? raw.tags : extractSellingPointsFromAttributes(attributes)),
           specs,
+          variantCount: Math.max(0, Number(raw.variantCount) || 0),
+          variantDimensions: Array.isArray(raw.variantDimensions) ? raw.variantDimensions : [],
           minPrice,
         });
 
@@ -4618,7 +4621,8 @@ export function createService(store, options = {}) {
     const scoped = scopeStateByPlatforms(state);
     const raceInfo = buildRaceInfo(scoped);
     return {
-      baseProfiles: scoped.baseProfiles,
+      // 平台徽标口径：商品回写归一后的平台 id（清单 id），前端只按平台清单渲染徽标，不写死平台名。
+      baseProfiles: scoped.baseProfiles.map((p) => (p ? { ...p, platform: profilePlatform(p) } : p)),
       graphicNotes: ensureGraphicNotes(scoped),
       shortVideos: ensureShortVideos(scoped),
       copyPacks: ensureCopyPacks(scoped),
@@ -4630,6 +4634,7 @@ export function createService(store, options = {}) {
       platforms: listEnabledPlatforms(state).map((p) => ({
         id: p.id,
         label: p.label,
+        icon: readPlatformIcon(p),
         channel: p.channel,
         cart: p.cart !== false,
         metricsIdField: p.metricsIdField || '',

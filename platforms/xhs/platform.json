@@ -1,6 +1,7 @@
 {
   "id": "xhs",
   "label": "小红书",
+  "icon": "icon.svg",
   "order": 1,
   "enabledByDefault": true,
   "channel": "xhs_pc",

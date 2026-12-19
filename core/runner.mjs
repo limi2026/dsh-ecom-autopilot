@@ -794,6 +794,7 @@ export function createTaskRunner({ store, service, selectorsStore, getDshCtx = (
   // 解析本次生图所选底图套图（支持 Step 3 用户显式勾选的 selectedBaseImages，或已换好背景的无字套图）
   function resolveSourceMainImages(profile, refs = {}) {
     if (!profile) return ['001.jpg'];
+    // 用户显式勾选的底图或显式指定套图：严格按原顺序使用，绝不轮换（尊重显式选择）
     if (Array.isArray(refs.selectedBaseImages) && refs.selectedBaseImages.length > 0) {
       const explicitList = refs.selectedBaseImages
         .map((f) => String(f || '').trim())
@@ -810,10 +811,17 @@ export function createTaskRunner({ store, service, selectorsStore, getDshCtx = (
         }
       }
     }
-    if (Array.isArray(profile.imageSets) && profile.imageSets[0]?.mainImages?.length > 0) {
-      return profile.imageSets[0].mainImages;
-    }
-    return Array.isArray(profile.mainImages) && profile.mainImages.length > 0 ? profile.mainImages : ['001.jpg'];
+    const base = (Array.isArray(profile.imageSets) && profile.imageSets[0]?.mainImages?.length > 0)
+      ? profile.imageSets[0].mainImages
+      : (Array.isArray(profile.mainImages) && profile.mainImages.length > 0 ? profile.mainImages : ['001.jpg']);
+    const mainList = base.map((f) => String(f || '').trim()).filter(Boolean);
+    // 多图轮换只作用于图文（每篇图文轮换起始封面），商品卡/视频封面的主题选图保持原顺序
+    const isNote = String(refs.contentType || '') === 'note';
+    if (!isNote || mainList.length <= 1 || String(refs.rotateImages || '') === 'off') return mainList.length > 0 ? mainList : ['001.jpg'];
+    // 多图轮换：同一商品重复生成时按「该商品已生成图文数」轮换起始图，避免每篇图文都用同一张封面。
+    const noteCount = (store.read().graphicNotes || []).filter((n) => n && n.baseProfileId === profile.id).length;
+    const off = ((noteCount + Number(refs.imageRotateOffset || 0)) % mainList.length + mainList.length) % mainList.length;
+    return off === 0 ? mainList : mainList.slice(off).concat(mainList.slice(0, off));
   }
 
   // 解析极简内容循环上下文：赢家追变体（单变量轴）、卖点×场景 comboKey、合规红线清单
@@ -4851,6 +4859,8 @@ export function createTaskRunner({ store, service, selectorsStore, getDshCtx = (
 
     const detailErrors = Array.isArray(res.errors) ? res.errors : [];
     for (const line of detailErrors.slice(0, 8)) appendLog(task.taskId, `⚠ 跳过：${line}`, 2);
+    const detailWarnings = Array.isArray(res.warnings) ? res.warnings : [];
+    for (const line of detailWarnings.slice(0, 8)) appendLog(task.taskId, `⚠ ${line}`, 2);
     const imported = service.importShopProducts({
       taskId: task.taskId,
       products: res.products || [],

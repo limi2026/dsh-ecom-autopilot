@@ -1,6 +1,7 @@
 {
   "id": "douyin",
   "label": "抖音",
+  "icon": "icon.svg",
   "order": 2,
   "enabledByDefault": false,
   "channel": "douyin_pc",

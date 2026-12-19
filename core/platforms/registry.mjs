@@ -146,6 +146,18 @@ export function readPlatformRules(platformId) {
   }
 }
 
+// 平台徽标：清单 icon 指向包内文件，原样读文本交给前端内联；未声明或文件缺失即无徽标。
+export function readPlatformIcon(pack) {
+  if (!pack || !pack.icon) return '';
+  const file = path.join(dirOf(pack.id), path.basename(String(pack.icon)));
+  if (!fs.existsSync(file)) return '';
+  try {
+    return fs.readFileSync(file, 'utf8').trim();
+  } catch {
+    return '';
+  }
+}
+
 export function listSkills(platformId) {
   const dir = path.join(dirOf(platformId), 'skills');
   if (!fs.existsSync(dir)) return [];

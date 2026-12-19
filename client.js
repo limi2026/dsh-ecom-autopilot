@@ -907,6 +907,8 @@
     '.ea-case-foot{padding:9px 11px 11px;display:flex;flex-direction:column;gap:4px}',
     '.ea-case-chip-row{display:flex;align-items:center;gap:5px;flex-wrap:wrap}',
     '.ea-case-chip{display:inline-flex;align-items:center;padding:2px 6px;border-radius:5px;background:#f4f4f5;color:#71717a;font-size:10px;font-weight:500}',
+    '.ea-plat-badge{display:inline-flex;align-items:center;justify-content:center;width:16px;height:16px;flex-shrink:0}',
+    '.ea-plat-badge svg{display:block;width:16px;height:16px}',
     '.ea-case-title{font-size:12.5px;font-weight:500;line-height:1.4;color:#18181b;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}',
     '.ea-case-filter-tab{border:none;background:transparent;padding:5px 11px;border-radius:7px;font-size:12px;font-weight:500;color:#71717a;cursor:pointer;font-family:inherit;transition:background .12s,color .12s}',
     '.ea-case-filter-tab:hover{color:#18181b;background:#f4f4f5}',
@@ -1502,6 +1504,14 @@
     function channelText(sep) {
       var labels = platformList().map(function (p) { return p && p.label; }).filter(Boolean);
       return labels.length ? labels.join(sep || ' / ') : '平台';
+    }
+    // 平台徽标：图标取自 /state.platforms[].icon（平台包清单声明），未装平台查不到即不渲染。
+    function platformBadgeHtml(pid, kindLabel) {
+      var key = String(pid || '').toLowerCase();
+      if (!key) return '';
+      var hit = platformList().filter(function (p) { return p && String(p.id).toLowerCase() === key; })[0];
+      if (!hit || !hit.icon) return '';
+      return '<span class="ea-plat-badge" title="' + esc((hit.label || '') + (kindLabel || '')) + '">' + hit.icon + '</span>';
     }
     // 首个声明某能力的已装平台（供快捷入口预填 publishPlatform / syncPlatform）。
     function firstCapPlatform(caps) {
@@ -4902,6 +4912,7 @@
               + '</div>'
               + '<div class="ea-case-foot">'
               + '<div class="ea-case-chip-row">'
+              + platformBadgeHtml(p.platform, '商品')
               + '<span class="ea-case-chip">' + esc(pubText) + '</span>'
               + (priceChip ? '<span class="ea-case-chip">' + esc(priceChip) + '</span>' : '')
               + (imgCnt > 1 ? '<span class="ea-case-chip">' + imgCnt + '图</span>' : '')

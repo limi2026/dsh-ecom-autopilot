@@ -479,6 +479,19 @@ export function normalizeProfile(input = {}, existing = null) {
     sellingPoints,
     audienceProfile,
     specs,
+    // 店铺侧真实规格行数（千帆 variant_ids 个数）；无该字段的历史数据保持 0
+    variantCount: Math.max(0, Number(input.variantCount ?? base.variantCount ?? 0) || 0),
+    // 规格维度（如 颜色分类 / 手机型号 及其取值）；无该字段的历史数据保持空数组
+    variantDimensions: (() => {
+      const picked = input.variantDimensions !== undefined ? input.variantDimensions : base.variantDimensions;
+      if (!Array.isArray(picked)) return [];
+      return picked
+        .filter((d) => d && String(d.name || '').trim())
+        .map((d) => ({
+          name: String(d.name).trim(),
+          values: Array.isArray(d.values) ? d.values.map((v) => String(v || '').trim()).filter(Boolean) : [],
+        }));
+    })(),
     minPrice: Number(input.minPrice ?? base.minPrice ?? 15.0),
     brand: String(input.brand ?? base.brand ?? '通用').trim(),
     publishStatus,
@@ -486,6 +499,12 @@ export function normalizeProfile(input = {}, existing = null) {
     // 平台归属：商品来自哪个平台店铺（xhs / douyin），缺省空串保持历史数据不变
     platform: String(input.platform ?? base.platform ?? '').trim().toLowerCase(),
     xhsProductId: String(input.xhsProductId ?? base.xhsProductId ?? '').trim(),
+    // 主图视频元数据（bucket/path/duration/size…）：与既有 mainVideo 文件名分离，缺省继承 base，显式传 null 清空
+    mainVideoMeta: (() => {
+      const picked = input.mainVideoMeta !== undefined ? input.mainVideoMeta : base.mainVideoMeta;
+      if (!picked || typeof picked !== 'object') return null;
+      return { ...picked };
+    })(),
     publishedAt: String(input.publishedAt ?? base.publishedAt ?? '').trim(),
     updatedAt: nowIso(),
   };

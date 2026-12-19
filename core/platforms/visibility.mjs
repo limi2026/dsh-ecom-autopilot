@@ -13,7 +13,7 @@ export function platformIdOf(value) {
   return pack ? pack.id : raw.toLowerCase();
 }
 
-function profilePlatform(profile) {
+export function profilePlatform(profile) {
   if (!profile) return '';
   const explicit = platformIdOf(profile.platform);
   if (explicit) return explicit;
