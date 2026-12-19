@@ -4750,6 +4750,7 @@ export function createTaskRunner({ store, service, selectorsStore, getDshCtx = (
     const state = store.read();
     const syncPlatform = String(task.contextRefs?.syncPlatform || 'douyin').toLowerCase();
     const isXhsSync = syncPlatform === 'xhs';
+    const syncExec = resolveExec({ platform: syncPlatform, action: 'products.sync' });
     const shopLabel = isXhsSync ? '小红书千帆店铺' : '抖店';
     const existingCodes = [...new Set(
       (state.baseProfiles || [])
@@ -4769,10 +4770,10 @@ export function createTaskRunner({ store, service, selectorsStore, getDshCtx = (
     let streamedCount = 0;
 
     const res = await runEgoScript(
-      isXhsSync ? 'xhs-sync-products.mjs' : 'douyin-sync-products.mjs',
+      syncExec.script,
       {
         taskSpaceName: selectors.taskSpaceName || 'ecom-autopilot',
-        selectors: isXhsSync ? (selectors.xhsArk || {}) : selectors.douyin,
+        selectors: selectors[syncExec.selectors] || {},
         existingCodes,
         maxImportPerRun,
         uploadsDir: store.uploadsDir,
@@ -4812,9 +4813,9 @@ export function createTaskRunner({ store, service, selectorsStore, getDshCtx = (
           error: res.reason,
           authPrompt: buildAuthPrompt(
             res,
-            isXhsSync
-              ? 'https://ark.xiaohongshu.com/app-item/list/shelf'
-              : (selectors.douyin?.productListUrl || 'https://fxg.jinritemai.com/login/common'),
+            syncExec.publishUrl
+              || selectors.douyin?.productListUrl
+              || 'https://fxg.jinritemai.com/login/common',
           ),
           elapsedMs: Date.now() - started,
         });
@@ -4830,11 +4831,11 @@ export function createTaskRunner({ store, service, selectorsStore, getDshCtx = (
         runnerMode: 'agent_fallback',
         error: res.reason,
         fallbackContext: {
-          site: isXhsSync ? 'xhsArk' : 'douyin',
+          site: syncExec.site,
           code: res.code,
           stage: res.stage,
           reason: res.reason,
-          url: res.url || (isXhsSync ? 'https://ark.xiaohongshu.com/app-item/list/shelf' : ''),
+          url: res.url || syncExec.publishUrl || '',
           snapshot: res.snapshot || '',
           mode: 'sync_products',
           syncPlatform,

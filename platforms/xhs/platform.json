@@ -38,7 +38,8 @@
       "script": "xhs-sync-products.mjs",
       "skill": "sync-products-xhs",
       "selectors": "xhsArk",
-      "site": "xhsArk"
+      "site": "xhsArk",
+      "publishUrl": "https://ark.xiaohongshu.com/app-item/list/shelf"
     },
     "case.patrol": {
       "script": "xhs-patrol.mjs",
