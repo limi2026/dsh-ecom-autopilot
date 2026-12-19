@@ -72,7 +72,7 @@
     return { total: total, counts: counts, primary: primary, summary: summary };
   }
 
-  function resolveTaskMeta(command, contextRefs, data, fallbackContext) {
+  function resolveTaskMetaBase(command, contextRefs, data, fallbackContext) {
     var base = TASK_META[command] || TASK_META.generate_image;
     var refs = contextRefs || {};
     var fb = fallbackContext || null;
@@ -104,7 +104,7 @@
         if (String(refs.publishPlatform || '').toLowerCase() === 'xhs') {
           return {
             cmd: 'publish_xhs_note',
-            skillName: 'publish-note',
+            skillName: 'publish-note-xhs',
             skill: 'Skill: 小红书千帆图文发布',
             rule: '通过 Ego (Lite) 打开小红书千帆发布页（ark.xiaohongshu.com/app-note/publisher?source=noteCreation-CreateCard），上传静态图文配图、填标题正文与话题并发布；实况动态图请用「入相册 + 发布码」手机端发布。',
             steps: ['1. 本地合规与图片校验', '2. Ego (Lite) 打开千帆上传图文', '3. 填标题正文话题并发布', '4. 回写笔记 ID 同步赛马榜'],
@@ -278,6 +278,35 @@
     }
 
     return base;
+  }
+
+  // 平台文案守卫：未安装抖音时，抖店专属 Skill/描述统统换成已装平台的等价文案（AGENTS.md §3.4 文案去噪）。
+  // 返回 { dyOn, xhsOn }：平台列表未加载时两者都视为已装，保持旧文案不闪变。
+  function platformFlags(data) {
+    var rows = (data && Array.isArray(data.platforms)) ? data.platforms : [];
+    if (!rows.length) return { dyOn: true, xhsOn: true };
+    var has = function (id) { return rows.some(function (p) { return p && p.id === id; }); };
+    return { dyOn: has('douyin'), xhsOn: has('xhs') };
+  }
+
+  function resolveTaskMeta(command, contextRefs, data, fallbackContext) {
+    var meta = resolveTaskMetaBase(command, contextRefs, data, fallbackContext);
+    var flags = platformFlags(data);
+    if (flags.dyOn) return meta;
+    var xhsSkillName = {
+      publish_product: 'publish-product-xhs',
+      publish_note: 'publish-note-xhs',
+      publish_xhs_note: 'publish-note-xhs',
+      fetch_metrics: 'fetch-note-metrics-xhs',
+      fetch_note_metrics: 'fetch-note-metrics-xhs',
+      sync_shop_products: 'sync-products-xhs',
+    }[meta.cmd];
+    return Object.assign({}, meta, {
+      skillName: xhsSkillName || meta.skillName,
+      skill: String(meta.skill || ''),
+      rule: String(meta.rule || '').replace('抖店', '小红书千帆').replace('罗盘', '创作者数据后台'),
+      steps: (meta.steps || []).map(function (s) { return String(s).replace('抖店', '千帆'); }),
+    });
   }
 
   var ICONS = {
@@ -593,6 +622,10 @@
     '.ea-funnel-arrow{color:#d4d4d8;font-size:15px;align-self:center;user-select:none}',
     '.ea-funnel-diag{margin-top:6px;padding:0 14px;font-size:12px;color:#b91c1c;display:flex;align-items:center;gap:6px}',
     '.ea-funnel-diag.ok{color:#059669}',
+    '.ea-funnel-ch{display:flex;align-items:center;gap:6px;padding:2px 6px 0}',
+    '.ea-funnel-ch-btn{border:none;background:transparent;padding:2px 8px;border-radius:999px;font-size:11.5px;color:#a1a1aa;cursor:pointer;font-family:inherit;transition:background .12s,color .12s}',
+    '.ea-funnel-ch-btn:hover{color:#18181b;background:#f4f4f5}',
+    '.ea-funnel-ch-btn.active{color:#18181b;background:#f4f4f5;font-weight:600}',
     '.ea-zen-hero-head{display:flex;align-items:baseline;gap:10px;flex-wrap:wrap}',
     '.ea-zen-hero-sub{border:none;background:transparent;padding:0;font-size:12px;color:#71717a;cursor:pointer;font-family:inherit}',
     '.ea-zen-hero-sub:hover{color:#18181b;text-decoration:underline}',
@@ -1380,6 +1413,25 @@
     function getProfile(id) {
       if (!ui.data || !id) return null;
       return ui.data.baseProfiles.find(function (p) { return p.id === id; }) || null;
+    }
+
+    // 平台读模型助手：/state.platforms 只含已启用平台；首屏未加载时按「已装」处理，避免文案闪变。
+    function platformList() {
+      return (ui.data && Array.isArray(ui.data.platforms)) ? ui.data.platforms : [];
+    }
+    function hasPlatform(pid) {
+      if (!ui.data) return true;
+      return platformList().some(function (p) { return p && p.id === pid; });
+    }
+    function platformLabel(pid) {
+      var hit = platformList().filter(function (p) { return p && p.id === pid; })[0];
+      if (hit && hit.label) return hit.label;
+      return pid === 'xhs' ? '小红书' : (pid === 'douyin' ? '抖音' : String(pid || ''));
+    }
+    // 渠道并列表述只列已装平台：未安装平台的渠道名不得出现在文案里。
+    function channelText(sep) {
+      var labels = platformList().map(function (p) { return p && p.label; }).filter(Boolean);
+      return labels.length ? labels.join(sep || ' / ') : '平台';
     }
 
     function findProfileForRecord(id, douyinProductId) {
@@ -2935,7 +2987,18 @@
       ui.quotaOpen = true;
       ensureLlmMeta();
       loadJimengMeta(false);
+      ensurePlatformRows();
       render();
+    }
+
+    // 平台装卸：/platforms 返回「已安装」全量（含停用），配置里才能把停用平台装回来。
+    function ensurePlatformRows() {
+      api('/platforms').then(function (rows) {
+        ui.platformRows = Array.isArray(rows) ? rows : [];
+        render();
+      }).catch(function () {
+        ui.platformRows = Array.isArray(ui.platformRows) ? ui.platformRows : [];
+      });
     }
 
     function ensureLlmMeta() {
@@ -3444,8 +3507,11 @@
 
       var expStr = totalExp >= 10000 ? ((totalExp / 10000).toFixed(1) + '万') : totalExp.toLocaleString();
 
-      // Layer 1: 4-stage order funnel + 1-line bottleneck diagnosis
-      var fn = d.funnel || null;
+      // Layer 1: 4-stage order funnel + 1-line bottleneck diagnosis（≥2 个平台时按渠道切换，服务端已分渠道统计）
+      var funnelMap = (d && d.funnels) || {};
+      var funnelChIds = Object.keys(funnelMap);
+      var funnelCh = (funnelChIds.length > 1 && funnelMap[ui.funnelChannel]) ? ui.funnelChannel : 'all';
+      var fn = (funnelCh !== 'all' ? funnelMap[funnelCh] : (d.funnel || null));
       var funnelStages = (fn && Array.isArray(fn.stages) && fn.stages.length === 4) ? fn.stages : [
         { key: 'publish', label: '发布', value: String(noteRaceMetrics.length), unit: '篇', bad: false },
         { key: 'exposure', label: '曝光', value: expStr, unit: '', bad: false },
@@ -3462,6 +3528,15 @@
         order: '检查挂车商品与主图卖点承接',
       };
       var metricsHtml = '<div id="eaFunnelRow">'
+        + (funnelChIds.length > 1
+          ? '<div class="ea-funnel-ch">'
+            + [''].concat(funnelChIds).map(function (cid) {
+              var active = funnelCh === (cid || 'all');
+              return '<button type="button" class="ea-funnel-ch-btn' + (active ? ' active' : '') + '" data-funnel-ch="' + esc(cid || 'all') + '">'
+                + esc(cid ? platformLabel(cid) : '全部') + '</button>';
+            }).join('')
+            + '</div>'
+          : '')
         + '<div class="ea-zen-metrics">'
         + funnelStages.map(function (st, idx) {
           var isBn = bnKey === st.key;
@@ -3751,7 +3826,7 @@
       })();
       var slashCatalog = [
         { key: 'patrol', label: '/立即巡航', desc: '立刻执行一轮自动驾驶巡航', action: 'cmd:立即巡航' },
-        { key: 'sync', label: '/同步数据', desc: '抓取小红书 / 抖店最新曝光与出单', action: 'cmd:同步数据' },
+        { key: 'sync', label: '/同步数据', desc: '抓取' + channelText(' / ') + '最新曝光与出单', action: 'cmd:同步数据' },
         { key: 'assemble', label: '/自动组图文', desc: '0积分用现有 Live 资产组装新图文', action: 'cmd:帮我用现有素材组一篇图文' },
         { key: 'quota', label: '/每天造6条Live', desc: '设置自动驾驶每日 Live 生成目标', action: 'cmd:每天造 6 条 Live' },
         { key: 'mode_prod', label: '/换产品造Live', desc: '切到换产品模式快捷生成 Live', action: 'mode:product_only' },
@@ -3830,7 +3905,7 @@
           + palRow('data-dash-add-action="hand"', palIcons.hand, '手模', 'hand', '上传手部参考图到手模库')
           + '<div class="ea-dsh-pal-sec">指令</div>'
           + palRow('data-dash-slash="cmd:立即巡航"', palIcons.patrol, '巡航', 'patrol', '立即执行一轮自动驾驶巡航')
-          + palRow('data-dash-slash="cmd:同步数据"', palIcons.sync, '同步', 'sync', '抓取小红书与抖店最新曝光与出单')
+          + palRow('data-dash-slash="cmd:同步数据"', palIcons.sync, '同步', 'sync', '抓取' + channelText('与') + '最新曝光与出单')
           + palRow('data-dash-slash="cmd:帮我用现有素材组一篇图文"', palIcons.assemble, '组图文', 'assemble', '0 积分用现有 Live 资产组装图文')
           + palRow('data-dash-slash="cmd:每天造 6 条 Live"', palIcons.target, '目标', 'target', '设置每日自动生成 Live 资产目标')
           + '</div>';
@@ -5437,7 +5512,7 @@
         + '</div>'
 
         + '<div>'
-        + '<label style="display:block;font-size:11px;color:#71717a;margin-bottom:6px">看后搜词（≤3 词，空格分隔，发布时自动填入抖店看后搜配置）</label>'
+        + '<label style="display:block;font-size:11px;color:#71717a;margin-bottom:6px">看后搜词（≤3 词，空格分隔，发布时自动填入' + (hasPlatform('douyin') ? '抖店看后搜配置' : platformLabel('xhs') + '话题配置') + '）</label>'
         + '<input id="eaNeAfterSearch" type="text" class="ea-input" style="width:100%" placeholder="如 18pm透明壳 勃艮第红配壳 防摔手机壳" value="' + esc(afterSearchText) + '" />'
         + '</div>'
 
@@ -7032,8 +7107,8 @@
                   : '')
                 + (pUrl
                   ? '<div class="ea-proof-wrap">'
-                    + '<span style="font-size:11px;color:#71717a">抖店后台网页凭证（点击查看大图）</span>'
-                    + '<img src="' + esc(pUrl) + '" class="ea-proof-img" data-preview-img="' + esc(line.proofImage) + '" data-preview-label="抖店后台网页凭证 · ' + esc(line.label || '') + '" title="点击查看凭证原图" alt="操作结果网页凭证截图" />'
+                    + '<span style="font-size:11px;color:#71717a">' + (hasPlatform('douyin') ? '抖店后台' : platformLabel('xhs') + '后台') + '网页凭证（点击查看大图）</span>'
+                    + '<img src="' + esc(pUrl) + '" class="ea-proof-img" data-preview-img="' + esc(line.proofImage) + '" data-preview-label="' + (hasPlatform('douyin') ? '抖店后台' : platformLabel('xhs') + '后台') + '网页凭证 · ' + esc(line.label || '') + '" title="点击查看凭证原图" alt="操作结果网页凭证截图" />'
                     + '</div>'
                   : '')
                 + '</div>';
@@ -7390,7 +7465,22 @@
       } else {
         var apCfgM = (d && d.autopilot) || { enabled: false, intervalMin: 30, dailyLiveTarget: 6, dailyNoteTarget: 3, autoPatrol: true, autoGenerateLive: true, autoAssembleNote: true, autoSyncMetrics: true, autoEvolve: true };
         var curTierM = !apCfgM.enabled ? 'pause' : (Number(apCfgM.dailyLiveTarget || 6) >= 8 ? 'scale' : 'light');
-        tabBodyHtml = '<div id="eaRulesPanel" style="display:flex;flex-direction:column;gap:14px">'
+        var platRows = Array.isArray(ui.platformRows) ? ui.platformRows : [];
+        var platSecHtml = platRows.length > 0
+          ? '<div class="ea-cfg-sec" style="background:#fff;padding:16px">'
+            + '<div class="ea-cfg-sec-hd">'
+            + '<span class="ea-cfg-sec-title">平台</span>'
+            + '<span style="font-size:11.5px;color:#a1a1aa">停用即隐藏数据（保留），装回立即恢复</span>'
+            + '</div>'
+            + platRows.map(function (p) {
+              return '<label style="display:flex;align-items:center;gap:8px;padding:5px 0;font-size:12.5px;color:#27272a;cursor:pointer">'
+                + '<input type="checkbox" class="ea-chk" data-platform-toggle="' + esc(p.id) + '" ' + (p.enabled ? 'checked' : '') + ' />'
+                + '<span>' + esc(p.label || p.id) + '</span>'
+                + '</label>';
+            }).join('')
+            + '</div>'
+          : '';
+        tabBodyHtml = platSecHtml + '<div id="eaRulesPanel" style="display:flex;flex-direction:column;gap:14px">'
           + '<div class="ea-cfg-sec" style="background:#fff;padding:16px">'
           + '<div class="ea-cfg-sec-hd">'
           + '<span class="ea-cfg-sec-title">自动驾驶模式</span>'
@@ -8314,6 +8404,9 @@
 
       var raceTypeBtn = t.closest('[data-race-type]');
       if (raceTypeBtn) { ui.raceType = raceTypeBtn.dataset.raceType; render(); return; }
+
+      var funnelChBtn = t.closest('[data-funnel-ch]');
+      if (funnelChBtn) { ui.funnelChannel = funnelChBtn.dataset.funnelCh || 'all'; render(); return; }
 
       var raceFilter = t.closest('[data-race-filter]');
       if (raceFilter) { ui.raceFilter = raceFilter.dataset.raceFilter; render(); return; }
@@ -12965,6 +13058,19 @@
 
     function onChange(e) {
       var t = e.target;
+      if (t.dataset && t.dataset.platformToggle) {
+        var pid = t.dataset.platformToggle;
+        var want = Boolean(t.checked);
+        api('/platforms/' + encodeURIComponent(pid), { method: 'POST', body: { enabled: want } }).then(function (data) {
+          ui.platformRows = (data && Array.isArray(data.platforms)) ? data.platforms : ui.platformRows;
+          showToast((data && data.label ? data.label : pid) + (want ? '已启用' : '已停用（数据保留）'));
+          loadState();
+        }).catch(function (err) {
+          showToast('切换失败：' + err.message);
+          render();
+        });
+        return;
+      }
       if (ui.cfgDraft && ui.cfgDraft.modelConfig) {
         if (t.id === 'eaCfgCopyModel') { ui.cfgDraft.modelConfig.copyModelKey = String(t.value || '').trim(); render(); return; }
         if (t.id === 'eaCfgCopyThinking') { ui.cfgDraft.modelConfig.copyThinkingLevel = String(t.value || 'auto').trim(); render(); return; }

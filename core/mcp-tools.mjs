@@ -4643,6 +4643,11 @@ export function createService(store, options = {}) {
       uiConfig: normalizeUiConfig(state.uiConfig),
       autopilot: normalizeAutopilotState(state.autopilot),
       funnel: computeFunnel(scoped),
+      // 分渠道漏斗：只算已装平台，前端 #eaFunnelRow 直接切渠道（口径与行程漏斗一致）
+      funnels: listEnabledPlatforms(state).reduce((acc, p) => {
+        acc[p.id] = computeFunnel(state, undefined, Date.now(), { platform: p.id });
+        return acc;
+      }, {}),
       dailyPlan: buildDailyPlan(scoped),
       importedSeedImages: state.importedSeedImages || [],
       updatedAt: state.updatedAt,
