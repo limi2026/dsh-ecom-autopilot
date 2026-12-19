@@ -24,16 +24,16 @@
     publish_product: {
       cmd: 'publish_product',
       skillName: 'publish-product',
-      skill: 'Skill: 抖店复制主卡发布',
-      rule: '通过 Ego (Lite) 按主卡资料编码复制商品，仅替换新主图/标题/详情首图；每条随机间隔 15~45s，遇登录或验证立即暂停回写 waiting_auth 支持断点续跑。',
-      steps: ['1. 本地底价与一致性校验', '2. Ego (Lite) 复制主卡', '3. 增量替换主图与标题', '4. 回写抖店 ID 同步赛马榜'],
+      skill: 'Skill: 商品卡发布',
+      rule: '按主卡资料发布副卡，仅替换新主图/标题/详情首图；每条随机间隔 15~45s，遇登录或验证立即暂停回写等待验证并支持断点续跑。',
+      steps: ['1. 本地底价与一致性校验', '2. Ego (Lite) 复制主卡', '3. 增量替换主图与标题', '4. 回写平台 ID 同步赛马榜'],
     },
     fetch_metrics: {
       cmd: 'fetch_metrics',
       skillName: 'fetch-metrics',
       skill: 'Skill: 赛马数据同步',
       rule: 'Script-First 优先拦截 XHR/Fetch JSON 取数；遇登录失效或加载异常只返回 errors 触发熔断，严禁覆盖历史数据或误判为零曝光。',
-      steps: ['1. 连接 Ego (Lite) 抖店后台', '2. 拦截 XHR JSON 提取数据', '3. 完整性校验与异常熔断', '4. 更新赛马榜与记忆权重'],
+      steps: ['1. 连接平台数据后台', '2. 拦截 XHR JSON 提取数据', '3. 完整性校验与异常熔断', '4. 更新赛马榜与记忆权重'],
     },
     delist_product: {
       cmd: 'delist_product',
@@ -72,6 +72,186 @@
     return { total: total, counts: counts, primary: primary, summary: summary };
   }
 
+  // 动作目录（S9）：以「能力」为键，按 platforms[].capabilities 渲染与取值，平台差异只在 byPlatform 覆盖里。
+  // 未声明该能力的平台既不会出现按钮，也不会被选为动作平台。
+  var CAP_CATALOG = {
+    'card.publish': {
+      title: '商品卡发布',
+      cmd: 'publish_card',
+      skill: 'publish-product',
+      rule: '通过 Ego (Lite) 按主卡资料编码复制商品，仅替换新主图/标题/详情首图；每条随机间隔 15~45s，遇登录或验证暂停并支持断点续跑。',
+      steps: ['1. 本地底价与一致性校验', '2. Ego (Lite) 复制主卡', '3. 增量替换主图与标题', '4. 回写平台 ID 同步赛马榜'],
+      byPlatform: {
+        xhs: {
+          cmd: 'list_xhs_product',
+          title: '商品卡上架',
+          rule: '通过 Ego (Lite) 打开小红书千帆发布商品页（ark.xiaohongshu.com/app-item/good/create），上传主图、填标题、售价（严禁低于底价）与库存并提交上架。',
+          steps: ['1. 本地底价与合规校验', '2. Ego (Lite) 打开千帆传主图', '3. 填标题售价库存并提交', '4. 回写商品 ID 同步知识库'],
+        },
+      },
+    },
+    'card.relist': {
+      title: '商品卡重新上架',
+      cmd: 'relist_card',
+      skill: 'publish-product',
+      rule: '通过 Ego (Lite) 定位已下架商品卡并执行重新上架，核验售卖状态并留存网页截图凭证。',
+      steps: ['1. 定位已下架商品 ID', '2. Ego (Lite) 点击上架', '3. 核验售卖中状态凭证', '4. 同步赛马榜与产品库'],
+    },
+    'note.publish': {
+      title: '图文发布',
+      cmd: 'publish_note',
+      skill: 'publish-note',
+      rule: '通过 Ego (Lite) 打开发布页，上传 3~9 张 3:4 组图、填标题正文与话题并挂载已上架商品卡发布；遇登录验证暂停并支持断点续跑。',
+      steps: ['1. 本地挂车与合规校验', '2. Ego (Lite) 上传图文配图', '3. 填文案并挂车', '4. 回写作品 ID 同步赛马榜'],
+      byPlatform: {
+        xhs: {
+          cmd: 'publish_xhs_note',
+          rule: '通过 Ego (Lite) 打开小红书千帆发布页（ark.xiaohongshu.com/app-note/publisher?source=noteCreation-CreateCard），上传静态图文、填标题正文与话题并发布；实况动态图走「入相册 + 扫码发」。',
+          steps: ['1. 本地合规与图片校验', '2. Ego (Lite) 打开千帆上传图文', '3. 填标题正文话题并发布', '4. 回写笔记 ID 同步赛马榜'],
+        },
+      },
+    },
+    'video.publish': {
+      title: '视频发布',
+      cmd: 'publish_video',
+      skill: 'publish-video',
+      rule: '通过 Ego (Lite) 打开短视频发布页，上传 9:16 带货视频（≤100MB）、填标题正文话题并挂载已上架商品卡发布；遇登录验证暂停并支持断点续跑。',
+      steps: ['1. 本地视频与挂车校验', '2. Ego (Lite) 上传带货视频', '3. 填文案并挂载商品卡', '4. 回写视频 ID 同步赛马榜'],
+    },
+    'note.sync': {
+      title: '图文取数',
+      cmd: 'fetch_note_metrics',
+      skill: 'fetch-note-metrics',
+      rule: 'Script-First 优先拦截 XHR/Fetch JSON 取曝光、商品点击与成交订单；登录失效或异常立即熔断保护历史数据。',
+      steps: ['1. 连接作品分析页', '2. 拦截 XHR JSON 提取数据', '3. 完整性校验与异常熔断', '4. 更新赛马榜与记忆权重'],
+      byPlatform: {
+        xhs: {
+          cmd: 'fetch_xhs_metrics',
+          rule: '连接小红书创作者后台与千帆后台，自动认领手机端已发实况笔记并回写曝光、点击、互动与成交订单；未登录时熔断暂停。',
+          steps: ['1. 连接创作者后台', '2. 拉取曝光/点击/互动与千帆成交', '3. 自动认领手机端已发笔记', '4. 更新赛马榜与进化信号'],
+        },
+      },
+    },
+    'video.sync': {
+      title: '视频取数',
+      cmd: 'fetch_video_metrics',
+      skill: 'fetch-video-metrics',
+      rule: '连接短视频分析页，优先拦截 XHR/Fetch JSON 获取播放、商品点击与成交订单；登录失效或异常立即熔断保护历史数据。',
+      steps: ['1. 连接短视频分析页', '2. 拦截 XHR JSON 提取数据', '3. 完整性校验与异常熔断', '4. 更新赛马榜与记忆权重'],
+    },
+    'card.sync': {
+      title: '商品卡取数',
+      cmd: 'fetch_card_metrics',
+      skill: 'fetch-metrics',
+      rule: 'Script-First 拦截 XHR/Fetch JSON 取商品曝光、点击与成交订单；异常只回 errors 熔断，绝不覆盖历史数据。',
+      steps: ['1. 连接商品分析页', '2. 拦截 XHR JSON 提取数据', '3. 完整性校验与异常熔断', '4. 更新赛马榜与记忆权重'],
+    },
+    'products.sync': {
+      title: '店铺商品同步',
+      cmd: 'sync_products',
+      skill: 'fetch-metrics',
+      rule: '分页扫描店铺「售卖中」商品，严格按编码/商品 ID 去重，仅导入产品库缺失商品的主图、详情图、SKU 与属性。',
+      steps: ['1. 扫描在售商品列表', '2. 比对编码过滤已有商品', '3. 拉取详情并离线存素材', '4. 逐条实时落库产品库'],
+      byPlatform: {
+        xhs: {
+          cmd: 'sync_xhs_products',
+          rule: '连接小红书千帆商品管理页（ark.xiaohongshu.com/app-item/list/shelf）扫描在售商品，按商品 ID 去重，增量导入缺失商品的主图、SKU 与底价。',
+          steps: ['1. 扫描千帆在售商品', '2. 比对商品 ID 过滤已有档案', '3. 下载主图与 SKU 信息', '4. 逐条实时落库知识库'],
+        },
+      },
+    },
+    'note.cleanup': {
+      title: '图文清理',
+      cmd: 'cleanup_note',
+      skill: 'cleanup-note',
+      rule: '防误删硬锁仅放行 orders === 0 && exposure === 0 的图文，严禁清理已出单或有曝光作品；清理后沉淀禁止词。',
+      steps: ['1. 硬锁核验零曝光图文', '2. Ego (Lite) 隐藏/删除作品', '3. 沉淀负向禁止词根', '4. 更新赛马榜状态'],
+    },
+    'video.cleanup': {
+      title: '视频清理',
+      cmd: 'cleanup_video',
+      skill: 'cleanup-video',
+      rule: '防误删硬锁仅放行 orders === 0 && exposure === 0 的视频，严禁清理已出单或有播放作品；清理后沉淀禁止词。',
+      steps: ['1. 硬锁核验零播放视频', '2. Ego (Lite) 隐藏/删除视频', '3. 沉淀负向禁止词根', '4. 更新赛马榜状态'],
+    },
+    'card.cleanup': {
+      title: '商品卡下架',
+      cmd: 'delist_card',
+      skill: 'delist-product',
+      rule: '本地硬锁仅放行 cardType === 副卡 && orders === 0 && exposure === 0 且满连续零曝光天数的商品；严禁下架主卡或历史出单链接。',
+      steps: ['1. 硬锁核验可下架副卡', '2. Ego (Lite) 执行下架', '3. 沉淀负向禁止词根', '4. 更新赛马榜下架状态'],
+    },
+  };
+
+  function capsOfPlatform(plat) {
+    return (plat && Array.isArray(plat.capabilities)) ? plat.capabilities : [];
+  }
+
+  // 能力 → 可用平台（/state.platforms 只含已启用平台，未声明能力即不出现）
+  function platformsWithCap(data, cap) {
+    var rows = (data && Array.isArray(data.platforms)) ? data.platforms : [];
+    return rows.filter(function (p) { return p && capsOfPlatform(p).indexOf(cap) >= 0; });
+  }
+
+  function pickPlatform(data, caps, preferred) {
+    var wanted = Array.isArray(caps) ? caps : [caps];
+    for (var i = 0; i < wanted.length; i += 1) {
+      var list = platformsWithCap(data, wanted[i]);
+      if (preferred) {
+        var hit = list.filter(function (p) { return p.id === String(preferred).toLowerCase(); })[0];
+        if (hit) return hit;
+      }
+      if (list.length > 0 && !preferred) return list[0];
+    }
+    return null;
+  }
+
+  function skillOfPlatform(plat, cap) {
+    return (plat && plat.skills && plat.skills[cap]) ? plat.skills[cap] : '';
+  }
+
+  // 多个能力取并集（保持 /state.platforms 的顺序），用于「混合载体」这类多能力入口。
+  function platformIdsForCaps(data, caps) {
+    var ids = [];
+    (Array.isArray(caps) ? caps : [caps]).forEach(function (cap) {
+      platformsWithCap(data, cap).forEach(function (p) {
+        if (ids.indexOf(p.id) < 0) ids.push(p.id);
+      });
+    });
+    return ids;
+  }
+
+  function platformLabelOf(data, id) {
+    var rows = (data && Array.isArray(data.platforms)) ? data.platforms : [];
+    var hit = rows.filter(function (p) { return p && p.id === id; })[0];
+    return (hit && hit.label) || String(id || '');
+  }
+
+  // 队列目标条目（与 resolveTaskMeta 同口径），供发布平台候选计算复用。
+  function queueItemsForState(data, refs) {
+    var queue = (data && Array.isArray(data.queue)) ? data.queue : [];
+    var ids = (refs && Array.isArray(refs.queueIds)) ? refs.queueIds : [];
+    if (ids.length > 0) {
+      return ids.map(function (id) { return queue.find(function (q) { return q.id === id; }); }).filter(Boolean);
+    }
+    return queue.filter(function (q) { return q && q.checked && q.publishStatus !== 'published'; });
+  }
+
+  // 目录条目 → 核对行文案；平台差异走 byPlatform，缺平台声明时退回通用条目（不出现该平台名）。
+  function actionMeta(cap, plat, fallback) {
+    var entry = CAP_CATALOG[cap] || null;
+    if (!entry) return fallback || null;
+    var ov = (plat && entry.byPlatform && entry.byPlatform[plat.id]) || {};
+    var skillName = skillOfPlatform(plat, cap) || ov.skill || entry.skill;
+    return {
+      cmd: ov.cmd || entry.cmd,
+      skillName: skillName,
+      skill: 'Skill: ' + (plat ? plat.label : '') + (ov.title || entry.title),
+      rule: ov.rule || entry.rule,
+      steps: ov.steps || entry.steps,
+    };
+  }
+
   function resolveTaskMetaBase(command, contextRefs, data, fallbackContext) {
     var base = TASK_META[command] || TASK_META.generate_image;
     var refs = contextRefs || {};
@@ -81,13 +261,7 @@
 
     if (command === 'publish_product') {
       if (refs.mode === 'relist') {
-        return {
-          cmd: 'relist_card',
-          skillName: 'publish-product',
-          skill: 'Skill: 抖店商品卡重新上架',
-          rule: '通过 Ego (Lite) 定位已下架商品卡并执行重新上架，核验售卖状态与网页截图凭证。',
-          steps: ['1. 定位已下架商品 ID', '2. Ego (Lite) 点击上架', '3. 核验售卖中状态凭证', '4. 同步赛马榜与产品库'],
-        };
+        return actionMeta('card.relist', pickPlatform(data, 'card.relist', refs.publishPlatform), base);
       }
       var targetItems = [];
       if (Array.isArray(refs.queueIds) && refs.queueIds.length > 0) {
@@ -101,54 +275,20 @@
         ? describeQueueBatch(targetItems).primary
         : (fb && fb.site === 'douyinNote' ? 'note' : (fb && fb.site === 'douyinVideo' ? 'video' : 'card'));
       if (primary === 'note') {
-        if (String(refs.publishPlatform || '').toLowerCase() === 'xhs') {
-          return {
-            cmd: 'publish_xhs_note',
-            skillName: 'publish-note-xhs',
-            skill: 'Skill: 小红书千帆图文发布',
-            rule: '通过 Ego (Lite) 打开小红书千帆发布页（ark.xiaohongshu.com/app-note/publisher?source=noteCreation-CreateCard），上传静态图文配图、填标题正文与话题并发布；实况动态图请用「入相册 + 发布码」手机端发布。',
-            steps: ['1. 本地合规与图片校验', '2. Ego (Lite) 打开千帆上传图文', '3. 填标题正文话题并发布', '4. 回写笔记 ID 同步赛马榜'],
-          };
-        }
-        return {
-          cmd: 'publish_note',
-          skillName: 'publish-note',
-          skill: 'Skill: 抖店图文发布挂车',
-          rule: '通过 Ego (Lite) 打开抖店图文运营页，切「挂车图文」、上传 3~9 张 3:4 组图、选推荐配乐、填标题正文话题并挂载已上架商品卡发布；遇登录验证暂停支持断点续跑。',
-          steps: ['1. 本地挂车与合规校验', '2. Ego (Lite) 上传图文配图', '3. 选配乐填文案并挂车', '4. 回写作品 ID 同步赛马榜'],
-        };
+        return actionMeta('note.publish', pickPlatform(data, 'note.publish', refs.publishPlatform), base);
       }
       if (primary === 'video') {
-        return {
-          cmd: 'publish_video',
-          skillName: 'publish-video',
-          skill: 'Skill: 抖店视频发布挂车',
-          rule: '通过 Ego (Lite) 打开抖店短视频运营页，上传 9:16 带货视频（≤100MB）、填标题正文话题并挂载已上架商品卡发布；遇登录验证暂停支持断点续跑。',
-          steps: ['1. 本地视频与挂车校验', '2. Ego (Lite) 上传带货视频', '3. 填文案并挂载商品卡', '4. 回写视频 ID 同步赛马榜'],
-        };
+        return actionMeta('video.publish', pickPlatform(data, 'video.publish', refs.publishPlatform), base);
       }
       if (primary === 'mixed') {
-        return {
+        return actionMeta('card.publish', pickPlatform(data, 'card.publish', refs.publishPlatform), Object.assign({}, base, {
           cmd: 'publish_batch',
-          skillName: 'publish-product',
-          skill: 'Skill: 抖店多载体批量发布',
-          rule: '按每条队列载体（商品卡 / 图文 / 视频）自动路由对应发布脚本与本地硬锁校验；随机间隔 15~45s，遇登录验证暂停支持断点续跑。',
-          steps: ['1. 本地多载体硬锁校验', '2. Ego (Lite) 按载体路由发布', '3. 写入素材并上架/挂车', '4. 回写抖店 ID 同步赛马榜'],
-        };
+          skill: 'Skill: 多载体批量发布',
+          rule: '按每条队列载体（商品卡 / 图文 / 视频）自动路由对应平台包的发布脚本与本地硬锁校验；随机间隔 15~45s，遇登录验证暂停并支持断点续跑。',
+          steps: ['1. 本地多载体硬锁校验', '2. Ego (Lite) 按载体路由发布', '3. 写入素材并上架/挂车', '4. 回写作品 ID 同步赛马榜'],
+        }));
       }
-      if (refs.isProductListing || primary === 'card') {
-        if (String(refs.publishPlatform || '').toLowerCase() === 'xhs') {
-          return {
-            cmd: 'list_xhs_product',
-            skillName: 'publish-product',
-            skill: 'Skill: 小红书千帆商品上架',
-            rule: '通过 Ego (Lite) 打开小红书千帆发布商品页（ark.xiaohongshu.com/app-item/good/create），上传商品主图、填写标题、售价（严禁低于底价）与库存并提交上架。',
-            steps: ['1. 本地底价与合规校验', '2. Ego (Lite) 打开千帆传主图', '3. 填标题售价库存并提交', '4. 回写商品 ID 同步知识库'],
-          };
-        }
-        return Object.assign({}, base, { cmd: 'publish_card' });
-      }
-      return Object.assign({}, base, { cmd: 'publish_card' });
+      return actionMeta('card.publish', pickPlatform(data, 'card.publish', refs.publishPlatform), Object.assign({}, base, { cmd: 'publish_card' }));
     }
 
     if (command === 'generate_image') {
@@ -196,55 +336,22 @@
 
     if (command === 'fetch_metrics') {
       if (refs.mode === 'sync_products') {
-        if (String(refs.syncPlatform || '').toLowerCase() === 'xhs') {
-          return {
-            cmd: 'sync_xhs_products',
-            skillName: 'fetch-metrics',
-            skill: 'Skill: 小红书千帆商品同步',
-            rule: '连接小红书千帆商品管理页（ark.xiaohongshu.com/app-item/list/shelf）扫描在售商品，按商品 ID 去重，增量导入缺失商品的主图、SKU 与底价。',
-            steps: ['1. 扫描小红书千帆在售商品', '2. 比对商品 ID 过滤已有档案', '3. 下载主图与 SKU 信息', '4. 逐条实时落库知识库'],
-          };
-        }
-        return {
-          cmd: 'sync_products',
-          skillName: 'fetch-metrics',
-          skill: 'Skill: 抖店在售商品增量同步',
-          rule: '分页扫描抖店「售卖中」商品，严格按编码/商品 ID 去重，仅导入产品库缺失商品卡的完整主图、详情图、SKU 与属性。',
-          steps: ['1. 扫描抖店在售商品列表', '2. 比对编码过滤已有商品', '3. 拉取详情并离线存素材', '4. 逐条实时落库产品库'],
-        };
-      }
-      if (String(refs.platform || '').toLowerCase() === 'xhs') {
-        return {
-          cmd: 'fetch_xhs_metrics',
-          skillName: 'fetch-note-metrics',
-          skill: 'Skill: 小红书数据同步',
-          rule: '连接小红书创作者后台与千帆后台，自动认领手机端已发实况笔记并回写曝光、点击、互动与成交订单；未登录时熔断暂停。',
-          steps: ['1. 连接小红书创作者后台', '2. 拉取曝光/点击/互动与千帆成交', '3. 自动认领手机端已发笔记', '4. 更新赛马榜与进化信号'],
-        };
+        return actionMeta('products.sync', pickPlatform(data, 'products.sync', refs.syncPlatform), base);
       }
       var fCt = refs.contentType || (fb && fb.site === 'douyinNote' ? 'note' : (fb && fb.site === 'douyinVideo' ? 'video' : 'all'));
-      if (fCt === 'note') {
-        return {
-          cmd: 'fetch_note_metrics',
-          skillName: 'fetch-note-metrics',
-          skill: 'Skill: 罗盘图文数据同步',
-          rule: '连接抖店罗盘图文分析页，优先拦截 XHR/Fetch JSON 获取曝光、商品点击与成交订单；登录失效或异常立即熔断保护历史数据。',
-          steps: ['1. 连接罗盘图文分析页', '2. 拦截 XHR JSON 提取数据', '3. 完整性校验与异常熔断', '4. 更新赛马榜与记忆权重'],
-        };
+      if (fCt === 'all') {
+        // 未指定载体：只有显式选过平台才展示该平台的取数文案，否则沿用通用「赛马数据同步」。
+        if (!refs.platform) return base;
+        return actionMeta('note.sync', pickPlatform(data, ['note.sync', 'card.sync', 'video.sync'], refs.platform), base);
       }
-      if (fCt === 'video') {
-        return {
-          cmd: 'fetch_video_metrics',
-          skillName: 'fetch-video-metrics',
-          skill: 'Skill: 罗盘视频数据同步',
-          rule: '连接抖店罗盘短视频分析页，优先拦截 XHR/Fetch JSON 获取播放、商品点击与成交订单；登录失效或异常立即熔断保护历史数据。',
-          steps: ['1. 连接罗盘短视频分析页', '2. 拦截 XHR JSON 提取数据', '3. 完整性校验与异常熔断', '4. 更新赛马榜与记忆权重'],
-        };
-      }
-      if (fCt === 'card') {
-        return Object.assign({}, base, { cmd: 'fetch_card_metrics' });
-      }
-      return base;
+      var syncCaps = fCt === 'video'
+        ? ['video.sync', 'note.sync']
+        : (fCt === 'card' ? ['card.sync', 'note.sync'] : ['note.sync', 'card.sync']);
+      var fPlat = pickPlatform(data, syncCaps, refs.platform);
+      var fCap = fPlat
+        ? (syncCaps.filter(function (c) { return capsOfPlatform(fPlat).indexOf(c) >= 0; })[0] || syncCaps[0])
+        : syncCaps[0];
+      return actionMeta(fCap, fPlat, base);
     }
 
     if (command === 'delist_product') {
@@ -254,25 +361,13 @@
         if (rHit) delCt = getItemContentType(rHit);
       }
       if (delCt === 'note') {
-        return {
-          cmd: 'cleanup_note',
-          skillName: 'cleanup-note',
-          skill: 'Skill: 零曝光图文清理',
-          rule: '防误删硬锁仅放行 orders === 0 && exposure === 0 的图文，严禁清理已出单或有曝光作品；清理后沉淀禁止词。',
-          steps: ['1. 硬锁核验零曝光图文', '2. Ego (Lite) 隐藏/删除作品', '3. 沉淀负向禁止词根', '4. 更新赛马榜状态'],
-        };
+        return actionMeta('note.cleanup', pickPlatform(data, 'note.cleanup', refs.platform), base);
       }
       if (delCt === 'video') {
-        return {
-          cmd: 'cleanup_video',
-          skillName: 'cleanup-video',
-          skill: 'Skill: 零播放视频清理',
-          rule: '防误删硬锁仅放行 orders === 0 && exposure === 0 的视频，严禁清理已出单或有播放作品；清理后沉淀禁止词。',
-          steps: ['1. 硬锁核验零播放视频', '2. Ego (Lite) 隐藏/删除视频', '3. 沉淀负向禁止词根', '4. 更新赛马榜状态'],
-        };
+        return actionMeta('video.cleanup', pickPlatform(data, 'video.cleanup', refs.platform), base);
       }
       if (delCt === 'card') {
-        return Object.assign({}, base, { cmd: 'delist_card' });
+        return actionMeta('card.cleanup', pickPlatform(data, 'card.cleanup', refs.platform), Object.assign({}, base, { cmd: 'delist_card' }));
       }
       return Object.assign({}, base, { cmd: 'cleanup_zero' });
     }
@@ -280,33 +375,8 @@
     return base;
   }
 
-  // 平台文案守卫：未安装抖音时，抖店专属 Skill/描述统统换成已装平台的等价文案（AGENTS.md §3.4 文案去噪）。
-  // 返回 { dyOn, xhsOn }：平台列表未加载时两者都视为已装，保持旧文案不闪变。
-  function platformFlags(data) {
-    var rows = (data && Array.isArray(data.platforms)) ? data.platforms : [];
-    if (!rows.length) return { dyOn: true, xhsOn: true };
-    var has = function (id) { return rows.some(function (p) { return p && p.id === id; }); };
-    return { dyOn: has('douyin'), xhsOn: has('xhs') };
-  }
-
   function resolveTaskMeta(command, contextRefs, data, fallbackContext) {
-    var meta = resolveTaskMetaBase(command, contextRefs, data, fallbackContext);
-    var flags = platformFlags(data);
-    if (flags.dyOn) return meta;
-    var xhsSkillName = {
-      publish_product: 'publish-product-xhs',
-      publish_note: 'publish-note-xhs',
-      publish_xhs_note: 'publish-note-xhs',
-      fetch_metrics: 'fetch-note-metrics-xhs',
-      fetch_note_metrics: 'fetch-note-metrics-xhs',
-      sync_shop_products: 'sync-products-xhs',
-    }[meta.cmd];
-    return Object.assign({}, meta, {
-      skillName: xhsSkillName || meta.skillName,
-      skill: String(meta.skill || ''),
-      rule: String(meta.rule || '').replace('抖店', '小红书千帆').replace('罗盘', '创作者数据后台'),
-      steps: (meta.steps || []).map(function (s) { return String(s).replace('抖店', '千帆'); }),
-    });
+    return resolveTaskMetaBase(command, contextRefs, data, fallbackContext);
   }
 
   var ICONS = {
@@ -1432,6 +1502,11 @@
     function channelText(sep) {
       var labels = platformList().map(function (p) { return p && p.label; }).filter(Boolean);
       return labels.length ? labels.join(sep || ' / ') : '平台';
+    }
+    // 首个声明某能力的已装平台（供快捷入口预填 publishPlatform / syncPlatform）。
+    function firstCapPlatform(caps) {
+      var ids = platformIdsForCaps(ui.data, caps);
+      return ids.length > 0 ? ids[0] : '';
     }
 
     function findProfileForRecord(id, douyinProductId) {
@@ -3169,6 +3244,19 @@
         refs.maxImportPerRun = Math.max(1, Math.min(200, Number.isFinite(limVal) && limVal > 0 ? limVal : 10));
       }
       refs.avoidZeroExposure = Boolean(negChip);
+      // 平台默认值：按 capabilities 选第一个声明该能力的已装平台，避免后端落到未安装平台的默认值。
+      if (m.command === 'publish_product' && refs.mode !== 'relist' && !refs.publishPlatform) {
+        var pubBatchD = describeQueueBatch(queueItemsForState(ui.data, refs));
+        var pubCapsD = pubBatchD.primary === 'mixed'
+          ? ['card.publish', 'note.publish', 'video.publish']
+          : [pubBatchD.primary === 'note' ? 'note.publish' : (pubBatchD.primary === 'video' ? 'video.publish' : 'card.publish')];
+        var pubIdsD = platformIdsForCaps(ui.data, pubCapsD);
+        if (pubIdsD.length > 0) refs.publishPlatform = pubIdsD[0];
+      }
+      if (refs.mode === 'sync_products' && !refs.syncPlatform) {
+        var syncIdsD = platformIdsForCaps(ui.data, ['products.sync']);
+        if (syncIdsD.length > 0) refs.syncPlatform = syncIdsD[0];
+      }
       var sendPrompt = m.prompt;
       if (m.command === 'generate_image') {
         if (m.promptEditedByUser && String(m.prompt || '').trim()) {
@@ -5649,12 +5737,17 @@
     function renderTaskModal() {
       var m = ui.taskModal;
       if (!m) return '';
-      // 平台入口守卫：只渲染已启用平台（/state.platforms 读模型），未启用则按钮不出现。
-      var isPlatformOn = function (pid) {
-        var list = (ui.data && Array.isArray(ui.data.platforms)) ? ui.data.platforms : null;
-        if (!list) return true;
-        return list.some(function (p) { return p && p.id === pid; });
-      };
+      // 发布/同步平台候选：按 platforms[].capabilities 计算，未声明该能力的平台不出现对应按钮。
+      var pubBatch = describeQueueBatch(queueItemsForState(ui.data, m.contextRefs));
+      var pubCaps = pubBatch.primary === 'mixed'
+        ? ['card.publish', 'note.publish', 'video.publish']
+        : [pubBatch.primary === 'note' ? 'note.publish' : (pubBatch.primary === 'video' ? 'video.publish' : 'card.publish')];
+      var pubPlatIds = platformIdsForCaps(ui.data, pubCaps);
+      var pubPlatNow = String((m.contextRefs && m.contextRefs.publishPlatform) || '').toLowerCase();
+      if (pubPlatIds.indexOf(pubPlatNow) < 0) pubPlatNow = pubPlatIds[0] || '';
+      var syncPlatIds = platformIdsForCaps(ui.data, ['products.sync']);
+      var syncPlatNow = String((m.contextRefs && m.contextRefs.syncPlatform) || '').toLowerCase();
+      if (syncPlatIds.indexOf(syncPlatNow) < 0) syncPlatNow = syncPlatIds[0] || '';
       var meta = resolveTaskMeta(m.command, m.contextRefs, ui.data, m.task && m.task.fallbackContext);
       var task = m.task;
       var isDispatched = Boolean(task);
@@ -6131,7 +6224,7 @@
             + '<button type="button" id="eaToggleSkillRule" class="ea-meta-link">' + (m.showRule ? '收起约束' : '查看约束') + '</button>'
             + '</div>'
             + (m.showRule ? '<div class="ea-rule-box" style="font-size:12px">' + esc(meta.rule) + '</div>' : '')
-            + ((m.command === 'publish_product' && !(m.contextRefs && m.contextRefs.mode === 'relist') && ((m.contextRefs && m.contextRefs.publishPlatform) || 'xhs') === 'xhs')
+            + ((m.command === 'publish_product' && !(m.contextRefs && m.contextRefs.mode === 'relist') && pubPlatNow === 'xhs')
               ? (m.contextRefs && m.contextRefs.isProductListing
                 ? '<div style="font-size:11.5px;color:#52525b;background:#fff5f6;border:1px solid #fecdd3;border-radius:8px;padding:7px 10px">将通过 Ego (Lite) 打开小红书千帆发布商品页（ark.xiaohongshu.com/app-item/good/create），自动上传主图并填写标题、售价与库存上架。</div>'
                 : '<div style="font-size:11.5px;color:#52525b;background:#fff5f6;border:1px solid #fecdd3;border-radius:8px;padding:7px 10px">小红书千帆网页端支持自动发布<strong>静态图文</strong>（入口：ark.xiaohongshu.com/app-note/publisher）；含实况动态效果请使用「入相册 + 发布码」手机端发。</div>')
@@ -6887,24 +6980,22 @@
                   + '</span>'
                 : '')
             : ((m.command === 'publish_product' && !(m.contextRefs && m.contextRefs.mode === 'relist') && !isDispatched)
-              ? '<span class="ea-seg" style="padding:2px" title="选择发布平台：小红书千帆（静态图文）或抖店">'
-                + (isPlatformOn('xhs')
-                  ? '<button type="button" class="ea-seg-btn sm ' + (((m.contextRefs && m.contextRefs.publishPlatform) || 'xhs') === 'xhs' ? 'active' : '') + '" data-modal-pub-platform="xhs">小红书</button>'
-                  : '')
-                + (isPlatformOn('douyin')
-                  ? '<button type="button" class="ea-seg-btn sm ' + ((m.contextRefs && m.contextRefs.publishPlatform) === 'douyin' ? 'active' : '') + '" data-modal-pub-platform="douyin">抖音</button>'
-                  : '')
-                + '</span>'
+              ? (pubPlatIds.length > 0
+                ? '<span class="ea-seg" style="padding:2px" title="选择发布平台（按已装平台声明的能力）">'
+                  + pubPlatIds.map(function (pid) {
+                    return '<button type="button" class="ea-seg-btn sm ' + (pubPlatNow === pid ? 'active' : '') + '" data-modal-pub-platform="' + esc(pid) + '">' + esc(platformLabelOf(ui.data, pid)) + '</button>';
+                  }).join('')
+                  + '</span>'
+                : '')
                 + (m.badge ? '<span class="ea-tag" style="font-size:11px;max-width:260px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">' + esc(m.badge) + '</span>' : '')
               : ((m.command === 'fetch_metrics' && m.contextRefs && m.contextRefs.mode === 'sync_products' && !isDispatched)
-                ? '<span class="ea-seg" style="padding:2px" title="选择同步店铺平台：小红书千帆或抖店">'
-                  + (isPlatformOn('xhs')
-                    ? '<button type="button" class="ea-seg-btn sm ' + (((m.contextRefs && m.contextRefs.syncPlatform) || 'xhs') === 'xhs' ? 'active' : '') + '" data-modal-sync-platform="xhs">小红书</button>'
-                    : '')
-                  + (isPlatformOn('douyin')
-                    ? '<button type="button" class="ea-seg-btn sm ' + ((m.contextRefs && m.contextRefs.syncPlatform) === 'douyin' ? 'active' : '') + '" data-modal-sync-platform="douyin">抖音</button>'
-                    : '')
-                  + '</span>'
+                ? (syncPlatIds.length > 0
+                  ? '<span class="ea-seg" style="padding:2px" title="选择同步店铺平台（按已装平台声明的能力）">'
+                    + syncPlatIds.map(function (pid) {
+                      return '<button type="button" class="ea-seg-btn sm ' + (syncPlatNow === pid ? 'active' : '') + '" data-modal-sync-platform="' + esc(pid) + '">' + esc(platformLabelOf(ui.data, pid)) + '</button>';
+                    }).join('')
+                    + '</span>'
+                  : '')
                   + (m.badge ? '<span class="ea-tag" style="font-size:11px;max-width:260px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">' + esc(m.badge) + '</span>' : '')
                 : (m.badge ? '<span class="ea-tag" style="font-size:11px;max-width:340px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">' + esc(m.badge) + '</span>' : '')))))
         + '</div>'
@@ -6930,7 +7021,7 @@
             + '<button type="button" id="eaToggleSkillRule" class="ea-meta-link">' + (m.showRule ? '收起约束' : '查看约束') + '</button>'
             + '</div>'
             + (m.showRule ? '<div class="ea-rule-box" style="font-size:12px">' + esc(meta.rule) + '</div>' : '')
-            + ((m.command === 'publish_product' && !(m.contextRefs && m.contextRefs.mode === 'relist') && ((m.contextRefs && m.contextRefs.publishPlatform) || 'xhs') === 'xhs')
+            + ((m.command === 'publish_product' && !(m.contextRefs && m.contextRefs.mode === 'relist') && pubPlatNow === 'xhs')
               ? (m.contextRefs && m.contextRefs.isProductListing
                 ? '<div style="font-size:11.5px;color:#52525b;background:#fff5f6;border:1px solid #fecdd3;border-radius:8px;padding:7px 10px">将通过 Ego (Lite) 打开小红书千帆发布商品页（ark.xiaohongshu.com/app-item/good/create），自动上传主图并填写标题、售价与库存上架。</div>'
                 : '<div style="font-size:11.5px;color:#52525b;background:#fff5f6;border:1px solid #fecdd3;border-radius:8px;padding:7px 10px">小红书千帆网页端支持自动发布<strong>静态图文</strong>（入口：ark.xiaohongshu.com/app-note/publisher）；含实况动态效果请使用「入相册 + 发布码」手机端发。</div>')
@@ -8529,7 +8620,7 @@
           heading: '发布图文',
           badge: '已选 ' + batchInfo.summary,
           prompt: '通过 Ego (Lite) 打开小红书千帆发布已勾选的 ' + batchInfo.summary + '（静态图文）',
-          contextRefs: { queueIds: selIds, publishPlatform: 'xhs' },
+          contextRefs: { queueIds: selIds, publishPlatform: firstCapPlatform(['card.publish', 'note.publish', 'video.publish']) },
         });
         return;
       }
@@ -8966,7 +9057,7 @@
               prompt: isNoteRepub
                 ? ('通过 Ego (Lite) 打开小红书千帆发布静态图文「' + qItem.title + '」')
                 : ('通过 Ego (Lite) 发布' + rpLbl + '「' + qItem.title + '」至抖店'),
-              contextRefs: { queueIds: [qItem.id], ...(isNoteRepub ? { publishPlatform: 'xhs' } : {}) },
+              contextRefs: { queueIds: [qItem.id], ...(isNoteRepub ? { publishPlatform: firstCapPlatform(['note.publish']) } : {}) },
             });
           });
         }).catch(function (err) { showToast(err.message); });
@@ -9149,7 +9240,7 @@
           heading: '同步店铺商品',
           badge: '仅同步「在售」缺失商品与主图 SKU',
           prompt: '连接 Ego (Lite) 扫描小红书千帆在售商品，增量导入知识库缺失商品的主图、SKU 与底价（逐条落库）',
-          contextRefs: { mode: 'sync_products', syncPlatform: 'xhs', maxImportPerRun: 10 },
+          contextRefs: { mode: 'sync_products', syncPlatform: firstCapPlatform(['products.sync']), maxImportPerRun: 10 },
         });
         return;
       }
@@ -9757,7 +9848,7 @@
                 heading: '商品上架',
                 badge: listTitle,
                 prompt: '通过 Ego (Lite) 将商品「' + listTitle + '」上架到小红书千帆店铺（ark.xiaohongshu.com/app-item/good/create）',
-                contextRefs: { queueIds: [qItem.id], publishPlatform: 'xhs', isProductListing: true },
+                contextRefs: { queueIds: [qItem.id], publishPlatform: firstCapPlatform(['card.publish']), isProductListing: true },
               });
             });
           })

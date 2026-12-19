@@ -8397,16 +8397,21 @@ test('图文发布窗口支持小红书千帆静态图文发布（ark.xiaohongsh
   const raceAfter = stAfter.raceMetrics.find((r) => r.noteId === noteId);
   assert.ok(raceAfter && raceAfter.platform === 'xhs' && raceAfter.xhsNoteId === '6ac88800000000001b009999');
 
-  // 3. 前端发布窗口平台切换与脚本入口防回归
+  // 3. 前端发布窗口平台按钮按能力渲染 + 脚本入口防回归
   const clientSrc = fs.readFileSync(new URL('../client.js', import.meta.url), 'utf8');
   const scriptSrc = readScriptSource('xhs-note-publish.mjs');
   assert.ok(
-    clientSrc.includes('data-modal-pub-platform="xhs"')
-      && clientSrc.includes('data-modal-pub-platform="douyin"')
+    clientSrc.includes('data-modal-pub-platform="\' + esc(pid) + \'"')
+      && clientSrc.includes('platformIdsForCaps(ui.data, pubCaps)')
       && clientSrc.includes("cmd: 'publish_xhs_note'")
       && clientSrc.includes("site === 'xhsArkNote'")
       && clientSrc.includes('⚠ 触发原因：'),
-    '发布窗口必须支持小红书/抖音平台切换且自愈窗口始终显示执行信息流',
+    '发布窗口平台按钮须按 platforms[].capabilities 渲染且自愈窗口始终显示执行信息流',
+  );
+  assert.equal(
+    clientSrc.includes('data-modal-pub-platform="douyin"'),
+    false,
+    '发布窗口不得再写死平台按钮（S9 起由平台清单能力驱动）',
   );
   assert.ok(
     scriptSrc.includes('https://ark.xiaohongshu.com/app-note/publisher?source=noteCreation-CreateCard')
@@ -8456,15 +8461,20 @@ test('同步店铺商品支持小红书千帆店铺 + 全局任务（发布/同�
   assert.ok(imported, '小红书千帆商品应已实时落库至产品档案');
   assert.equal(imported.minPrice, 29.9);
 
-  // 前端：同步窗口支持小红书/抖音切换 + 全局任务队列展示全部任务类型 + 关闭弹窗转入后台提示
+  // 前端：同步窗口平台按钮按能力渲染 + 全局任务队列展示全部任务类型 + 关闭弹窗转入后台提示
   const clientSrc = fs.readFileSync(new URL('../client.js', import.meta.url), 'utf8');
   assert.ok(
-    clientSrc.includes('data-modal-sync-platform="xhs"')
-      && clientSrc.includes('data-modal-sync-platform="douyin"')
+    clientSrc.includes('data-modal-sync-platform="\' + esc(pid) + \'"')
+      && clientSrc.includes("platformIdsForCaps(ui.data, ['products.sync'])")
       && clientSrc.includes("cmd: 'sync_xhs_products'")
       && clientSrc.includes('全局任务队列')
       && clientSrc.includes('任务已转入后台队列运行'),
-    '同步弹窗平台切换与全局任务队列防回归必须完整接入',
+    '同步弹窗平台按钮须按 platforms[].capabilities 渲染（未声明商品的平台不出现）且全局任务队列防回归',
+  );
+  assert.equal(
+    clientSrc.includes('data-modal-sync-platform="douyin"'),
+    false,
+    '同步弹窗不得再写死平台按钮（S9 起由平台清单能力驱动）',
   );
   assert.equal(
     clientSrc.includes("tk.command === 'generate_image' && (tk.status === 'pending'"),

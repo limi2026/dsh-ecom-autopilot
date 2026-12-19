@@ -4619,7 +4619,7 @@ export function createService(store, options = {}) {
       mediaAssets: listMediaAssets(state),
       viralRefs: buildViralRefs(scoped, { sortBy: 'hasOrder' }).items,
       queue: scoped.queue,
-      // 已装平台读模型：前端只渲染这个列表里的平台入口（未启用即不出现）。
+      // 已装平台读模型：前端只渲染这个列表里的平台入口（未启用即不出现），并按 capabilities 决定按钮。
       platforms: listEnabledPlatforms(state).map((p) => ({
         id: p.id,
         label: p.label,
@@ -4627,6 +4627,11 @@ export function createService(store, options = {}) {
         cart: p.cart !== false,
         metricsIdField: p.metricsIdField || '',
         capabilities: Object.keys(p.capabilities || {}),
+        // 能力 → Skill 名：前端「原子命令 + Skill」核对行直接用清单值，不再写死。
+        skills: Object.entries(p.capabilities || {}).reduce((acc, [k, c]) => {
+          if (c && c.skill) acc[k] = c.skill;
+          return acc;
+        }, {}),
       })),
       raceMetrics: raceInfo.items,
       gpmBaseline: raceInfo.gpmBaseline,
