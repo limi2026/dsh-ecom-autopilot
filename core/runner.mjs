@@ -5019,9 +5019,10 @@ export function createTaskRunner({ store, service, selectorsStore, getDshCtx = (
 
     // Xiaohongshu Creator + Ark (千帆) auto-sync & mobile-published auto-claim
     if (platformHint === 'xhs') {
+      const xhsFetchExec = resolveExec({ platform: 'xhs', contentType: 'note', action: 'sync' });
       appendLog(task.taskId, '正在连接小红书创作者服务平台 + 千帆后台抓取笔记数据并自动认领已发布作品…', 1);
       const authShot = makeAuthScreenshotTarget(task.taskId);
-      const xhsRes = await runEgoScript('xhs-metrics.mjs', {
+      const xhsRes = await runEgoScript(xhsFetchExec.script, {
         taskSpaceName: selectors.taskSpaceName || 'ecom-autopilot',
         enableArkEnrich: true,
         ...authShot,
@@ -5087,9 +5088,10 @@ export function createTaskRunner({ store, service, selectorsStore, getDshCtx = (
       const targetProductIds = liveCards.map((r) => r.douyinProductId).filter(Boolean);
       appendLog(task.taskId, `正在通过 XHR/Fetch JSON 同步 ${liveCards.length} 条在投商品卡数据`, 1);
       const authShot = makeAuthScreenshotTarget(task.taskId);
-      const res = await runEgoScript(getAdapter('card').executors.sync, {
+      const cardSyncExec = resolveExec({ platform: DEFAULT_PLATFORM, contentType: 'card', action: 'sync' });
+      const res = await runEgoScript(cardSyncExec.script, {
         taskSpaceName: selectors.taskSpaceName || 'ecom-autopilot',
-        selectors: selectors.douyin,
+        selectors: selectors[cardSyncExec.selectors] || {},
         targetProductIds,
         ...authShot,
       }, (step, msg) => appendLog(task.taskId, msg, step));
@@ -5109,8 +5111,8 @@ export function createTaskRunner({ store, service, selectorsStore, getDshCtx = (
         }
         partialFailures.push({
           label: '商品卡',
-          site: 'douyin',
-          skillName: getAdapter('card').skills.sync,
+          site: cardSyncExec.site,
+          skillName: cardSyncExec.skill,
           res,
         });
         appendLog(task.taskId, `商品卡取数暂未命中（${res.stage}：${res.reason}），继续同步其余载体…`, 2);
@@ -5125,9 +5127,10 @@ export function createTaskRunner({ store, service, selectorsStore, getDshCtx = (
       const targetTitles = liveNotes.map((r) => r.title).filter(Boolean);
       appendLog(task.taskId, `正在通过罗盘 XHR/Fetch JSON 同步 ${liveNotes.length} 条带货图文曝光/点击/出单数据`, 2);
       const authShot = makeAuthScreenshotTarget(task.taskId);
-      const noteRes = await runEgoScript(getAdapter('note').executors.sync, {
+      const noteSyncExec = resolveExec({ platform: DEFAULT_PLATFORM, contentType: 'note', action: 'sync' });
+      const noteRes = await runEgoScript(noteSyncExec.script, {
         taskSpaceName: selectors.taskSpaceName || 'ecom-autopilot',
-        selectors: selectors.douyinNote,
+        selectors: selectors[noteSyncExec.selectors] || {},
         targetNoteIds,
         targetTitles,
         ...authShot,
@@ -5152,8 +5155,8 @@ export function createTaskRunner({ store, service, selectorsStore, getDshCtx = (
         }
         partialFailures.push({
           label: '图文',
-          site: 'douyinNote',
-          skillName: getAdapter('note').skills.sync,
+          site: noteSyncExec.site,
+          skillName: noteSyncExec.skill,
           res: noteRes,
         });
         appendLog(task.taskId, `图文罗盘取数异常（${noteRes.stage}：${noteRes.reason}），继续同步其余载体…`, 2);
@@ -5168,9 +5171,10 @@ export function createTaskRunner({ store, service, selectorsStore, getDshCtx = (
       const targetTitles = liveVideos.map((r) => r.title).filter(Boolean);
       appendLog(task.taskId, `正在通过罗盘 XHR/Fetch JSON 同步 ${liveVideos.length} 条带货视频播放/点击/出单数据`, 2);
       const authShot = makeAuthScreenshotTarget(task.taskId);
-      const vidRes = await runEgoScript(getAdapter('video').executors.sync, {
+      const videoSyncExec = resolveExec({ platform: DEFAULT_PLATFORM, contentType: 'video', action: 'sync' });
+      const vidRes = await runEgoScript(videoSyncExec.script, {
         taskSpaceName: selectors.taskSpaceName || 'ecom-autopilot',
-        selectors: selectors.douyinVideo,
+        selectors: selectors[videoSyncExec.selectors] || {},
         targetVideoIds,
         targetTitles,
         ...authShot,
@@ -5195,8 +5199,8 @@ export function createTaskRunner({ store, service, selectorsStore, getDshCtx = (
         }
         partialFailures.push({
           label: '视频',
-          site: 'douyinVideo',
-          skillName: getAdapter('video').skills.sync,
+          site: videoSyncExec.site,
+          skillName: videoSyncExec.skill,
           res: vidRes,
         });
         appendLog(task.taskId, `视频罗盘取数异常（${vidRes.stage}：${vidRes.reason}）`, 2);
