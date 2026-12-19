@@ -4617,6 +4617,7 @@ export function createTaskRunner({ store, service, selectorsStore, getDshCtx = (
 
       const cardPublishPlatform = String(task.contextRefs?.publishPlatform || 'douyin').toLowerCase();
       const isXhsCardPub = cardPublishPlatform === 'xhs';
+      const cardPubExec = resolveExec({ platform: cardPublishPlatform, contentType: 'card', action: 'publish' });
       const allMainPaths = profileMains.map((f) => store.resolveMediaFile(f)).filter(Boolean);
       const firstSpecStock = Number((profile?.specs || [])[0]?.stock || 100);
       const mainVideoFile = String((setMedia && setMedia.mainVideo) || profile?.mainVideo || '').trim();
@@ -4644,11 +4645,11 @@ export function createTaskRunner({ store, service, selectorsStore, getDshCtx = (
 
       const authShot = makeAuthScreenshotTarget(task.taskId);
       const proofShot = makeProofScreenshotTarget(task.taskId, isXhsCardPub ? 'xhs_prod_pub' : 'pub');
-      const res = await runEgoScript(isXhsCardPub ? 'xhs-product-publish.mjs' : 'douyin-publish.mjs', {
+      const res = await runEgoScript(cardPubExec.script, {
         _taskId: task.taskId,
         taskSpaceName: selectors.taskSpaceName || 'ecom-autopilot',
-        selectors: isXhsCardPub ? (selectors.xhsArk || {}) : selectors.douyin,
-        ...(isXhsCardPub ? { createUrl: 'https://ark.xiaohongshu.com/app-item/good/create', mainImagePaths: allMainPaths, stock: firstSpecStock, minPrice: profile?.minPrice || qItem.price, specItems } : {}),
+        selectors: selectors[cardPubExec.selectors] || {},
+        ...(isXhsCardPub ? { createUrl: cardPubExec.publishUrl, mainImagePaths: allMainPaths, stock: firstSpecStock, minPrice: profile?.minPrice || qItem.price, specItems } : {}),
         mainCardCode,
         title: qItem.title,
         price: qItem.price,
@@ -4674,9 +4675,9 @@ export function createTaskRunner({ store, service, selectorsStore, getDshCtx = (
           updateTaskState(task.taskId, {
             authPrompt: buildAuthPrompt(
               res,
-              isXhsCardPub
-                ? 'https://ark.xiaohongshu.com/app-item/good/create'
-                : (selectors.douyin?.productListUrl || 'https://fxg.jinritemai.com/login/common'),
+              cardPubExec.publishUrl
+                || selectors.douyin?.productListUrl
+                || 'https://fxg.jinritemai.com/login/common',
             ),
             elapsedMs: Date.now() - started,
           });
@@ -4688,12 +4689,12 @@ export function createTaskRunner({ store, service, selectorsStore, getDshCtx = (
           runnerMode: 'agent_fallback',
           error: res.reason,
           fallbackContext: {
-            site: isXhsCardPub ? 'xhsArk' : 'douyin',
+            site: cardPubExec.site,
             contentType: 'card',
             code: res.code,
             stage: res.stage,
             reason: res.reason,
-            url: res.url || (isXhsCardPub ? 'https://ark.xiaohongshu.com/app-item/good/create' : ''),
+            url: res.url || cardPubExec.publishUrl || '',
             snapshot: res.snapshot || '',
             queueId: qid,
             mainCardCode,
