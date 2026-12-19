@@ -4813,7 +4813,7 @@ export function createTaskRunner({ store, service, selectorsStore, getDshCtx = (
           error: res.reason,
           authPrompt: buildAuthPrompt(
             res,
-            syncExec.publishUrl
+            syncExec.landingUrl
               || selectors.douyin?.productListUrl
               || 'https://fxg.jinritemai.com/login/common',
           ),
@@ -4835,7 +4835,7 @@ export function createTaskRunner({ store, service, selectorsStore, getDshCtx = (
           code: res.code,
           stage: res.stage,
           reason: res.reason,
-          url: res.url || syncExec.publishUrl || '',
+          url: res.url || syncExec.landingUrl || '',
           snapshot: res.snapshot || '',
           mode: 'sync_products',
           syncPlatform,

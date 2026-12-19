@@ -121,6 +121,8 @@ export function resolve({ platform, contentType = '', action = '' } = {}) {
     selectors: cap.selectors || '',
     site: cap.site || '',
     publishUrl: cap.publishUrl || '',
+    // 非发布类能力（店铺同步/巡检等）的落地页：用于登录跳转与回退上下文，语义上区别于发布页。
+    landingUrl: cap.landingUrl || '',
   };
 }
 

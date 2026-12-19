@@ -17,7 +17,7 @@
   "capabilities": {
     "note.publish": {
       "script": "xhs-note-publish.mjs",
-      "skill": "publish-note",
+      "skill": "publish-note-xhs",
       "selectors": "xhsArk",
       "site": "xhsArkNote",
       "publishUrl": "https://ark.xiaohongshu.com/app-note/publisher?source=noteCreation-CreateCard"
@@ -39,7 +39,7 @@
       "skill": "sync-products-xhs",
       "selectors": "xhsArk",
       "site": "xhsArk",
-      "publishUrl": "https://ark.xiaohongshu.com/app-item/list/shelf"
+      "landingUrl": "https://ark.xiaohongshu.com/app-item/list/shelf"
     },
     "case.patrol": {
       "script": "xhs-patrol.mjs",
