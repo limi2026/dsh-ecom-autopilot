@@ -25,7 +25,8 @@
     "server.mjs",
     "cordis.patch.yml",
     "core",
-    "scripts"
+    "scripts",
+    "platforms"
   ],
   "engines": {
     "node": ">=22.19.0"

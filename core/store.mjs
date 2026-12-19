@@ -16,6 +16,7 @@ import {
   todayDateString,
 } from './models.mjs';
 import { checkQueueItemConsistency } from './guards.mjs';
+import { ensurePlatformState } from './platforms/registry.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 export const DEFAULT_PLUGIN_ROOT = path.resolve(__dirname, '..');
@@ -471,7 +472,8 @@ export class Store {
               }
             }
           }
-          const migrated = migrateSubCardsToImageSets(this._state) || sceneLibBootstrapped;
+          const migrated = migrateSubCardsToImageSets(this._state) || sceneLibBootstrapped
+            || ensurePlatformState(this._state);
           this._lastMtimeMs = mtimeMs;
           if (migrated) this.persist();
         }
@@ -482,6 +484,7 @@ export class Store {
     }
     if (!this._state) {
       this._state = buildSeedState(this.mediaRoot);
+      ensurePlatformState(this._state);
       this.persist();
     }
     return this._state;

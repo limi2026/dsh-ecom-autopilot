@@ -5574,6 +5574,12 @@
     function renderTaskModal() {
       var m = ui.taskModal;
       if (!m) return '';
+      // 平台入口守卫：只渲染已启用平台（/state.platforms 读模型），未启用则按钮不出现。
+      var isPlatformOn = function (pid) {
+        var list = (ui.data && Array.isArray(ui.data.platforms)) ? ui.data.platforms : null;
+        if (!list) return true;
+        return list.some(function (p) { return p && p.id === pid; });
+      };
       var meta = resolveTaskMeta(m.command, m.contextRefs, ui.data, m.task && m.task.fallbackContext);
       var task = m.task;
       var isDispatched = Boolean(task);
@@ -6807,14 +6813,22 @@
                 : '')
             : ((m.command === 'publish_product' && !(m.contextRefs && m.contextRefs.mode === 'relist') && !isDispatched)
               ? '<span class="ea-seg" style="padding:2px" title="选择发布平台：小红书千帆（静态图文）或抖店">'
-                + '<button type="button" class="ea-seg-btn sm ' + (((m.contextRefs && m.contextRefs.publishPlatform) || 'xhs') === 'xhs' ? 'active' : '') + '" data-modal-pub-platform="xhs">小红书</button>'
-                + '<button type="button" class="ea-seg-btn sm ' + ((m.contextRefs && m.contextRefs.publishPlatform) === 'douyin' ? 'active' : '') + '" data-modal-pub-platform="douyin">抖音</button>'
+                + (isPlatformOn('xhs')
+                  ? '<button type="button" class="ea-seg-btn sm ' + (((m.contextRefs && m.contextRefs.publishPlatform) || 'xhs') === 'xhs' ? 'active' : '') + '" data-modal-pub-platform="xhs">小红书</button>'
+                  : '')
+                + (isPlatformOn('douyin')
+                  ? '<button type="button" class="ea-seg-btn sm ' + ((m.contextRefs && m.contextRefs.publishPlatform) === 'douyin' ? 'active' : '') + '" data-modal-pub-platform="douyin">抖音</button>'
+                  : '')
                 + '</span>'
                 + (m.badge ? '<span class="ea-tag" style="font-size:11px;max-width:260px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">' + esc(m.badge) + '</span>' : '')
               : ((m.command === 'fetch_metrics' && m.contextRefs && m.contextRefs.mode === 'sync_products' && !isDispatched)
                 ? '<span class="ea-seg" style="padding:2px" title="选择同步店铺平台：小红书千帆或抖店">'
-                  + '<button type="button" class="ea-seg-btn sm ' + (((m.contextRefs && m.contextRefs.syncPlatform) || 'xhs') === 'xhs' ? 'active' : '') + '" data-modal-sync-platform="xhs">小红书</button>'
-                  + '<button type="button" class="ea-seg-btn sm ' + ((m.contextRefs && m.contextRefs.syncPlatform) === 'douyin' ? 'active' : '') + '" data-modal-sync-platform="douyin">抖音</button>'
+                  + (isPlatformOn('xhs')
+                    ? '<button type="button" class="ea-seg-btn sm ' + (((m.contextRefs && m.contextRefs.syncPlatform) || 'xhs') === 'xhs' ? 'active' : '') + '" data-modal-sync-platform="xhs">小红书</button>'
+                    : '')
+                  + (isPlatformOn('douyin')
+                    ? '<button type="button" class="ea-seg-btn sm ' + ((m.contextRefs && m.contextRefs.syncPlatform) === 'douyin' ? 'active' : '') + '" data-modal-sync-platform="douyin">抖音</button>'
+                    : '')
                   + '</span>'
                   + (m.badge ? '<span class="ea-tag" style="font-size:11px;max-width:260px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">' + esc(m.badge) + '</span>' : '')
                 : (m.badge ? '<span class="ea-tag" style="font-size:11px;max-width:340px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">' + esc(m.badge) + '</span>' : '')))))

@@ -1,0 +1,12 @@
+{
+  "version": 1,
+  "titleMaxChars": 20,
+  "titleUnit": "chars",
+  "cartTitleMaxChars": 10,
+  "noteImageMin": 3,
+  "noteImageMax": 9,
+  "afterSearchKeywordsMax": 3,
+  "cartDowngrade": "organic",
+  "extraBannedWords": [],
+  "note": "标题上限取现状脚本的 slice(0,20)；挂车标题上限取 runner 的 slice(0,10)；图数与看后搜沿用内核红线。"
+}

@@ -43,6 +43,7 @@ import {
   resolveSellingPoints,
 } from './drafting.mjs';
 import { getAdapter } from './adapters/index.mjs';
+import { findScriptFile } from './platforms/registry.mjs';
 import { sanitizeBannedWords } from './guards.mjs';
 import { buildComboKey, normalizeVariantAxis, resolveRaceComboMeta, variantAxisLabel } from './gpm-loop.mjs';
 import { normalizeAudienceTags, normalizeImageEditMode, normalizeNoteType, nowIso, resolveImageSetMedia } from './models.mjs';
@@ -254,7 +255,9 @@ export function createTaskRunner({ store, service, selectorsStore, getDshCtx = (
 
     const commonPath = path.join(SCRIPTS_DIR, '_common.mjs');
     const commonBody = fs.existsSync(commonPath) ? fs.readFileSync(commonPath, 'utf8') : '';
-    const scriptBody = fs.readFileSync(path.join(SCRIPTS_DIR, scriptFilename), 'utf8');
+    // 脚本文件解析：内核 scripts/ 优先，其次 platforms/<id>/scripts/（抖音脚本 S3 起只在包内）。
+    const scriptFile = findScriptFile(scriptFilename) || path.join(SCRIPTS_DIR, String(scriptFilename || ''));
+    const scriptBody = fs.readFileSync(scriptFile, 'utf8');
     const resultFilePath = path.join(
       os.tmpdir(),
       `eap_res_${process.pid}_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}.json`,

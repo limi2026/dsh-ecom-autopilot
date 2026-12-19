@@ -1,0 +1,86 @@
+{
+  "id": "douyin",
+  "label": "抖音",
+  "order": 2,
+  "enabledByDefault": false,
+  "channel": "douyin_pc",
+  "aliases": ["douyin", "抖店", "jinritemai"],
+  "casePlatform": "douyin",
+  "metricsIdField": "douyinNoteId",
+  "cart": true,
+  "loginUrl": "https://fxg.jinritemai.com/login/common",
+  "sites": {
+    "card": "douyin",
+    "note": "douyinNote",
+    "video": "douyinVideo"
+  },
+  "selectorsKeys": ["douyin", "douyinNote", "douyinVideo"],
+  "capabilities": {
+    "card.publish": {
+      "script": "douyin-publish.mjs",
+      "skill": "publish-product",
+      "selectors": "douyin",
+      "site": "douyin"
+    },
+    "card.relist": {
+      "script": "douyin-relist.mjs",
+      "skill": "publish-product",
+      "selectors": "douyin",
+      "site": "douyin"
+    },
+    "card.sync": {
+      "script": "douyin-metrics.mjs",
+      "skill": "fetch-metrics",
+      "selectors": "douyin",
+      "site": "douyin"
+    },
+    "card.cleanup": {
+      "script": "douyin-delist.mjs",
+      "skill": "delist-product",
+      "selectors": "douyin",
+      "site": "douyin"
+    },
+    "products.sync": {
+      "script": "douyin-sync-products.mjs",
+      "skill": "publish-product",
+      "selectors": "douyin",
+      "site": "douyin"
+    },
+    "note.publish": {
+      "script": "douyin-note-publish.mjs",
+      "skill": "publish-note",
+      "selectors": "douyinNote",
+      "site": "douyinNote"
+    },
+    "note.sync": {
+      "script": "douyin-note-metrics.mjs",
+      "skill": "fetch-note-metrics",
+      "selectors": "douyinNote",
+      "site": "douyinNote"
+    },
+    "note.cleanup": {
+      "script": "douyin-note-cleanup.mjs",
+      "skill": "cleanup-note",
+      "selectors": "douyinNote",
+      "site": "douyinNote"
+    },
+    "video.publish": {
+      "script": "douyin-video-publish.mjs",
+      "skill": "publish-video",
+      "selectors": "douyinVideo",
+      "site": "douyinVideo"
+    },
+    "video.sync": {
+      "script": "douyin-video-metrics.mjs",
+      "skill": "fetch-video-metrics",
+      "selectors": "douyinVideo",
+      "site": "douyinVideo"
+    },
+    "video.cleanup": {
+      "script": "douyin-video-cleanup.mjs",
+      "skill": "cleanup-video",
+      "selectors": "douyinVideo",
+      "site": "douyinVideo"
+    }
+  }
+}

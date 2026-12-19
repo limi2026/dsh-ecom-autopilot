@@ -6,6 +6,7 @@ import path from 'node:path';
 import { createStandaloneServer } from '../server.mjs';
 import { Store } from '../core/store.mjs';
 import { createService } from '../core/mcp-tools.mjs';
+import { installPlatformForTest, makeFixtureMediaRoot } from './fixtures.mjs';
 
 async function jsonReq(baseUrl, route, opts = {}) {
   const res = await fetch(`${baseUrl}/ecom-autopilot${route}`, {
@@ -21,8 +22,9 @@ test('完整闭环 E2E：素材建主卡 → 裂变副卡入队 → 发车断点
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ecom-e2e-'));
   const store = new Store({
     dataFile: path.join(tmpDir, 'store.json'),
-    mediaRoot: '/Users/cz/project/agent/素材',
+    mediaRoot: makeFixtureMediaRoot(),
   });
+  installPlatformForTest(store, 'douyin');
   const service = createService(store);
   const { server } = createStandaloneServer({ store, service });
 

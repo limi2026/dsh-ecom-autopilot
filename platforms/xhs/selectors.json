@@ -1,0 +1,57 @@
+{
+  "version": 1,
+  "sites": {
+    "xhsArk": {
+      "createUrl": "https://ark.xiaohongshu.com/app-item/good/create",
+      "listUrl": "https://ark.xiaohongshu.com/app-item/list/shelf",
+      "auditingUrl": "https://ark.xiaohongshu.com/app-item/list/auditing",
+      "loginUrlPatterns": [
+        "login",
+        "passport",
+        "verify",
+        "captcha",
+        "sso"
+      ],
+      "imageUploadTrigger": ".material-space.base-images-init-uploader .upload-trigger",
+      "imagePickerHeading": "选择图片",
+      "imagePickerLocalUploadButton": "button:has-text('上传本地图片')",
+      "imageLocalUploadDialogHeading": "本地上传",
+      "imageLocalUploadFileInput": "input.d-upload__input[type=file][multiple][accept='.jpg, .jpeg, .png']",
+      "imageLocalUploadSuccessText": "上传成功",
+      "imageLocalUploadConfirm": "本地上传弹窗内的 确认 按钮（dialog 含 gen_xxx 文件名 table 与 取消/确认）",
+      "imagePickerConfirm": "选择图片弹窗内的 确认 按钮（弹窗标题『选择图片』底部 取消/确认）",
+      "titleInput": "input.d-text[placeholder*='系统已自动在商品标题前拼接品牌名称']",
+      "shortTitleInput": "input.d-text[placeholder='请填写']（导购短标题，系统预填可保留）",
+      "titleMaxPlatformUnits": 60,
+      "nextStepButton": "button:has-text('信息已确认，下一步')",
+      "categoryAutoDetect": "上传图片并填标题后点『信息已确认，下一步』自动识别；已选类目显示于『已选类目:』，可点『修改类目』调整",
+      "brandSelectTrigger": "商品品牌下拉容器（含 textbox 显示『请选择』）",
+      "brandOption": ".brand-item:has-text('无品牌')",
+      "skuPriceInput": "SKU表数据行内 input[placeholder='请输入'][max='Infinity']",
+      "skuStockInput": "SKU表数据行内 input[placeholder='请输入'][max='9007199254740991']（数据行取 nth=1；nth=0 为批量设置区同属性input，勿混）",
+      "submitButton": "button:has-text('提交商品')",
+      "successUrlPattern": "/app-item/good/success",
+      "successText": "商品发布成功",
+      "newProductIdSource": "商品管理→审核中tab(/app-item/list/auditing)，标题对应行的『商品ID:』为24位十六进制(xhsProductId)；新发商品先进入审核中，售卖中列表(/app-item/list/shelf)此时查不到",
+      "duplicateTitleErrorText": "商品名称和商品 <id> 重名，商品名称不允许重复，请进行修改",
+      "imageCountNote": "本地上传支持多选一次6张，上传成功后点本地弹窗确认再点选择图片弹窗确认；系统实际保留5张主图(主图1-5)即可过校验(至少1张1:1或3:4)",
+      "minPriceFloor": 24.8,
+      "videoUploadInput": "input.upload-input[accept='.mp4']（主图视频槽位，直接 setInputFiles 本地 mp4，上传后出现缩略图即成功；要求 mp4/50M内/1:1或3:4/≥720P/5~60s）",
+      "videoFileExample": "/Users/cz/.dsh/ecom-autopilot/plugin/data/uploads/sync_vid_0nc6vdo1gt6g.mp4",
+      "titleInputDirect": "input.d-text[placeholder*='系统已自动在商品标题前拼接品牌名称'] — 用 page.fill(css selector, title) 直接填，勿用 '@ref' 传 label 选项(fill 不接受 label)",
+      "titleValueBlurTrigger": "填标题后 page.press(sel,'Tab') 触发 blur → 自动识别类目(3C数码配件>手机配件>手机保护套/壳)与重名校验",
+      "brandSelectFlow": "商品品牌为自定义 d-select：点 ref 容器(.d-select 含『请选择』)打开下拉 → 第一项为『无品牌』→ DOM click 文本为『无品牌』的叶子节点即选中；选后品牌框显示『无品牌』",
+      "priceStockFillFlow": "SKU表有两组 input：批量设置区(y较小)与数据行(y较大)。售价 input[placeholder='请输入'][max='Infinity']、库存 input[placeholder='请输入'][max='9007199254740991']。批量区 fill 后不自动同步数据行，必须对 data row 再 fill：page.fill('css:input[max=\"Infinity\"] >> nth=1','32.8') 与 page.fill('css:input[max=\"9007199254740991\"] >> nth=1','1000')，两行都显示值且左侧『价格库存 1项必填』徽标消失即成功",
+      "scrollToSection": "表单极长，提交按钮固定在底部；用 page.mouse.move(960,500)+page.mouse.wheel(0,N) 滚动到 图文信息/价格库存 区；点提交同理先 wheel(0,1200) 再点 loc=role:button[name='提交商品']",
+      "priceStockFillFlowCorrected": "【2026-12-17 15:27 三修 tsk_mxr8di1c_i4jd5·最高优先级】售价/库存必须按 SKU table 每行 tr 内真实 fill，严禁全局 input[max='Infinity'] 的 nth=0..3 —— 全局列表把『售价』与『市场价(placeholder=不小于售价)』交错排列(顺序 行1售价/行1市场价/行2售价/行2市场价/行3售价/行3市场价/行4售价...)，全局 nth=0..3 实际填的是行1售价+行1市场价+行2售价+行2市场价，致行3/行4售价为空提交报『第3行/第4行 请输入售价』。正确：对 table[1] 每个数据行用 xpath 行内定位 page.fill(`xpath=(//table)[2]//tr[${r+1}]//input[@max='Infinity' and @placeholder='请输入']`,'32.6')，库存同理 input[@max='9007199254740991']。DOM 原生 setter+dispatchEvent 对行3/4 无效(Vue 自定义组件不认合成事件，值显示32.6但模型为空)，必须用 ego page.fill 真实输入。旧 priceStockFillFlow 的全局 nth 法已作废。",
+      "specImageUploadFlow": "【SKU规格图 0-Token 流程】①勾规格类型(如『手机型号』checkbox)→『请选择或输入自定义规格值』输入框 fill 后 press Enter 逐个加规格值(iPhone18ProMax/iPhone18Pro/iPhone17ProMax/iPhone17Pro)，每值生成一行 SKU 并出现『请上传规格图』错误。②每规格值 chip 有独立槽 #anchor-cell-variantValue-手机型号-<N>-image .upload-trigger，page.click 打开『选择图片』抽屉(单次限选1项)。③若文件不在库：点『上传本地图片』→input.d-upload__input[type=file][multiple][accept='.jpg, .jpeg, .png'] setInputFiles→确认本地弹窗，会弹『规格图匹配』对话框(按图片名称创建规格值/添加规格图)，点『取消』关掉；再重新点该槽，文件已在库。④抽屉点目标文件 tile(sync_418948_img5_3b783dc4.jpeg)→点抽屉『确认』，槽出现 img 且该行『请上传规格图』消失。4行逐一重复。",
+      "specImageMatchTrap": "点规格图槽→上传本地图片确认后弹出的『规格图匹配』对话框是干扰流程，直接点『取消』；规格图不会自动填槽，需关掉后重新点槽从图片库选已上传文件。",
+      "healedAt": "2026-12-17T15:27:13+08:00",
+      "healedReason": "【2026-12-17 15:27 三次自愈 tsk_mxr8di1c_i4jd5(queueId q_mxr8dh2r_6f82j, 主卡code 3856944835227418948, 标题『适用苹果18promax勃艮第酒红全软壳防摔透明手机壳裸机感』52/60 无重名, minPrice32.6)】失败站点 xhsArk/阶段 xhs_ark_product_form。复用 TaskSpace #47(p2 create页+选择图片抽屉已开)。①点上传本地图片→input.d-upload__input 一次传5张主图(gen_mxd1c36g_1/2/3/4 + sync_418948_img4)→本地确认→选择图片确认，系统保留主图1-4。②标题 fill(input.d-text[placeholder*=品牌名称])后 Tab blur 自动识别类目 3C数码配件>手机配件>手机保护套/壳(本次无重名)。③点『信息已确认，下一步』触发智能生成展开完整表单。④品牌 d-select 选『无品牌』。⑤主图视频 input.upload-input[accept='.mp4'] setInputFiles(sync_vid_dld0dvpldjv0.mp4)，出现 video 元素即成功(红线同步上传)。⑥规格图：勾『手机型号』加4个型号规格值，逐槽上传 sync_418948_img5_3b783dc4.jpg(规格图匹配对话框点取消)。⑦售价32.6/库存1000逐行 xpath fill(关键: 全局 nth 法错误，见 priceStockFillFlowCorrected)。⑧提交跳 /app-item/good/success。⑨审核中列表(/app-item/list/auditing)按标题取新商品ID 6b238ecc23c7910001d7b995。已 update_publish_status 回写 published(done)+xhsProductId+proofImage=xhs_publish_success_q_mxr8dh2r.png。\n【历史 首次自愈 tsk_mxr6setq_40p1i(queueId q_mxr6scou_k1ok7, 主卡code 3856944835227418948)。失败根因=xhsArk 站点选择器从未沉淀(selectors.json 无 xhsArk 节点)且商品表单为多步流程：初始 create 页仅显示『商品图片/上传图片/信息已确认下一步』，需先上传图片+填标题后点下一步才展开完整表单并自动识别类目(修复原失败『未能定位到小红书千帆商品表单/可能需要先选择商品类目』)。流程沉淀：①商品图片上传为自定义 upload-trigger(.material-space.base-images-init-uploader .upload-trigger)，点击打开『选择图片』弹窗→点『上传本地图片』开『本地上传』子弹窗→对 input.d-upload__input[type=file][multiple] setInputFiles 一次传6张→等全部『上传成功』→点本地弹窗『确认』→点选择图片弹窗『确认』，系统保留5张主图。②标题 input.d-text[placeholder*='系统已自动在商品标题前拼接品牌名称']；标题与店铺已有商品重名报『商品名称和商品<id>重名』阻塞，改尾字(裸机感→透亮,52/60)即过。③点『信息已确认，下一步』自动识别类目(3C数码配件>手机配件>手机保护套/壳)并展开完整表单。④品牌 .brand-item 选『无品牌』(建议项非必填，为规避降权选无品牌)。⑤SKU 售价 input[max=Infinity]=32.6、库存 input[max=9007199254740991] 数据行(nth=1)=1000，批量设置区有同属性input勿混。⑥点『提交商品』跳 /app-item/good/success『商品发布成功』进入审核。⑦新商品ID从商品管理→审核中tab(/app-item/list/auditing)按标题取24位十六进制ID 6b23840ee617cc000170174e。已 update_publish_status 回写 published(taskStatus=done)，proofImage=xhs_publish_success_q_mxr6scou.png。下次脚本按此多步流程即可0-Token。\n【2026-12-17 15:12 二次自愈 tsk_mxr7rzhv_ehkof(queueId q_mxr7rwz1_mkunw, 主卡code 3858783519316770993, 售价32.8/minPrice24.8)】固定脚本再次卡在 xhs_ark_product_form 阶段(『未能定位到商品表单』)，根因同前：初始 create 页只显示商品图片上传，未先上传图片+填标题就不会展开完整表单。本次全程复用 TaskSpace #46(p2已打开 create页) 按已沉淀流程完成：①点 .upload-trigger 打开『选择图片』抽屉(注意 d-drawer-mask 会拦截后续点击，须在抽屉内操作)→『上传本地图片』→对 input.d-upload__input[multiple][accept='.jpg, .jpeg, .png'] setInputFiles 一次传5张→本地弹窗『确认』→选择图片弹窗『确认』，系统保留主图1-5。②标题 fill(input[placeholder*=品牌名称], title)；本次又遇『商品名称和商品 <id> 重名』，把尾字『磁吸手机壳』→『磁吸保护壳』(58/60)即过(重名改任意一字即可，长度不变)。③Tab blur→自动识别类目 3C数码配件>手机配件>手机保护套/壳。④点『信息已确认，下一步』展开完整表单。⑤品牌：点含『请选择』的 d-select 容器打开下拉→选第一项『无品牌』(规避 Apple 品牌降权建议)。⑥主图视频：对 input.upload-input[accept='.mp4'] setInputFiles(/Users/cz/.dsh/ecom-autopilot/plugin/data/uploads/sync_vid_0nc6vdo1gt6g.mp4)，出现缩略图即成功(本次按红线同步上传了主图视频)。⑦价格库存：批量区与数据行各有 price[max=Infinity]/stock[max=9007199254740991] 输入，批量区 fill 不同步数据行，须对 data row nth=1 再 fill 售价32.8/库存1000。⑧点『提交商品』跳 /app-item/good/success『商品发布成功』进入审核。⑨新ID从审核中tab(/app-item/list/auditing)按标题取24位十六进制 6b238ac658f09e0001e882b1。已 update_publish_status 回写 published(taskStatus=done)，proofImage=xhs_publish_success_q_mxr7rwz1.png。关键新增沉淀：videoUploadInput=input.upload-input[accept='.mp4']、fill 不接受 label 选项须用 css selector、价格库存 data row nth=1 必须单独 fill、d-drawer-mask 拦截需用抽屉内按钮。"
+    }
+  },
+  "siteMap": {
+    "xhsArkNote": "xhsArk"
+  },
+  "note": "小红书选择器声明：执行侧用 xhsArk，自愈回写站点名为 xhsArkNote（同源映射）。"
+}

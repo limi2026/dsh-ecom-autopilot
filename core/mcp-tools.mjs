@@ -50,6 +50,7 @@ import {
   resolveRaceComboMeta,
   variantAxisLabel,
 } from './gpm-loop.mjs';
+import { getPlatform, isPlatformEnabled, listEnabledPlatforms } from './platforms/registry.mjs';
 import {
   GuardError,
   assertDailyQuota,
@@ -3264,6 +3265,16 @@ export function createService(store, options = {}) {
     return store.mutate((state) => {
       ensureQuotaDate(state.quota);
       const refs = { ...contextRefs };
+
+      // 平台入口守卫：未安装 → 拒绝；已安装但停用 → 拒绝（0-Token，不唤醒模型）。
+      const platformHint = refs.publishPlatform || refs.syncPlatform || refs.platform || '';
+      if (platformHint) {
+        const pack = getPlatform(platformHint);
+        if (!pack) throw new GuardError('PLATFORM_NOT_INSTALLED', `未安装平台包：${platformHint}`);
+        if (!isPlatformEnabled(state, pack.id)) {
+          throw new GuardError('PLATFORM_DISABLED', `${pack.label} 平台包已停用，请先在 配置 → 规则 里启用`);
+        }
+      }
       const checkpoints = {};
 
       const redlines = ensureComplianceRedlines(state);
@@ -4598,6 +4609,15 @@ export function createService(store, options = {}) {
       mediaAssets: listMediaAssets(state),
       viralRefs: listViralRefs({ sortBy: 'hasOrder' }).items,
       queue: state.queue,
+      // 已装平台读模型：前端只渲染这个列表里的平台入口（未启用即不出现）。
+      platforms: listEnabledPlatforms(state).map((p) => ({
+        id: p.id,
+        label: p.label,
+        channel: p.channel,
+        cart: p.cart !== false,
+        metricsIdField: p.metricsIdField || '',
+        capabilities: Object.keys(p.capabilities || {}),
+      })),
       raceMetrics: raceInfo.items,
       gpmBaseline: raceInfo.gpmBaseline,
       winnerRegistry: raceInfo.winnerRegistry,

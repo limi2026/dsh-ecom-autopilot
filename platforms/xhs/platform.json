@@ -1,0 +1,48 @@
+{
+  "id": "xhs",
+  "label": "小红书",
+  "order": 1,
+  "enabledByDefault": true,
+  "channel": "xhs_pc",
+  "aliases": ["xiaohongshu", "xhsArk", "xhsArkNote"],
+  "casePlatform": "xiaohongshu",
+  "metricsIdField": "xhsNoteId",
+  "cart": true,
+  "loginUrl": "https://creator.xiaohongshu.com/login",
+  "sites": {
+    "card": "xhsArk",
+    "note": "xhsArkNote"
+  },
+  "selectorsKeys": ["xhsArk"],
+  "capabilities": {
+    "note.publish": {
+      "script": "xhs-note-publish.mjs",
+      "skill": "publish-note-xhs",
+      "selectors": "xhsArk",
+      "site": "xhsArkNote",
+      "publishUrl": "https://ark.xiaohongshu.com/app-note/publisher?source=noteCreation-CreateCard"
+    },
+    "note.sync": {
+      "script": "xhs-metrics.mjs",
+      "skill": "fetch-note-metrics-xhs",
+      "site": "xhsArkNote"
+    },
+    "card.publish": {
+      "script": "xhs-product-publish.mjs",
+      "skill": "publish-product-xhs",
+      "selectors": "xhsArk",
+      "site": "xhsArk",
+      "publishUrl": "https://ark.xiaohongshu.com/app-item/good/create"
+    },
+    "products.sync": {
+      "script": "xhs-sync-products.mjs",
+      "skill": "sync-products-xhs",
+      "selectors": "xhsArk",
+      "site": "xhsArk"
+    },
+    "case.patrol": {
+      "script": "xhs-patrol.mjs",
+      "skill": "patrol-case-xhs"
+    }
+  }
+}

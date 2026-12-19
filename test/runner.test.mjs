@@ -9,6 +9,7 @@ import { createService } from '../core/mcp-tools.mjs';
 import { createTaskRunner } from '../core/runner.mjs';
 import { buildDeterministicSceneVariant, buildTemplateDraft, douyinTitleUnits, inferSceneLibraryTags, matchRealScenesForProduct, planGraphicNoteSet, planMainImageSet, truncateDouyinTitle } from '../core/drafting.mjs';
 import { apply as applySkills } from '../skills.js';
+import { installPlatformForTest, makeFixtureMediaRoot, readScriptSource } from './fixtures.mjs';
 
 const TINY_PNG = Buffer.from(
   '89504e470d0a1a0a0000000d4948445200000001000000010802000000907753de0000000c4944415408d763f8ffff3f0005fe02fea7d6cc390000000049454e44ae426082',
@@ -17,7 +18,8 @@ const TINY_PNG = Buffer.from(
 
 function makeEnv(egoExecutor, opts = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ecom-runner-test-'));
-  const store = new Store({ dataFile: path.join(dir, 'store.json'), mediaRoot: '/Users/cz/project/agent/素材' });
+  const store = new Store({ dataFile: path.join(dir, 'store.json'), mediaRoot: makeFixtureMediaRoot() });
+  installPlatformForTest(store, 'douyin');
   const selectorsStore = new SelectorsStore(path.join(dir, 'selectors.json'));
   const service = createService(store, { selectorsStore });
   const runner = createTaskRunner({
@@ -149,7 +151,8 @@ echo '__EAP_RESULT__{"ok":true,"douyinProductId":"37990011223344"}' >&2
   const prevCli = process.env.EGO_BROWSER_CLI;
   process.env.EGO_BROWSER_CLI = fakeCli;
   try {
-    const store = new Store({ dataFile: path.join(dir, 'store.json'), mediaRoot: '/Users/cz/project/agent/素材' });
+    const store = new Store({ dataFile: path.join(dir, 'store.json'), mediaRoot: makeFixtureMediaRoot() });
+  installPlatformForTest(store, 'douyin');
     const selectorsStore = new SelectorsStore(path.join(dir, 'selectors.json'));
     const service = createService(store, { selectorsStore });
     const runner = createTaskRunner({ store, service, selectorsStore });
@@ -487,7 +490,8 @@ echo '__EAP_RESULT__{"ok":false,"code":"WAITING_AUTH","stage":"douyin_sync_produ
   const prevCli = process.env.EGO_BROWSER_CLI;
   process.env.EGO_BROWSER_CLI = fakeCli;
   try {
-    const store = new Store({ dataFile: path.join(dir, 'store.json'), mediaRoot: '/Users/cz/project/agent/素材' });
+    const store = new Store({ dataFile: path.join(dir, 'store.json'), mediaRoot: makeFixtureMediaRoot() });
+  installPlatformForTest(store, 'douyin');
     const selectorsStore = new SelectorsStore(path.join(dir, 'selectors.json'));
     const service = createService(store, { selectorsStore });
     const runner = createTaskRunner({ store, service, selectorsStore });
@@ -1525,8 +1529,8 @@ test('自愈隔离与预设防回归：预设支持三载体、自愈上下文�
     }],
   });
   assert.equal(store.read().queue.find((q) => q.id === saved.queueId).proofImage, 'publish_video_list.png');
-  const notePubSrc = fs.readFileSync('/Users/cz/.dsh/ecom-autopilot/plugin/scripts/douyin-note-publish.mjs', 'utf8');
-  const vidPubSrc = fs.readFileSync('/Users/cz/.dsh/ecom-autopilot/plugin/scripts/douyin-video-publish.mjs', 'utf8');
+  const notePubSrc = readScriptSource('douyin-note-publish.mjs');
+  const vidPubSrc = readScriptSource('douyin-video-publish.mjs');
   assert.ok(notePubSrc.includes('scrollIntoView') && notePubSrc.includes('auxo-drawer-open') && notePubSrc.includes('更多'), '图文脚本必须包含滚动可视、抽屉隔离与曲库更多兜底');
   assert.ok(vidPubSrc.includes('单独发布') && vidPubSrc.includes('scrollIntoView') && vidPubSrc.includes('挂车短视频'), '视频脚本必须使用精确入口「单独发布」、滚动可视与先挂车后填话题顺序');
   assert.equal(clientSrc.includes('return ui.data.baseProfiles.find(function (p) { return p.id === id; }) || ui.data.baseProfiles[0]'), false, 'getProfile 严禁静默回退到 baseProfiles[0] 导致赛马榜点进错误商品');
@@ -1818,9 +1822,9 @@ test('产物生成 5 步预期链路对齐：卖点唯一源头 → 商品侧 + 
 });
 
 test('即梦协议直连无水印原图(rwm) + 取消「0积分生成」+ 纯文生图与 9:16 画幅回归防线', () => {
-  const genSrc = fs.readFileSync('/Users/cz/.dsh/ecom-autopilot/plugin/scripts/jimeng-gen.mjs', 'utf8');
-  const vidSrc = fs.readFileSync('/Users/cz/.dsh/ecom-autopilot/plugin/scripts/jimeng-video-gen.mjs', 'utf8');
-  const metaSrc = fs.readFileSync('/Users/cz/.dsh/ecom-autopilot/plugin/scripts/jimeng-meta.mjs', 'utf8');
+  const genSrc = readScriptSource('jimeng-gen.mjs');
+  const vidSrc = readScriptSource('jimeng-video-gen.mjs');
+  const metaSrc = readScriptSource('jimeng-meta.mjs');
   const clientSrc = fs.readFileSync('/Users/cz/.dsh/ecom-autopilot/plugin/client.js', 'utf8');
 
   // 1. 无水印原图下载：读取 WATERMARK_SETTING 并调用 /mweb/v1/get_local_item_list + rwm
@@ -2148,7 +2152,7 @@ test('卖点文案一次性产出 + 赛马榜卖点文案落库 + 只加文案/�
 test('禁掩膜遮挡 + 只要≥1张成功即成功(未生成返回失败) + 只加文案勾选即梦「保留背景」', async () => {
   // 1. 源码与配置防回归：彻底清除 padPreclean / preclean_pad.py，且协议+DOM 均接入「保留背景」(opaque)
   assert.equal(fs.existsSync('/Users/cz/.dsh/ecom-autopilot/plugin/scripts/preclean_pad.py'), false, '必须彻底删除 preclean_pad.py 掩膜脚本');
-  const genSrc = fs.readFileSync('/Users/cz/.dsh/ecom-autopilot/plugin/scripts/jimeng-gen.mjs', 'utf8');
+  const genSrc = readScriptSource('jimeng-gen.mjs');
   assert.equal(genSrc.includes('applyPadPreclean'), false, 'jimeng-gen.mjs 严禁残留 applyPadPreclean 掩膜预处理');
   assert.equal(genSrc.includes('padPreclean'), false, 'jimeng-gen.mjs 严禁引导 Agent 执行 padPreclean');
   assert.ok(genSrc.includes("background: backgroundValue") && genSrc.includes("'opaque'"), '协议直连须支持「保留背景」(background: opaque)');
@@ -2470,7 +2474,7 @@ test('生图提示词高权重分层结构：主体锁死 → 扩画布落位 �
 
   const clientSrc = fs.readFileSync('/Users/cz/.dsh/ecom-autopilot/plugin/client.js', 'utf8');
   assert.ok(clientSrc.includes('value="bg_only"') && clientSrc.includes('>只改背景</option>'), '弹窗生图方式下拉须包含「只改背景」选项');
-  const jimengSrc = fs.readFileSync('/Users/cz/.dsh/ecom-autopilot/plugin/scripts/jimeng-gen.mjs', 'utf8');
+  const jimengSrc = readScriptSource('jimeng-gen.mjs');
   assert.ok(jimengSrc.includes("const wantKeepBackground = !isTextToImg && CONFIG.imageEditMode === 'copy_only';"), '即梦仅非文生图的 copy_only 勾选保留背景，bg_only / copy_and_bg / 场景图均不勾选保留背景');
 });
 
@@ -2564,7 +2568,7 @@ test('极简双参考图换背景：首图成图自动作为后续组图与单�
   assert.ok(calls.every((c) => c.backgroundRefImagePath === ''), 'copy_only 模式下不得传入第二张背景参考图');
 
   // 6. 即梦协议脚本双参考图字段防回归校验
-  const jimengSrc = fs.readFileSync('/Users/cz/.dsh/ecom-autopilot/plugin/scripts/jimeng-gen.mjs', 'utf8');
+  const jimengSrc = readScriptSource('jimeng-gen.mjs');
   assert.ok(jimengSrc.includes('CONFIG.backgroundRefImagePath'), 'jimeng-gen.mjs 须接收 backgroundRefImagePath');
   assert.ok(jimengSrc.includes('imageInputNum: uploadedRefs.length'), '协议层须动态上报双参考图 imageInputNum=2');
   assert.ok(jimengSrc.includes('ability_index: idx'), '协议层须按顺序映射双参考图 prompt_placeholder_info_list');
@@ -2755,7 +2759,7 @@ test('极简主义重构回归防线：副卡无损迁移入套图、详情图�
     quota: { date: '2026-12-02', dailyCardLimit: 3, cleanDays: 7, dailyPublishLimit: 10, dailyDelistLimit: 5 },
   };
   fs.writeFileSync(dataFile, JSON.stringify(legacyState, null, 2));
-  const migratedStore = new Store({ dataFile, mediaRoot: '/Users/cz/project/agent/素材' });
+  const migratedStore = new Store({ dataFile, mediaRoot: makeFixtureMediaRoot() });
   const migrated = migratedStore.read();
   assert.equal(migrated.baseProfiles.length, 1, '旧副卡必须无损折入父商品，产品库不再保留重复副卡');
   const rootProf = migrated.baseProfiles[0];
@@ -3237,7 +3241,7 @@ test('视频生成基于主图视频全能参考：三模式（只加文案字�
   assert.ok(!videoCalls[0].videoPrompt.includes('{{VIDEO1}}'));
 
   // 6) jimeng-video-gen.mjs 协议完整性防线 + client.js 视频三模式弹窗渲染验证
-  const vidScriptSrc = fs.readFileSync('/Users/cz/.dsh/ecom-autopilot/plugin/scripts/jimeng-video-gen.mjs', 'utf8');
+  const vidScriptSrc = readScriptSource('jimeng-video-gen.mjs');
   assert.ok(vidScriptSrc.includes('uploadVideoToVod') && vidScriptSrc.includes('ApplyUploadInner') && vidScriptSrc.includes('CommitUploadInner'));
   assert.ok(vidScriptSrc.includes('buildUnifiedEditInput') && vidScriptSrc.includes('unified_edit_input') && vidScriptSrc.includes('{{VIDEO1}}') && vidScriptSrc.includes('{{IMG1}}'));
 
@@ -3438,7 +3442,7 @@ test('场景图差异化高质感防撞图 + 算法人群标签化（就地编�
 
 test('带货图文发布防误报（Aurora挂车强校验 + 标题/小黄车≤12字隔离）+ 去书面化口语种草文案', async () => {
   // 1) 发布脚本协议防线：支持 .aurora-drawer-section、隔离图文标题与小黄车标题(≤12字)、拒绝假成功
-  const notePubSrc = fs.readFileSync('/Users/cz/.dsh/ecom-autopilot/plugin/scripts/douyin-note-publish.mjs', 'utf8');
+  const notePubSrc = readScriptSource('douyin-note-publish.mjs');
   assert.ok(notePubSrc.includes('.aurora-drawer-section'), '图文发布脚本须兼容抖店新版 .aurora-drawer-section 抽屉');
   assert.ok(notePubSrc.includes("if (ph.includes('小黄车')) return false;"), '图文主标题匹配必须严格排除小黄车标题输入框');
   assert.ok(notePubSrc.includes('buildSafeCartTitle') && notePubSrc.includes('Math.min(12'), '小黄车标题必须严格控制在 12 字以内');
@@ -3980,9 +3984,9 @@ test('两段解耦生图 + 即梦原生统一样式排版（扩图避让主体 +
 });
 
 test('赛马榜 0-Token 同步稳定性防线（先导航后挂拦截器 + 罗盘嵌套 cell_info/兄弟字段解析 + 临时ID标题回写 + 分载体保底落库）', async () => {
-  const noteMetSrc = fs.readFileSync('/Users/cz/.dsh/ecom-autopilot/plugin/scripts/douyin-note-metrics.mjs', 'utf8');
-  const vidMetSrc = fs.readFileSync('/Users/cz/.dsh/ecom-autopilot/plugin/scripts/douyin-video-metrics.mjs', 'utf8');
-  const cardMetSrc = fs.readFileSync('/Users/cz/.dsh/ecom-autopilot/plugin/scripts/douyin-metrics.mjs', 'utf8');
+  const noteMetSrc = readScriptSource('douyin-note-metrics.mjs');
+  const vidMetSrc = readScriptSource('douyin-video-metrics.mjs');
+  const cardMetSrc = readScriptSource('douyin-metrics.mjs');
 
   // 1) 静态防线：严禁在 page.goto / page.reload 之前安装 XHR 拦截器导致导航清空 window
   assert.ok(noteMetSrc.indexOf('await page.goto(analyticsUrl') < noteMetSrc.indexOf('await installLiveSniffer(page'), '图文取数须在 page.goto 之后安装拦截器');
@@ -4201,7 +4205,7 @@ test('内容破流三合一：5大高流母题反重复轮换 + 爆款骨架拆�
   }), (err) => err.code === 'DUPLICATE_7D_BLOCKED', '同载体开头 10 字完全一致的模板重复标题必须被 7 天查重硬锁拦截');
 
   const clientSrc = fs.readFileSync('/Users/cz/.dsh/ecom-autopilot/plugin/client.js', 'utf8');
-  const notePubSrc = fs.readFileSync('/Users/cz/.dsh/ecom-autopilot/plugin/scripts/douyin-note-publish.mjs', 'utf8');
+  const notePubSrc = readScriptSource('douyin-note-publish.mjs');
   assert.equal(clientSrc.includes('function renderViralDetail('), false, 'v5.1 已清理不可达旧爆款详情死视图（由案例详情弹窗接管）');
   assert.ok(clientSrc.includes('id="eaNoteTypeSelect"') && clientSrc.includes('id="eaNeAfterSearch"'), '生成弹窗须支持挂车/非挂车切换，图文详情页须支持就地编辑看后搜词');
   assert.ok(notePubSrc.includes('非挂车图文') && notePubSrc.includes('fillAfterSearchKeywords'), '图文发布脚本须支持非挂车分支与看后搜配置写入');
@@ -4216,7 +4220,7 @@ test('E2E 审计闭环加固：即梦去 CDP 读 Cookie + 发布防蓝底提示�
   }
 
   // 2) 图文发布脚本防误拦：排除蓝底「已有素材图片，一键添加」提示条 & 强化多信号配图计数
-  const notePubSrc = fs.readFileSync('/Users/cz/.dsh/ecom-autopilot/plugin/scripts/douyin-note-publish.mjs', 'utf8');
+  const notePubSrc = readScriptSource('douyin-note-publish.mjs');
   assert.ok(notePubSrc.includes('已有素材图片') && notePubSrc.includes('alert-info'), '表单校验须排除蓝底信息提示条');
   assert.ok(notePubSrc.includes('uploadThumbs') && notePubSrc.includes('previewDots'), '配图上传检测须支持缩略图与预览圆点多信号兜底');
 
@@ -4631,7 +4635,8 @@ test('4步递进生成流 + DSH当前默认大模型直连（失败转Agent兜�
   };
 
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'eap-wiz-'));
-  const store = new Store({ dataFile: path.join(dir, 'store.json'), mediaRoot: '/Users/cz/project/agent/素材' });
+  const store = new Store({ dataFile: path.join(dir, 'store.json'), mediaRoot: makeFixtureMediaRoot() });
+  installPlatformForTest(store, 'douyin');
   const selectorsStore = new SelectorsStore(path.join(dir, 'selectors.json'));
   const service = createService(store, { selectorsStore });
   const genCalls = [];
@@ -5414,7 +5419,8 @@ test('方案 A+B：视觉建档 + 以图定题直指唯一封面 + 点图定题 
 
 test('本地像素级醒图风贴字（生产默认）：加封面字 0 次调即梦 0 积分 100% 无损保原图 + 换背景加字拆分为纯换背景再本地贴字', async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ecom-local-overlay-test-'));
-  const store = new Store({ dataFile: path.join(dir, 'store.json'), mediaRoot: '/Users/cz/project/agent/素材' });
+  const store = new Store({ dataFile: path.join(dir, 'store.json'), mediaRoot: makeFixtureMediaRoot() });
+  installPlatformForTest(store, 'douyin');
   const selectorsStore = new SelectorsStore(path.join(dir, 'selectors.json'));
   const service = createService(store, { selectorsStore });
   const jimengCalls = [];
@@ -6656,7 +6662,7 @@ test('红鸦式 AI 转 Live：复刻实况图文保留原文案 + 原实况作�
   assert.equal(noteSingle.liveMedia.length, 1);
 
   // 3. 脚本与前端防回归检查
-  const vidScriptSrc = fs.readFileSync(new URL('../scripts/jimeng-video-gen.mjs', import.meta.url), 'utf8');
+  const vidScriptSrc = readScriptSource('jimeng-video-gen.mjs');
   assert.ok(
     vidScriptSrc.includes("o.key === 'frames'")
       && vidScriptSrc.includes('resolution_price_configs')
@@ -8390,7 +8396,7 @@ test('图文发布窗口支持小红书千帆静态图文发布（ark.xiaohongsh
 
   // 3. 前端发布窗口平台切换与脚本入口防回归
   const clientSrc = fs.readFileSync(new URL('../client.js', import.meta.url), 'utf8');
-  const scriptSrc = fs.readFileSync(new URL('../scripts/xhs-note-publish.mjs', import.meta.url), 'utf8');
+  const scriptSrc = readScriptSource('xhs-note-publish.mjs');
   assert.ok(
     clientSrc.includes('data-modal-pub-platform="xhs"')
       && clientSrc.includes('data-modal-pub-platform="douyin"')
@@ -8538,8 +8544,8 @@ test('商品详情「上架」按钮与双平台上架路由（小红书千帆�
 
   // 3. 前端商品详情「上架」按钮与双平台上架脚本（含两步发品 + 主图视频上传）防回归
   const clientSrc = fs.readFileSync(new URL('../client.js', import.meta.url), 'utf8');
-  const xhsProdScript = fs.readFileSync(new URL('../scripts/xhs-product-publish.mjs', import.meta.url), 'utf8');
-  const dyProdScript = fs.readFileSync(new URL('../scripts/douyin-publish.mjs', import.meta.url), 'utf8');
+  const xhsProdScript = readScriptSource('xhs-product-publish.mjs');
+  const dyProdScript = readScriptSource('douyin-publish.mjs');
   assert.ok(xhsProdScript.includes('信息已确认，下一步') && xhsProdScript.includes('uploadViaArkImagePicker') && xhsProdScript.includes('data-eap-xhs-prod-video') && xhsProdScript.includes('data-eap-sku-img') && xhsProdScript.includes('data-eap-sku-stock'), '小红书上架脚本须完成两步发品并上传主图视频、规格图与全量SKU库存');
   assert.ok(clientSrc.includes('MemoizedSessionSlot') && clientSrc.includes('深度求索中') && clientSrc.includes('onReattach'), '自愈窗口须使用零打扰 MemoizedSessionSlot、自动展开思考流并支持原地刷新');
   assert.ok(dyProdScript.includes('data-eap-main-vid-slot'), '抖店上架脚本须支持上传主图视频');

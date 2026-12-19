@@ -7,13 +7,15 @@ import { Store } from '../core/store.mjs';
 import { MCP_TOOL_DEFINITIONS, createService } from '../core/mcp-tools.mjs';
 import { createMcpDispatcher } from '../mcp-server.mjs';
 import { GuardError } from '../core/guards.mjs';
+import { installPlatformForTest, makeFixtureMediaRoot } from './fixtures.mjs';
 
 function makeTempEnv() {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ecom-autopilot-test-'));
   const store = new Store({
     dataFile: path.join(dir, 'store.json'),
-    mediaRoot: '/Users/cz/project/agent/素材',
+    mediaRoot: makeFixtureMediaRoot(),
   });
+  installPlatformForTest(store, 'douyin');
   const service = createService(store);
   return { dir, store, service };
 }
