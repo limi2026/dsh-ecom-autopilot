@@ -1334,6 +1334,8 @@ export function sanitizeRaceTitle(rawTitle = '', { contentType = 'card', preferr
 export function normalizeRaceMetric(input = {}, existing = null, cleanDays = 7) {
   const base = existing || {};
   const exposure = Math.max(0, Math.round(Number(input.exposure ?? base.exposure ?? 0)));
+  // 观看（千帆 browse_num）：与曝光分开存，绝不混用/冒充曝光
+  const browse = Math.max(0, Math.round(Number(input.browse ?? base.browse ?? 0)));
   const clicks = Math.max(0, Math.round(Number(input.clicks ?? base.clicks ?? 0)));
   const orders = Math.max(0, Math.round(Number(input.orders ?? base.orders ?? 0)));
   const daysZeroExposure = Math.max(0, Math.round(Number(input.daysZeroExposure ?? base.daysZeroExposure ?? 0)));
@@ -1386,6 +1388,7 @@ export function normalizeRaceMetric(input = {}, existing = null, cleanDays = 7) 
     gmv,
     tags: String(input.tags ?? base.tags ?? '').trim(),
     exposure,
+    browse,
     clicks,
     orders,
     daysZeroExposure,

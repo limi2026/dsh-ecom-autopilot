@@ -169,8 +169,9 @@ async function main() {
     emitLog(3, `笔记数据接口全部未命中，无法判定账号是否有笔记：${errorText || '无可用接口返回'}`);
   }
 
-  // 2. Passive enrichment from Xiaohongshu Ark (千帆) if user has an open/logged-in session
+  // 2. 千帆（ark）页面内同源取数：goods-note/list 实测可给出观看/点赞/收藏/评论/分享/挂车成交
   let arkEnriched = false;
+  let arkNoteCount = 0;
   if (CONFIG && CONFIG.enableArkEnrich !== false) {
     try {
       const pages = await task.pages();
@@ -185,41 +186,76 @@ async function main() {
       }
       if (arkPage) {
         const arkRes = await arkPage.evaluate(async () => {
-          const items = [];
-          const endpoints = [
-            '/api/edith/data/note/list?page_no=1&page_size=50',
-            '/api/ark/data/content/note/list?page_no=1&page_size=50',
-          ];
-          for (const ep of endpoints) {
-            try {
-              const r = await fetch(ep, { credentials: 'include' });
-              if (!r.ok) continue;
-              const j = await r.json();
-              const list = j?.data?.list || j?.data?.notes || j?.data?.items || [];
-              if (Array.isArray(list) && list.length > 0) {
-                for (const it of list) items.push(it);
-                break;
-              }
-            } catch {}
+          try {
+            const r = await fetch('/api/edith/goods-note/list?page_num=1&page_size=50', { credentials: 'include' });
+            if (!r.ok) return { status: r.status, items: [] };
+            const j = await r.json();
+            const list = j?.data?.note_infos || j?.data?.list || j?.data?.notes || j?.data?.items
+              || (Array.isArray(j?.data?.data) ? j.data.data : []);
+            return { status: r.status, items: Array.isArray(list) ? list : [] };
+          } catch (e) {
+            return { status: 0, items: [], error: String((e && e.message) || e).slice(0, 80) };
           }
-          return items;
         });
-        if (Array.isArray(arkRes) && arkRes.length > 0) {
+        const arkItems = Array.isArray(arkRes && arkRes.items) ? arkRes.items : [];
+        arkNoteCount = arkItems.length;
+        if (arkItems.length > 0) {
           arkEnriched = true;
           const byId = new Map(creatorData.records.map((r) => [r.xhsNoteId, r]));
-          for (const a of arkRes) {
+          for (const a of arkItems) {
             const nid = String(a.note_id || a.noteId || a.id || '').trim();
-            const hit = nid ? byId.get(nid) : null;
-            if (hit) {
-              hit.orders = Math.max(hit.orders || 0, Number(a.pay_order_cnt || a.order_count || a.orders || 0) || 0);
-              hit.gmv = Math.max(hit.gmv || 0, Number(a.pay_gmv || a.gmv || a.order_amount || 0) || 0);
-              hit.clicks = Math.max(hit.clicks || 0, Number(a.goods_click_cnt || a.product_clicks || 0) || 0);
+            if (!nid) continue;
+            let rec = byId.get(nid);
+            if (!rec) {
+              rec = {
+                contentType: 'note',
+                platform: 'xhs',
+                xhsNoteId: nid,
+                douyinNoteId: nid,
+                title: String(a.note_title || a.title || '').trim(),
+                exposure: 0,
+                browse: 0,
+                clicks: 0,
+                likes: 0,
+                saves: 0,
+                comments: 0,
+                shares: 0,
+                orders: 0,
+                gmv: 0,
+                publishedAt: '',
+              };
+              byId.set(nid, rec);
+              creatorData.records.push(rec);
             }
+            // browse_num 只作为「观看」单独存放，绝不冒充曝光
+            rec.browse = Math.max(Number(rec.browse) || 0, Number(a.browse_num ?? a.browse_count ?? 0) || 0);
+            rec.likes = Math.max(Number(rec.likes) || 0, Number(a.like_num ?? a.like_count ?? 0) || 0);
+            rec.saves = Math.max(Number(rec.saves) || 0, Number(a.collect_num ?? a.collect_count ?? 0) || 0);
+            rec.comments = Math.max(Number(rec.comments) || 0, Number(a.comment_num ?? a.comment_count ?? 0) || 0);
+            rec.shares = Math.max(Number(rec.shares) || 0, Number(a.share_num ?? a.share_count ?? 0) || 0);
+            rec.orders = Math.max(Number(rec.orders) || 0, Number(a.note_pay_order_cnt ?? a.pay_order_cnt ?? 0) || 0);
+            rec.gmv = Math.max(Number(rec.gmv) || 0, Number(a.note_pay_gmv ?? a.pay_gmv ?? 0) || 0);
+            if (!rec.publishedAt && a.publish_time) {
+              const ms = Number(a.publish_time);
+              rec.publishedAt = Number.isFinite(ms) && ms > 1e12 ? new Date(ms).toISOString() : String(a.publish_time);
+            }
+            if (!rec.title && a.note_title) rec.title = String(a.note_title);
           }
-          emitLog(2, `已同步千帆后台 ${arkRes.length} 条挂车成交数据`);
+          creatorData.sources.push(`ark(goods-note/list:${arkItems.length})`);
+          emitLog(2, `千帆后台已同步 ${arkItems.length} 条笔记指标（观看/点赞/收藏/评论/分享/挂车成交）`);
+        } else {
+          emitLog(2, `千帆后台笔记指标未取到（HTTP ${(arkRes && arkRes.status) || 0}）`);
         }
       }
     } catch {}
+  }
+
+  // 千帆有笔记 = 账号确实发过笔记，不能再判「账号无笔记」
+  const noteCountHint = creatorData.records.length > 0
+    ? 'ok'
+    : (arkNoteCount > 0 ? 'ok' : (creatorData.apiOk && creatorData.apiOk.posted ? 'account_empty' : 'api_failed'));
+  if (noteCountHint === 'ok' && creatorData.records.length > 0 && arkNoteCount > 0 && creatorData.okEndpoints.length === 0) {
+    emitLog(3, '创作者后台接口不可用，但千帆后台已提供笔记指标，按有效数据返回');
   }
 
   emitResult({
@@ -228,8 +264,9 @@ async function main() {
     arkEnriched,
     sources: creatorData.sources,
     noteCount: creatorData.records.length,
+    arkNoteCount,
     // ok | account_empty（账号确实没笔记）| api_failed（接口全挂，不代表没笔记）
-    noteCountHint: emptyCountHint,
+    noteCountHint,
     noteErrors: creatorData.errors || [],
     records: creatorData.records,
   });

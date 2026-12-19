@@ -73,6 +73,14 @@ export function computeFunnel(state = {}, cfg = {}, now = Date.now(), { platform
   const totalClicks = race.reduce((s, r) => s + num(r.clicks), 0);
   const orders = race.reduce((s, r) => s + num(r.orders), 0);
   const expPerNote = Math.round(median(mature.map((r) => r.exposure)));
+  // 观看（browse）是千帆唯一可得的触达指标，单独作为「代理」展示，不参与曝光/点击率计算
+  const totalBrowse = race.reduce((s, r) => s + num(r.browse), 0);
+  // 观看：只对「确实有观看数据」的笔记取中位数，避免被 0 值/未同步笔记拉平
+  const withBrowse = race.filter((r) => num(r.browse) > 0);
+  const browsePool = withBrowse.length > 0 ? withBrowse : mature;
+  const browsePerNote = Math.round(median(browsePool.map((r) => num(r.browse))));
+  const useBrowse = totalBrowse > 0;
+  const browseLow = browsePool.length > 0 && browsePerNote < c.minExpPerNote;
   const ctr = totalExp > 0 ? totalClicks / totalExp : 0;
   const cvr = totalClicks > 0 ? orders / totalClicks : 0;
 
@@ -86,8 +94,12 @@ export function computeFunnel(state = {}, cfg = {}, now = Date.now(), { platform
   const stages = [
     { key: 'publish', label: '发布', value: `${published7d}`, unit: '篇/7天', bad: publishLow,
       reason: `近 7 天仅发 ${published7d} 篇 < ${Math.ceil(dailyTarget * 7 * 0.5)}`, action: 'publish' },
-    { key: 'exposure', label: '曝光', value: fmtExp(expPerNote), unit: '/篇', bad: expLow,
-      reason: `篇均曝光 ${expPerNote} < ${c.minExpPerNote}`, action: 'explore' },
+    useBrowse
+      ? { key: 'exposure', label: '观看', value: fmtExp(browsePerNote), unit: '/篇', bad: browseLow, proxy: true,
+        proxyNote: '代理指标：千帆 browse_num（观看），非曝光',
+        reason: `篇均观看 ${browsePerNote} < ${c.minExpPerNote}（代理指标，非曝光）`, action: 'explore' }
+      : { key: 'exposure', label: '曝光', value: fmtExp(expPerNote), unit: '/篇', bad: expLow,
+        reason: `篇均曝光 ${expPerNote} < ${c.minExpPerNote}`, action: 'explore' },
     { key: 'click', label: '点击', value: `${(ctr * 100).toFixed(1)}%`, unit: '', bad: clickLow,
       reason: `点击率 ${(ctr * 100).toFixed(1)}% < ${(c.minCtr * 100).toFixed(0)}%`, action: 'cover' },
     { key: 'order', label: '出单', value: `${orders}`, unit: '', bad: convLow,

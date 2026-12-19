@@ -679,6 +679,7 @@
     '.ea-zen-metric-lbl{font-size:12px;color:#71717a;font-weight:500;display:inline-flex;align-items:center;gap:3px}',
     '.ea-zen-metric:hover .ea-zen-metric-lbl{color:#18181b}',
     '.ea-zen-metric-lbl .ea-arr{opacity:0;transition:opacity .12s}',
+    '.ea-proxy-mark{color:#a1a1aa;font-size:10px;line-height:1;margin-left:1px}',
     '.ea-zen-metric:hover .ea-zen-metric-lbl .ea-arr{opacity:.7}',
     '.ea-zen-hero-link{border:none;background:transparent;padding:0;text-align:left;cursor:pointer;font-family:inherit}',
     '.ea-zen-hero-link:hover .ea-zen-hero-title{text-decoration:underline;text-underline-offset:4px}',
@@ -3644,9 +3645,10 @@
             ? 'data-goto-launch-stage="published" data-goto-race-view="winners"'
             : 'data-goto-launch-stage="published"';
           return (idx > 0 ? '<span class="ea-funnel-arrow">→</span>' : '')
-            + '<button type="button" class="ea-zen-metric' + (isBn ? ' is-bad' : '') + '" ' + attrs + '>'
+            + '<button type="button" class="ea-zen-metric' + (isBn ? ' is-bad' : '') + '" ' + attrs
+            + (st.proxy && st.proxyNote ? ' title="' + esc(st.proxyNote) + '"' : '') + '>'
             + '<span class="' + valCls + '">' + esc(st.value) + (st.unit ? '<span class="ea-zen-metric-unit">' + esc(st.unit) + '</span>' : '') + '</span>'
-            + '<span class="ea-zen-metric-lbl">' + esc(st.label) + ' <span class="ea-arr">›</span></span>'
+            + '<span class="ea-zen-metric-lbl">' + esc(st.label) + (st.proxy ? '<span class="ea-proxy-mark">*</span>' : '') + ' <span class="ea-arr">›</span></span>'
             + '</button>';
         }).join('')
         + '</div>'
