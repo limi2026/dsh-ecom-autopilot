@@ -205,7 +205,9 @@ async function fetchEditPayload(page, pid) {
 async function main() {
   const spaceName = (CONFIG && CONFIG.taskSpaceName) || 'ecom-autopilot';
   const existingSet = new Set(Array.isArray(CONFIG && CONFIG.existingCodes) ? CONFIG.existingCodes.map(String) : []);
-  const maxImport = Math.max(1, Math.min(200, Number((CONFIG && CONFIG.maxImportPerRun) || 10) || 10));
+  // 统一口径：默认 1 条，单次上限 10 条；超出或未指定按默认 1 条
+  const __rawLimit = Number(CONFIG && CONFIG.maxImportPerRun);
+  const maxImport = Number.isFinite(__rawLimit) && __rawLimit >= 1 && __rawLimit <= 10 ? Math.floor(__rawLimit) : 1;
   const uploadsDir = String((CONFIG && CONFIG.uploadsDir) || '').trim();
 
   const task = await acquireTaskSpace(spaceName);

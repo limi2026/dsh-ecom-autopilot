@@ -447,11 +447,11 @@ test('产品库同步店铺后台商品：全量详情逐条实时落库、最�
   const task = service.dispatchTask({
     command: 'fetch_metrics',
     prompt: '同步抖店「售卖中」缺失商品完整详情',
-    contextRefs: { mode: 'sync_products', maxImportPerRun: 35 },
+    contextRefs: { mode: 'sync_products', maxImportPerRun: 8 },
   });
   const finished = await runner.executeTask(task.taskId);
   assert.equal(finished.status, 'done');
-  assert.equal(receivedMax, 35, '应透传用户自定义的导入条数（不再硬死在 20）');
+  assert.equal(receivedMax, 8, '应透传用户自定义的导入条数（上限 10 内）');
   assert.ok(receivedExisting.length >= 2);
 
   const afterState = store.read();
@@ -472,7 +472,7 @@ test('产品库同步店铺后台商品：全量详情逐条实时落库、最�
   assert.equal(origProfile.title, bp1TitleBefore, '已有产品库商品严禁被同步覆写');
 
   assert.ok(finished.resultLines[0].proofImage.startsWith('proof_sync_products_'));
-  assert.ok(finished.resultLines.some((l) => l.label.includes('尚有 5 条未同步')), '超出单次20条上限时应提示剩余数量');
+  assert.ok(finished.resultLines.some((l) => l.label.includes('尚有 5 条未同步')), '超出单次导入上限时应提示剩余数量');
 });
 
 test('runner.mjs 解析 stderr 流式 __EAP_ITEM__ 并在中断(WAITING_AUTH)时保留已落库商品', async () => {
@@ -519,14 +519,14 @@ test('同步默认导入10条且产品库支持删除与按原位撤销恢复', 
     return { ok: true, products: [], skippedCount: 0, remainingNew: 0 };
   });
 
-  // 1. 不传 maxImportPerRun 时默认每次导入 10 条
+  // 1. 不传 maxImportPerRun 时默认每次导入 1 条
   const t = service.dispatchTask({
     command: 'fetch_metrics',
     prompt: '同步店铺商品默认条数测试',
     contextRefs: { mode: 'sync_products' },
   });
   await runner.executeTask(t.taskId);
-  assert.equal(defaultMax, 10, '未指定导入条数时默认应为 10 条');
+  assert.equal(defaultMax, 1, '未指定导入条数时默认应为 1 条');
 
   // 2. 产品库记录支持删除与原位撤销恢复
   const before = store.read().baseProfiles;

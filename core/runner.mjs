@@ -4766,7 +4766,11 @@ export function createTaskRunner({ store, service, selectorsStore, getDshCtx = (
         .map((c) => String(c || '').trim())
         .filter(Boolean),
     )];
-    const maxImportPerRun = Math.max(1, Math.min(200, Math.round(Number(task.contextRefs?.maxImportPerRun || 10))));
+    // 与抖音同口径：默认每次 1 条，单次上限 10 条；超出或未指定一律按默认 1 条执行
+    const rawImportLimit = Number(task.contextRefs?.maxImportPerRun);
+    const maxImportPerRun = Number.isFinite(rawImportLimit) && rawImportLimit >= 1 && rawImportLimit <= 10
+      ? Math.floor(rawImportLimit)
+      : 1;
 
     appendLog(
       task.taskId,

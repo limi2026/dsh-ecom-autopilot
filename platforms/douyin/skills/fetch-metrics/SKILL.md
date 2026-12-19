@@ -38,7 +38,7 @@ description: 原子指令 fetch_metrics：通过 Ego (Lite) 优先在网络层�
 当任务单的 `contextRefs.mode === "sync_products"` 时：
 1. 先调用 `get_product_archive()` 获取当前产品库已有的全部 `code` 与 `douyinProductId`。
 2. 在 Ego (Lite) 打开抖店商品管理「售卖中」页（`https://fxg.jinritemai.com/ffa/g/list?tab=onSale`），通过 `/product/tproduct/list?page=<p>&pageSize=20&status=0&check_status=3` 全量翻页扫描全部在售商品（严禁仅刮虚拟滚动 DOM）。
-3. **严格只同步产品库缺失商品**：跳过已存在 `code`/`douyinProductId` 的商品（绝不覆写已有档案），默认每次最多同步 **10 条**（支持用户在弹窗通过 `contextRefs.maxImportPerRun` 自定义导入条数，超出部分提示用户再次点击「同步」继续下一批）。
+3. **严格只同步产品库缺失商品**：跳过已存在 `code`/`douyinProductId` 的商品（绝不覆写已有档案），默认每次最多同步 **1 条**（支持用户在弹窗通过 `contextRefs.maxImportPerRun` 自定义导入条数，单次上限 **10 条**，超出或未指定按 1 条执行，剩余部分提示用户再次点击「同步」继续下一批）。
 4. 对每条缺失商品（间隔 2~4 秒防风控节律），通过 `/product/tproduct/getSchema?product_id=<id>&entrance=edit` 拉取完整详情（标题、类目、品牌、全部主图、主图视频、全部详情图、完整 SKU 规格矩阵、类目属性、卖点），并将所有主图/SKU图/详情图及主图视频（含封面图）按 URL / VID 去重后离线下载至 `/Users/cz/.dsh/ecom-autopilot/plugin/data/uploads/`。
 5. **归属与底价规则**：默认落库为 `cardType: "主卡"`、`publishStatus: "published"`、`minPrice` 取该商品所有 SKU 的最低价；**仅写入产品库**（不自动写入赛马榜）。
 6. 推荐逐条调用 `import_shop_products({ taskId, products: [one], finalize: false })` 实时落库防中断丢失；全部完成后截取列表网页凭证图，最后调用 `import_shop_products({ taskId, products: [], skippedExisting, remainingNew, proofImage, finalize: true })` 完结任务单。

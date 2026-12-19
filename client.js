@@ -3250,8 +3250,8 @@
       if (profileChip && !refs.profileId) refs.profileId = profileChip.id;
       if (viralChip && !refs.viralRefId) refs.viralRefId = viralChip.id;
       if (refs.mode === 'sync_products') {
-        var limVal = Math.round(Number(refs.maxImportPerRun || 10));
-        refs.maxImportPerRun = Math.max(1, Math.min(200, Number.isFinite(limVal) && limVal > 0 ? limVal : 10));
+        var limVal = Math.round(Number(refs.maxImportPerRun || 1));
+        refs.maxImportPerRun = Number.isFinite(limVal) && limVal >= 1 && limVal <= 10 ? limVal : 1;
       }
       refs.avoidZeroExposure = Boolean(negChip);
       // 平台默认值：按 capabilities 选第一个声明该能力的已装平台，避免后端落到未安装平台的默认值。
@@ -6060,7 +6060,7 @@
       } else if (isSyncProducts) {
         composerToolsHtml += '<span class="ea-composer-pill">'
           + '<span>导入</span>'
-          + '<input id="eaSyncLimitInput" type="number" min="1" max="200" step="1" class="ea-inline-input ea-mono" style="width:46px;padding:1px 4px;text-align:center;font-size:12px;color:#18181b" value="' + esc(m.contextRefs.maxImportPerRun || 10) + '" />'
+          + '<input id="eaSyncLimitInput" type="number" min="1" max="10" step="1" class="ea-inline-input ea-mono" style="width:46px;padding:1px 4px;text-align:center;font-size:12px;color:#18181b" value="' + esc(m.contextRefs.maxImportPerRun || 1) + '" />'
           + '<span>条（仅售卖中）</span></span>';
       }
 
@@ -9251,7 +9251,7 @@
           heading: '同步店铺商品',
           badge: '仅同步「在售」缺失商品与主图 SKU',
           prompt: '连接 Ego (Lite) 扫描小红书千帆在售商品，增量导入知识库缺失商品的主图、SKU 与底价（逐条落库）',
-          contextRefs: { mode: 'sync_products', syncPlatform: firstCapPlatform(['products.sync']), maxImportPerRun: 10 },
+          contextRefs: { mode: 'sync_products', syncPlatform: firstCapPlatform(['products.sync']), maxImportPerRun: 1 },
         });
         return;
       }
@@ -12983,7 +12983,7 @@
       if (t.id === 'eaSyncLimitInput' && ui.taskModal) {
         ui.taskModal.contextRefs = ui.taskModal.contextRefs || {};
         var parsedLim = Math.round(Number(t.value));
-        ui.taskModal.contextRefs.maxImportPerRun = Number.isFinite(parsedLim) && parsedLim > 0 ? Math.min(200, parsedLim) : 10;
+        ui.taskModal.contextRefs.maxImportPerRun = Number.isFinite(parsedLim) && parsedLim >= 1 && parsedLim <= 10 ? parsedLim : 1;
         return;
       }
       if (t.id === 'eaBotInput') { ui.botQuery = t.value; autoResizeComposer(t); fetchBotContext(); return; }

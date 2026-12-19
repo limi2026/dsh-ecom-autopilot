@@ -10,7 +10,7 @@ description: 小红书千帆店铺商品同步 SOP（售卖中列表同源 XHR +
 ## 0. 入口与参数契约
 
 - 商品列表页：`https://ark.xiaohongshu.com/app-item/list/shelf`（`landingUrl`）。
-- 入参：`existingCodes[]`（库里已有的 `code / douyinProductId / xhsProductId`）、`maxImportPerRun`（1~200，默认 10）、`uploadsDir`（主图落盘目录）、`proofScreenshotPath/Name`。
+- 入参：`existingCodes[]`（库里已有的 `code / douyinProductId / xhsProductId`）、`maxImportPerRun`（默认 1，单次上限 10；超出或未指定按 1 执行）、`uploadsDir`（主图落盘目录）、`proofScreenshotPath/Name`。
 - 页面内同源 fetch，禁止读 Cookie。
 
 ## 1. 实测扫描链路

@@ -393,7 +393,9 @@ async function run() {
   const started = Date.now();
   const sel = CONFIG.selectors || {};
   const existingSet = new Set((CONFIG.existingCodes || []).map((c) => String(c).trim()).filter(Boolean));
-  const maxImportPerRun = Math.max(1, Math.min(200, Math.round(Number(CONFIG.maxImportPerRun || 10))));
+  // 统一口径：默认 1 条，单次上限 10 条；超出或未指定按默认 1 条
+  const __rawLimit = Number(CONFIG.maxImportPerRun);
+  const maxImportPerRun = Number.isFinite(__rawLimit) && __rawLimit >= 1 && __rawLimit <= 10 ? Math.floor(__rawLimit) : 1;
   const task = await acquireTaskSpace(CONFIG.taskSpaceName || 'ecom-autopilot');
 
   emitLog(1, `连接 Ego (Lite) 抖店「售卖中」商品管理页，准备比对产品库已有 ${existingSet.size} 个编码`);
