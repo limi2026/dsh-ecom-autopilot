@@ -1,6 +1,7 @@
 // 订单漏斗与今日批次（纯函数 · 0 Token）
 // 订单 = 发布量 × 篇均曝光 × 点击率 × 转化率。每次只找「第一个不达标的环节」，其余动作都围绕疏通它。
 import { checkTitleTemplateDup } from './guards.mjs';
+import { scopeStateByPlatforms } from './platforms/visibility.mjs';
 
 export const FUNNEL_DEFAULTS = {
   minExpPerNote: 200,
@@ -54,18 +55,20 @@ function fmtExp(n) {
   return n >= 10000 ? `${(n / 10000).toFixed(1)}万` : String(Math.round(n));
 }
 
-export function computeFunnel(state = {}, cfg = {}, now = Date.now()) {
+export function computeFunnel(state = {}, cfg = {}, now = Date.now(), { platform = '' } = {}) {
+  // 平台分渠道：未装/停用平台的数据不进统计；传 platform 时只看该渠道。
+  const scoped = scopeStateByPlatforms(state, { platform });
   const c = { ...FUNNEL_DEFAULTS, ...cfg };
-  const ap = state.autopilot || {};
+  const ap = scoped.autopilot || {};
   const dailyTarget = Math.max(1, num(ap.dailyNoteTarget) || 3);
 
-  const notes = (state.graphicNotes || []).filter(Boolean);
+  const notes = (scoped.graphicNotes || []).filter(Boolean);
   const published7d = notes.filter((n) => n.publishStatus === 'published'
     && now - (ts(n.publishedAt) || ts(n.updatedAt)) <= 7 * DAY_MS).length;
   const publishedAll = notes.filter((n) => n.publishStatus === 'published').length;
 
-  const race = (state.raceMetrics || []).filter((r) => isNoteMetric(r) && r.status !== '已下架');
-  const mature = race.filter((r) => deriveDaysOnline(r, noteOf(state, r), now) >= c.matureDays);
+  const race = (scoped.raceMetrics || []).filter((r) => isNoteMetric(r) && r.status !== '已下架');
+  const mature = race.filter((r) => deriveDaysOnline(r, noteOf(scoped, r), now) >= c.matureDays);
   const totalExp = race.reduce((s, r) => s + num(r.exposure), 0);
   const totalClicks = race.reduce((s, r) => s + num(r.clicks), 0);
   const orders = race.reduce((s, r) => s + num(r.orders), 0);
@@ -124,10 +127,11 @@ function channelFor(note, profile) {
 }
 
 // 今日批次：待发中通过 QC 的图文，按商品轮转 + 标题套路去重，取前 N 篇
-export function buildDailyPlan(state = {}, { limit, now = Date.now() } = {}) {
-  const lim = Math.max(1, num(limit) || num(state.autopilot && state.autopilot.dailyNoteTarget) || 3);
-  const notes = (state.graphicNotes || []).filter(Boolean);
-  const pending = (state.queue || []).filter((q) => q && q.publishStatus !== 'published'
+export function buildDailyPlan(state = {}, { limit, now = Date.now(), platform = '' } = {}) {
+  const scoped = scopeStateByPlatforms(state, { platform });
+  const lim = Math.max(1, num(limit) || num(scoped.autopilot && scoped.autopilot.dailyNoteTarget) || 3);
+  const notes = (scoped.graphicNotes || []).filter(Boolean);
+  const pending = (scoped.queue || []).filter((q) => q && q.publishStatus !== 'published'
     && q.qcPassed !== false && q.contentType !== 'video' && !q.videoId
     && (q.contentType === 'note' || q.noteId));
   const publishedByProfile = {};
@@ -165,7 +169,7 @@ export function buildDailyPlan(state = {}, { limit, now = Date.now() } = {}) {
     title: x.title,
     image: (x.note.images && x.note.images[0]) || x.q.image || '',
     hasLivePhoto: Boolean(x.note.hasLivePhoto),
-    channel: channelFor(x.note, profileOf(state, x.profileId)),
+    channel: channelFor(x.note, profileOf(scoped, x.profileId)),
   }));
   return { items, backlog: Math.max(0, pending.length - items.length), pendingTotal: pending.length, limit: lim };
 }
