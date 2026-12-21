@@ -2171,6 +2171,16 @@
 
     function openTaskModal(opts) {
       var cmd = opts.command || 'generate_image';
+      // 入口若携带已删除/隐藏平台的旧 profileId，统一回退到当前可见商品，避免派发“已删除商品”任务
+      var fallbackProfId = (ui.data && Array.isArray(ui.data.baseProfiles) && ui.data.baseProfiles[0] && ui.data.baseProfiles[0].id) || '';
+      if (opts.profileId && !getProfile(opts.profileId)) {
+        opts = Object.assign({}, opts, { profileId: fallbackProfId });
+      }
+      if (opts.contextRefs && opts.contextRefs.profileId && !getProfile(opts.contextRefs.profileId)) {
+        opts = Object.assign({}, opts, {
+          contextRefs: Object.assign({}, opts.contextRefs, { profileId: fallbackProfId }),
+        });
+      }
       var chips = opts.chips || [];
       if (!chips.length && ui.data) {
         if (cmd === 'publish_product') {
@@ -3578,17 +3588,33 @@
       });
       var authTasks = activeTasks.filter(function (tk) { return tk.status === 'waiting_auth'; });
       var feedItems = Array.isArray(ap.feed) ? ap.feed.slice(0, 10) : [];
-      var chaseNoteCnt = noteRaceMetrics.filter(function (r) {
+      var actSummary = (d && d.actionSummary) || null;
+      var isLinkedRow = function (r) { return r && r.attributionStatus !== 'unlinked' && r.attributionStatus !== 'orphan'; };
+      var isDataReadyRow = function (r) { return !r || !r.gpmVerdict || r.gpmVerdict.dataAvailable !== false; };
+      var chaseNoteCnt = actSummary && actSummary.chaseCount !== undefined ? Number(actSummary.chaseCount || 0) : noteRaceMetrics.filter(function (r) {
         var gv = (r.gpmVerdict && r.gpmVerdict.verdict) || '';
         var act = (r.gpmVerdict && r.gpmVerdict.action) || '';
-        return r.status !== '已下架' && !r.winnerArchived && (act === 'chase_variant' || gv === 'win' || gv === 'strong_win' || r.orders > 0);
+        return isLinkedRow(r) && isDataReadyRow(r) && r.status !== '已下架' && !r.winnerArchived && (act === 'chase_variant' || gv === 'win' || gv === 'strong_win' || r.orders > 0);
       }).length;
-      var switchNoteCnt = noteRaceMetrics.filter(function (r) {
+      var switchNoteCnt = actSummary && actSummary.switchCount !== undefined ? Number(actSummary.switchCount || 0) : noteRaceMetrics.filter(function (r) {
         var gv = (r.gpmVerdict && r.gpmVerdict.verdict) || '';
         var act = (r.gpmVerdict && r.gpmVerdict.action) || '';
-        return r.status !== '已下架' && (act === 'switch_combo' || gv === 'lose');
+        return isLinkedRow(r) && isDataReadyRow(r) && r.status !== '已下架' && !r.winnerArchived && (act === 'switch_combo' || gv === 'lose');
       }).length;
-      var cleanNoteCnt = noteRaceMetrics.filter(function (r) { return r.canDelist; }).length;
+      var cleanNoteCnt = actSummary && actSummary.cleanCount !== undefined ? Number(actSummary.cleanCount || 0) : noteRaceMetrics.filter(function (r) { return isLinkedRow(r) && r.canDelist; }).length;
+      var axisShortMap = { hook: '钩子', visual: '画面', structure: '文案' };
+      var chaseAxisShort = axisShortMap[actSummary && actSummary.chaseNextAxis] || '钩子';
+      var pendingSignalBits = [];
+      if (actSummary && Number(actSummary.syncPendingCount) > 0) pendingSignalBits.push('待同步 ' + Number(actSummary.syncPendingCount) + ' 篇');
+      if (actSummary && Number(actSummary.unlinkedCount) > 0) pendingSignalBits.push('待关联 ' + Number(actSummary.unlinkedCount) + ' 篇');
+      if (actSummary && Number(actSummary.orphanCount) > 0) pendingSignalBits.push('待绑定 ' + Number(actSummary.orphanCount) + ' 篇');
+      var chaseSignalTitle = chaseNoteCnt > 0
+        ? ('追变体 ' + chaseNoteCnt + '：赢家组合，下一轴 ' + chaseAxisShort)
+        : ('追变体 0：' + (pendingSignalBits.length ? pendingSignalBits.join(' · ') : '暂无赢家组合'));
+      var switchSignalTitle = switchNoteCnt > 0
+        ? ('待改图 ' + switchNoteCnt + '：T+3 观看不足或低转化，换卖点×场景')
+        : ('待改图 0：' + (pendingSignalBits.length ? pendingSignalBits.join(' · ') : '暂无待改图'));
+      var cleanSignalTitle = '待清理 ' + cleanNoteCnt + '：仅已确认零曝光/零播放且满足清理天数';
       var winnerLiveAssets = mediaAssetsList.filter(function (m) {
         return m && m.rsiStatus === 'winner';
       }).slice(0, 6);
@@ -4207,22 +4233,29 @@
         + (ui.dashFeedExpanded
           ? '<div class="ea-todo-card" style="margin-top:8px">'
             + '<div id="eaRaceActionBar" style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;padding:10px 14px;border-bottom:1px solid #f4f4f5;background:#fafafa;font-size:12px">'
-            + '<span style="font-size:11.5px;color:#71717a;font-weight:500">RSI 迭代信号</span>'
+            + '<span style="font-size:11.5px;color:#71717a;font-weight:500" title="' + esc('待关联 ' + Number((actSummary && actSummary.unlinkedCount) || 0) + ' · 待绑定 ' + Number((actSummary && actSummary.orphanCount) || 0) + ' · 待同步 ' + Number((actSummary && actSummary.syncPendingCount) || 0)) + '">RSI 迭代信号</span>'
             + '<div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">'
-            + '<button type="button" class="ea-btn xs" style="border-color:#a7f3d0;background:#ecfdf5;color:#047857" data-race-action-filter="chase">追爆款 <span class="ea-mono">' + chaseNoteCnt + '</span></button>'
-            + '<button type="button" class="ea-btn xs" style="border-color:#e4e4e7;background:#fff;color:#3f3f46" data-race-action-filter="switch">待改图 <span class="ea-mono">' + switchNoteCnt + '</span></button>'
-            + '<button type="button" class="ea-btn xs" style="' + (cleanNoteCnt > 0 ? 'border-color:#fecdd3;background:#fff1f2;color:#be123c' : 'border-color:#e4e4e7;background:#fff;color:#3f3f46') + '" data-race-action-filter="zero">待清理 <span class="ea-mono">' + cleanNoteCnt + '</span></button>'
+            + '<button type="button" class="ea-btn xs" style="border-color:#a7f3d0;background:#ecfdf5;color:#047857" data-race-action-filter="chase" title="' + esc(chaseSignalTitle) + '">追变体 <span class="ea-mono">' + chaseNoteCnt + '</span></button>'
+            + '<button type="button" class="ea-btn xs" style="border-color:#e4e4e7;background:#fff;color:#3f3f46" data-race-action-filter="switch" title="' + esc(switchSignalTitle) + '">待改图 <span class="ea-mono">' + switchNoteCnt + '</span></button>'
+            + '<button type="button" class="ea-btn xs" style="' + (cleanNoteCnt > 0 ? 'border-color:#fecdd3;background:#fff1f2;color:#be123c' : 'border-color:#e4e4e7;background:#fff;color:#3f3f46') + '" data-race-action-filter="zero" title="' + esc(cleanSignalTitle) + '">待清理 <span class="ea-mono">' + cleanNoteCnt + '</span></button>'
             + '</div></div>'
             + (winnerLiveAssets.length > 0
               ? '<div id="eaRaceWinnerMediaBar" style="display:flex;flex-direction:column;gap:8px;padding:10px 14px;border-bottom:1px solid #f4f4f5;background:#fff">'
                 + '<span style="font-size:11.5px;font-weight:600;color:#18181b">赢家 Live 资产 <span class="ea-mono" style="color:#059669">' + winnerLiveAssets.length + '</span></span>'
                 + '<div style="display:flex;gap:8px;overflow-x:auto;padding-bottom:2px">'
                 + winnerLiveAssets.map(function (wm) {
+                  var wmExp = Number(wm.totalExposure || 0);
+                  var wmBrowse = Number(wm.totalBrowse || 0);
+                  var wmProxy = wmExp <= 0 && wmBrowse > 0;
+                  var wmInter = Number(wm.totalEngagement || 0);
+                  var wmStats = (wmProxy ? ('观看 ' + wmBrowse + '*') : ('曝光 ' + wmExp))
+                    + ' · 出单 ' + Number(wm.totalOrders || 0)
+                    + (wmInter > 0 ? (' · 互动 ' + wmInter) : '');
                   return '<div style="display:flex;align-items:center;gap:8px;padding:6px 10px 6px 6px;border-radius:10px;background:#fafafa;border:1px solid #f0f0f3;flex-shrink:0;min-width:200px">'
                     + '<img src="' + esc(mediaUrl(wm.image || '001.jpg')) + '" style="width:32px;height:42px;object-fit:cover;border-radius:6px;flex-shrink:0" alt="" />'
                     + '<div style="min-width:0;flex:1">'
                     + '<div style="font-size:11.5px;font-weight:500;color:#18181b;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:116px">' + esc(wm.title || wm.video || wm.image) + '</div>'
-                    + '<div style="font-size:10px;color:#059669;margin-top:2px" class="ea-mono">曝光 ' + Number(wm.totalExposure || 0) + ' · 出单 ' + Number(wm.totalOrders || 0) + '</div>'
+                    + '<div style="font-size:10px;color:#059669;margin-top:2px" class="ea-mono"' + (wmProxy ? ' title="代理指标：千帆观看 browse，非曝光"' : '') + '>' + esc(wmStats) + '</div>'
                     + '<div style="display:flex;gap:4px;margin-top:4px">'
                     + '<button type="button" class="ea-btn xs" data-replicate-media="' + esc(wm.id) + '">造Live</button>'
                     + '<button type="button" class="ea-btn xs primary" data-quick-assemble-media="' + esc(wm.id) + '">组图文</button>'
@@ -4395,8 +4428,6 @@
       var gpmBase = d.gpmBaseline || { baselineGpm: 0, modeLabel: '冷启动待破零', sampleCount: 0 };
       var winnerList = Array.isArray(d.winnerRegistry) ? d.winnerRegistry : [];
       var redlines = Array.isArray(d.complianceRedlines) ? d.complianceRedlines : [];
-      var dailyMix = d.dailyMix || null;
-      var upgradeSig = d.upgradeSignals || null;
 
       // 实况图文RSI：赛马榜聚焦图文数据（过滤旧商品卡/视频记录）
       var matchRaceType = function (item) {
@@ -4408,7 +4439,7 @@
       var cleanCount = noteRaceMetrics.filter(function (r) { return r.canDelist; }).length;
       var q = ui.raceSearch.trim().toLowerCase();
 
-      var raceFilterLabelMap = { chase: '追爆款', win: '追爆款', switch: '待改图', lose: '待改图', zero: '待清理', observing: '观察中' };
+      var raceFilterLabelMap = { chase: '追变体', win: '追变体', switch: '待改图', lose: '待改图', zero: '待清理', observing: '观察中' };
       var activeRaceFilterChip = (ui.raceView === 'all' && ui.raceFilter && ui.raceFilter !== 'all')
         ? '<button type="button" class="ea-btn xs" style="background:#18181b;color:#fff;border-color:#18181b" data-race-action-filter="all" title="点击清除筛选">'
           + esc(raceFilterLabelMap[ui.raceFilter] || ui.raceFilter) + ' ×</button>'
@@ -4440,15 +4471,26 @@
 
       var bodyHtml = '';
       if (ui.raceView === 'winners') {
+        var winnerAxisLabels = { hook: '钩子', visual: '画面', structure: '文案' };
+        var gpmBaseText = 'GPM 基准 ¥' + Number(gpmBase.baselineGpm || 0).toFixed(1)
+          + ' · ' + (gpmBase.modeLabel || '冷启动待破零')
+          + '（样本 ' + Number(gpmBase.sampleCount || 0) + ' 篇）';
+        var winnerBaselineBar = '<div id="eaWinnerBaseline" style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;padding:10px 14px;border-bottom:1px solid #f4f4f5;background:#fafafa;font-size:11.5px;color:#52525b">'
+          + '<span>' + esc(gpmBaseText) + '</span>'
+          + '<span style="color:#a1a1aa">赢家按 GPM ≥ 基准入榜；点改图文仅改「下一轴」一个变量</span>'
+          + '</div>';
         var filteredWinners = winnerList.filter(function (w) {
           if (q && !(String(w.topic || '').toLowerCase().includes(q) || String(w.sellingPoint || '').toLowerCase().includes(q) || String(w.sceneName || '').toLowerCase().includes(q) || String(w.expressionSummary || '').toLowerCase().includes(q))) return false;
           return true;
         });
-        bodyHtml = filteredWinners.length
+        bodyHtml = winnerBaselineBar + (filteredWinners.length
           ? filteredWinners.map(function (w) {
             var wTopic = w.topic || w.sceneName || '核心选题';
+            var wNextAxis = w.nextSuggestedAxis || 'hook';
+            var wNextAxisLabel = winnerAxisLabels[wNextAxis] || '钩子';
             var wSubParts = [];
             if (w.needsAttributionReview) wSubParts.push('<span style="color:#4338ca;font-weight:500">★ 连续赢家(' + w.winCount + ')</span>');
+            if (!w.archived) wSubParts.push('<span style="color:#047857;font-weight:500">下一轴：' + esc(wNextAxisLabel) + '</span>');
             if (w.expressionSummary) wSubParts.push('<span>' + esc(w.expressionSummary) + '</span>');
             if (w.archived && w.archiveReason) wSubParts.push('<span style="color:#a1a1aa">' + esc(w.archiveReason) + '</span>');
             return '<div class="ea-row ea-race-row">'
@@ -4469,11 +4511,11 @@
               + '</div>'
               + '<div class="ea-row-actions">'
               + (!w.archived
-                ? '<button type="button" class="ea-btn primary xs" data-chase-winner="' + esc(w.bestRaceId) + '" data-next-axis="' + esc(w.nextSuggestedAxis || 'hook') + '">改图文</button>'
+                ? '<button type="button" class="ea-btn primary xs" data-chase-winner="' + esc(w.bestRaceId) + '" data-next-axis="' + esc(wNextAxis) + '" title="' + esc('追赢家单变量变体：下一轴 ' + wNextAxisLabel) + '">改图文</button>'
                 : '')
               + '</div></div>';
           }).join('')
-          : '<div class="ea-empty">暂无赢家记录（出单且 GPM ≥ 账号均值后自动入榜，输家自然淘汰不建黑名单）</div>';
+          : '<div class="ea-empty">暂无赢家记录（出单且 GPM ≥ 账号基准后自动入榜，输家自然淘汰不建黑名单）</div>');
       } else if (ui.raceView === 'redlines') {
         bodyHtml = '<div style="padding:16px 20px;display:flex;flex-direction:column;gap:14px">'
           + '<div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">'
@@ -4503,11 +4545,13 @@
           if (q && !(String(r.title).toLowerCase().includes(q) || String(r.sellingPoint || '').toLowerCase().includes(q) || String(r.sceneName || '').toLowerCase().includes(q) || String(r.douyinProductId || '').toLowerCase().includes(q) || String(r.douyinNoteId || '').toLowerCase().includes(q) || String(r.douyinVideoId || '').toLowerCase().includes(q))) return false;
           var gvObj = r.gpmVerdict || {};
           var gv = gvObj.verdict || '';
+          var linkedRow = r.attributionStatus !== 'unlinked' && r.attributionStatus !== 'orphan';
+          var dataReady = gvObj.dataAvailable !== false;
           if (ui.raceFilter === 'chase' || ui.raceFilter === 'win') {
-            return r.status !== '已下架' && !r.winnerArchived && (gvObj.action === 'chase_variant' || gv === 'win' || gv === 'strong_win' || r.orders > 0);
+            return linkedRow && dataReady && r.status !== '已下架' && !r.winnerArchived && (gvObj.action === 'chase_variant' || gv === 'win' || gv === 'strong_win' || r.orders > 0);
           }
           if (ui.raceFilter === 'switch' || ui.raceFilter === 'lose') {
-            return r.status !== '已下架' && (gvObj.action === 'switch_combo' || gv === 'lose');
+            return linkedRow && dataReady && r.status !== '已下架' && !r.winnerArchived && (gvObj.action === 'switch_combo' || gv === 'lose');
           }
           if (ui.raceFilter === 'observing') return gv === 'observing';
           if (ui.raceFilter === 'zero') return r.status !== '已下架' && r.canDelist;
@@ -4524,7 +4568,9 @@
               : (isNote
                 ? getNote(r.noteId, r.douyinNoteId || r.xhsNoteId)
                 : findProfileForRecord(r.baseProfileId, r.douyinProductId));
-            var isOrphan = !linkedTarget;
+            var attribution = r.attributionStatus || (linkedTarget ? 'linked' : 'unlinked');
+            var isUnlinked = attribution === 'unlinked';
+            var isOrphan = attribution === 'orphan';
             var displayTitle = cleanRaceDisplayTitle(r.title, linkedTarget && linkedTarget.title, isContent) || '未命名作品';
             var openAttr = isVideo
               ? ('data-open-video="' + esc(r.videoId || '') + '" data-open-dy-vid="' + esc(r.douyinVideoId || '') + '" data-from="race"')
@@ -4541,6 +4587,12 @@
             var statusHtml = '';
             if (r.status === '已下架') {
               statusHtml = '<span class="ea-tag">' + (isContent ? '已清理' : '已下架') + '</span>';
+            } else if (isUnlinked) {
+              statusHtml = '<span style="display:inline-flex;align-items:center;gap:4px;color:#a1a1aa" title="' + esc(gv.reason || '账号存量笔记尚未关联本地图文/商品') + '"><span class="ea-race-dot" style="background:#d4d4d8"></span>待关联</span>';
+            } else if (isOrphan) {
+              statusHtml = '<span style="display:inline-flex;align-items:center;gap:4px;color:#b45309" title="' + esc(gv.reason || '关联商品档案已删除或已下架') + '"><span class="ea-race-dot" style="background:#f59e0b"></span>待绑定</span>';
+            } else if (gv.verdict === 'sync_pending') {
+              statusHtml = '<span style="display:inline-flex;align-items:center;gap:4px;color:#71717a" title="' + esc(gv.reason || '尚未同步到有效指标') + '"><span class="ea-race-dot" style="background:#a1a1aa"></span>待同步</span>';
             } else if (isWinnerRow) {
               statusHtml = '<span class="ea-tag ok" title="' + esc(gv.reason || '') + '">' + esc(gv.label || '赢') + '</span>';
             } else if (gv.verdict === 'lose') {
@@ -4551,6 +4603,7 @@
               statusHtml = '<span style="display:inline-flex;align-items:center;gap:4px;color:#a1a1aa" title="' + esc(gv.trafficHint || gv.reason || '') + '"><span class="ea-race-dot" style="background:#d4d4d8"></span>' + esc(gv.trafficLabel || '观察中') + '</span>';
             }
 
+            var actionableRow = !isUnlinked && !isOrphan && gv.dataAvailable !== false;
             var canRepublishRace = !isContent || !isOrphan;
             var raceProofImg = r.status === '已下架' ? (r.delistProofImage || r.proofImage || '') : (r.proofImage || '');
 
@@ -4560,9 +4613,9 @@
               primaryActionBtn = canRepublishRace ? '<button type="button" class="ea-btn xs" data-republish-race="' + esc(r.id) + '">重发</button>' : '';
             } else if (r.canSingleDelist) {
               primaryActionBtn = '<button type="button" class="ea-btn danger xs" data-delist-race="' + esc(r.id) + '">清理</button>';
-            } else if (linkedTarget && linkedTarget.id) {
+            } else if (actionableRow && linkedTarget && linkedTarget.id) {
               primaryActionBtn = '<button type="button" class="ea-btn ' + (isChaseRow ? 'primary ' : '') + 'xs" data-replicate-note="' + esc(linkedTarget.id) + '" title="基于当前实况图文进入复刻窗口改图/改背景/改文案">改图文</button>';
-            } else if (isChaseRow && !r.winnerArchived) {
+            } else if (actionableRow && isChaseRow && !r.winnerArchived) {
               primaryActionBtn = '<button type="button" class="ea-btn primary xs" data-chase-winner="' + esc(r.id) + '" data-next-axis="' + esc(r.winnerNextAxis || 'hook') + '">改图文</button>';
             } else if (raceProofImg) {
               primaryActionBtn = '<button type="button" class="ea-btn ghost xs" data-preview-img="' + esc(raceProofImg) + '" data-preview-label="操作凭证 · ' + esc(displayTitle) + '">凭证</button>';
@@ -4584,17 +4637,24 @@
             if (r.variantAxisLabel) {
               metaParts.push('<span style="color:#4338ca">变体·' + esc(r.variantAxisLabel) + '</span>');
             }
-            if (isOrphan) {
+            if (isUnlinked) {
+              metaParts.push('<span style="color:#b45309">未关联</span>');
+            } else if (isOrphan) {
               metaParts.push('<span style="color:#b45309">档案已删</span>');
             }
             metaParts.push('<span class="ea-mono" style="color:#a1a1aa">T+' + Number(r.daysOnline || 0) + '</span>');
 
             var expNum = Number(r.exposure || 0);
+            var browseNum = Number(r.browse || 0);
+            var proxyView = !isVideo && expNum <= 0 && browseNum > 0;
+            var statReachNum = proxyView ? browseNum : expNum;
             var gmvNum = Number(r.gmv || 0);
             var gpmNum = Number(r.gpm || 0);
-            var expText = expNum.toLocaleString();
+            var expText = statReachNum.toLocaleString();
             var gmvText = gmvNum > 0 ? ('¥' + (gmvNum >= 100 ? Math.round(gmvNum) : gmvNum.toFixed(1))) : '—';
             var gpmText = gpmNum > 0 ? ('¥' + gpmNum.toFixed(1)) : '—';
+            var isProxyGpm = Boolean(gv.reachIsProxy) || proxyView;
+            var gpmProxyTitle = isProxyGpm ? '按有效触达（千帆观看 browse 代理，非曝光）计算 GPM' : '';
 
             return '<div class="ea-row ea-race-row">'
               + '<button type="button" class="ea-row-btn" ' + openAttr + '>'
@@ -4604,9 +4664,9 @@
               + '<div class="ea-race-sub">' + metaParts.join('<span class="ea-race-sep">·</span>') + '</div>'
               + '</div>'
               + '<div class="ea-race-stats">'
-              + '<div class="ea-race-stat"><span class="ea-mono ea-race-stat-val' + (expNum > 0 ? '' : ' muted') + '">' + expText + '</span><span class="ea-race-stat-lbl">' + (isVideo ? '播放' : '曝光') + '</span></div>'
+              + '<div class="ea-race-stat"><span class="ea-mono ea-race-stat-val' + (statReachNum > 0 ? '' : ' muted') + '"' + (proxyView ? ' title="代理指标：千帆 browse_num（观看），非曝光"' : '') + '>' + expText + '</span><span class="ea-race-stat-lbl">' + (isVideo ? '播放' : (proxyView ? '观看*' : '曝光')) + '</span></div>'
               + '<div class="ea-race-stat"><span class="ea-mono ea-race-stat-val' + (gmvNum > 0 ? '' : ' muted') + '">' + gmvText + '</span><span class="ea-race-stat-lbl">成交</span></div>'
-              + '<div class="ea-race-stat"><span class="ea-mono ea-race-stat-val' + (isWinnerRow ? ' win' : (gpmNum > 0 ? '' : ' muted')) + '">' + gpmText + '</span><span class="ea-race-stat-lbl">GPM</span></div>'
+              + '<div class="ea-race-stat"><span class="ea-mono ea-race-stat-val' + (isWinnerRow ? ' win' : (gpmNum > 0 ? '' : ' muted')) + '"' + (gpmProxyTitle ? ' title="' + esc(gpmProxyTitle) + '"' : '') + '>' + gpmText + '</span><span class="ea-race-stat-lbl"' + (gpmProxyTitle ? ' title="' + esc(gpmProxyTitle) + '"' : '') + '>GPM' + (isProxyGpm ? '*' : '') + '</span></div>'
               + '</div>'
               + '</button>'
               + '<div class="ea-race-actions">' + actions + '</div>'
@@ -10629,7 +10689,9 @@
           openTaskModal({
             command: 'generate_image',
             heading: '复刻',
-            profileId: repNoteObj.baseProfileId || (ui.data && ui.data.baseProfiles[0] && ui.data.baseProfiles[0].id) || '',
+            profileId: (repNoteObj.baseProfileId && getProfile(repNoteObj.baseProfileId))
+              ? repNoteObj.baseProfileId
+              : ((ui.data && ui.data.baseProfiles[0] && ui.data.baseProfiles[0].id) || ''),
             contextRefs: { contentType: 'note', sourceNoteId: repNoteObj.id, noteType: repNoteObj.noteType || 'organic' },
           });
         }
@@ -12348,7 +12410,9 @@
           openTaskModal({
             command: 'generate_image',
             heading: '复刻',
-            profileId: repMObj.baseProfileId || (ui.data && ui.data.baseProfiles[0] && ui.data.baseProfiles[0].id) || '',
+            profileId: (repMObj.baseProfileId && getProfile(repMObj.baseProfileId))
+              ? repMObj.baseProfileId
+              : ((ui.data && ui.data.baseProfiles[0] && ui.data.baseProfiles[0].id) || ''),
             contextRefs: {
               contentType: repMObj.mediaType === 'video' ? 'video' : 'note',
               noteType: 'organic',

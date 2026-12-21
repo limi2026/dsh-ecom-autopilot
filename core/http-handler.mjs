@@ -5,6 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { GuardError } from './guards.mjs';
 import { createAutopilotRunner } from './autopilot.mjs';
+import { scopeStateByPlatforms } from './platforms/visibility.mjs';
 import { buildDailyPackQrPayload, buildNotePublishQrPayload } from './mobile-publish.mjs';
 
 export const API_BASE = '/ecom-autopilot';
@@ -1310,7 +1311,7 @@ export function createHttpHandler({ store, service, runner = null, selectorsStor
         const body = await readJson(req);
         const cmd = String(body?.command || '').trim();
         if (!cmd) throw new GuardError('MISSING_REQUIRED_FIELD', '请输入运营指令');
-        const st = store.read();
+        const st = scopeStateByPlatforms(store.read());
         const results = [];
 
         // 1. Toggle autopilot
@@ -1366,8 +1367,13 @@ export function createHttpHandler({ store, service, runner = null, selectorsStor
             results.push('进化引擎暂未就绪');
           }
         } else if (/组图文|组装图文/.test(cmd)) {
-          const allM = service.listMediaAssets();
-          const liveM = allM.filter((m) => m && m.mediaType === 'live').slice(0, 4);
+          const activeIds = new Set((st.baseProfiles || []).filter((p) => (
+            p && p.id && p.publishStatus !== 'delisted' && p.deleted !== true
+          )).map((p) => p.id));
+          const allM = service.listMediaAssets(st);
+          const liveM = allM.filter((m) => (
+            m && m.mediaType === 'live' && (!m.baseProfileId || activeIds.has(m.baseProfileId))
+          )).slice(0, 4);
           if (liveM.length > 0) {
             const asm = service.assembleNoteFromMedia({ ids: liveM.map((x) => x.id) });
             results.push(`已 0 积分组装实况图文「${asm.note.title}」进入待发布`);
@@ -1379,7 +1385,10 @@ export function createHttpHandler({ store, service, runner = null, selectorsStor
           if (runner && typeof runner.startTaskAsync === 'function') runner.startTaskAsync(clTask.taskId);
           results.push(`已派发零曝光清理任务（${clTask.taskId.slice(0, 12)}）`);
         } else if (/造\s*live|生成实况|换背景|换手模|换产品/i.test(cmd) && results.length === 0) {
-          const prof = (st.baseProfiles || []).find((p) => p && cmd.includes(String(p.shortTitle || '').slice(0, 4))) || (st.baseProfiles || [])[0];
+          const activeProfiles = (st.baseProfiles || []).filter((p) => (
+            p && p.id && p.publishStatus !== 'delisted' && p.deleted !== true
+          ));
+          const prof = activeProfiles.find((p) => cmd.includes(String(p.shortTitle || '').slice(0, 4))) || activeProfiles[0];
           const vCase = (st.viralRefs || []).find((v) => v && (v.hasLivePhoto || (Array.isArray(v.liveMedia) && v.liveMedia.some((m) => m && m.video)))) || (st.viralRefs || [])[0];
           if (prof) {
             const editMode = /换手模/.test(cmd) ? 'hand_only' : (/换背景|车内|桌面|咖啡/.test(cmd) ? 'bg_only' : 'product_only');

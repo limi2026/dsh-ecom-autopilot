@@ -198,3 +198,68 @@ test('planTick: 陈旧 waiting_auth / 僵尸 pending 不阻断巡航，真实登
   const stRecovered = { ...base, tasks: [freshAuth, { taskId: 't_done_new', command: 'fetch_metrics', status: 'done', updatedAt: iso(NOW - 60000) }] };
   assert.equal(hasWaitingAuth(stRecovered, { now: NOW }), false, '等待登录后若有任务成功执行，说明登录已恢复');
 });
+
+test('planTick: 自动造 Live/自动组图文严禁选择已删除、已下架或停用平台隐藏的旧商品', () => {
+  const state = {
+    platforms: {
+      xhs: { enabled: true, selectorsKey: 'xhsArk' },
+      douyin: { enabled: false, selectorsKey: 'douyin' },
+    },
+    autopilot: {
+      enabled: true,
+      autoSyncMetrics: false,
+      autoPatrol: false,
+      autoEvolve: false,
+      autoGenerateLive: true,
+      autoAssembleNote: true,
+      dailyLiveTarget: 3,
+      dailyNoteTarget: 2,
+    },
+    baseProfiles: [
+      { id: 'p_xhs', platform: 'xhs', publishStatus: 'published', title: '当前小红书商品' },
+      { id: 'p_hidden', platform: 'douyin', publishStatus: 'published', title: '停用平台旧商品' },
+      { id: 'p_delisted', platform: 'xhs', publishStatus: 'delisted', title: '已下架商品' },
+    ],
+    viralRefs: [
+      { id: 'case_xhs', platform: 'xhs', hasLivePhoto: true, liveMedia: [{ video: 'case_xhs.mp4' }] },
+      { id: 'case_dy', platform: 'douyin', hasLivePhoto: true, liveMedia: [{ video: 'case_dy.mp4' }] },
+    ],
+    graphicNotes: [
+      { id: 'n_xhs', baseProfileId: 'p_xhs', viralRefId: 'case_xhs', publishStatus: 'published', updatedAt: iso(NOW - 2 * DAY) },
+      // 旧隐藏平台商品无近期图文，按旧逻辑会被选成“覆盖最少”
+      { id: 'n_hidden', baseProfileId: 'p_hidden', viralRefId: 'case_xhs', publishStatus: 'published', updatedAt: iso(NOW - 30 * DAY) },
+    ],
+    queue: [],
+    raceMetrics: [],
+    tasks: [],
+  };
+  const mediaAssets = [
+    { id: 'm_deleted_orphan', mediaType: 'live', usedCount: 0, baseProfileId: 'p_deleted_ghost', createdAt: iso(NOW - 3 * DAY) },
+    { id: 'm_hidden_old', mediaType: 'live', usedCount: 0, baseProfileId: 'p_hidden', createdAt: iso(NOW - 3 * DAY) },
+    { id: 'm_case_live', mediaType: 'live', usedCount: 0, baseProfileId: '', createdAt: iso(NOW - 3 * DAY) },
+  ];
+
+  assert.equal(leastCoveredProfile(state, NOW).id, 'p_xhs', '只能从当前启用平台的有效商品中选择');
+  const actions = planTick(state, { mediaAssets, now: NOW });
+  const gen = actions.find((a) => a.type === 'explore' || a.type === 'generate_live');
+  assert.ok(gen, '当前有效商品存在，应继续自动造 Live');
+  assert.equal(gen.profileId, 'p_xhs', '自动造 Live 不得选择隐藏/已下架/已删除商品');
+  assert.notEqual(gen.profileId, 'p_hidden');
+  assert.notEqual(gen.profileId, 'p_delisted');
+  assert.equal(gen.caseId, 'case_xhs', '停用平台的案例也不得进入自动造 Live');
+
+  const asm = actions.find((a) => a.type === 'assemble_note');
+  assert.ok(asm, '仍有未使用且归属有效的 Live 素材，应可自动组图文');
+  assert.equal(asm.profileId, 'p_xhs', '自动组图文必须绑定当前有效商品');
+  assert.deepEqual(asm.ids, ['m_case_live'], '已删除/隐藏商品的遗留素材不得进入自动组图文');
+
+  const noActive = {
+    ...state,
+    baseProfiles: [
+      { id: 'p_hidden', platform: 'douyin', publishStatus: 'published', title: '停用平台旧商品' },
+      { id: 'p_delisted', platform: 'xhs', publishStatus: 'delisted', title: '已下架商品' },
+    ],
+    graphicNotes: [],
+  };
+  assert.deepEqual(planTick(noActive, { mediaAssets, now: NOW }), [{ type: 'waiting_product' }], '无有效商品时应等待人工处理，而不是回退到隐藏/已删除商品');
+});

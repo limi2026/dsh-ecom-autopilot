@@ -228,11 +228,34 @@ export function evaluateGpmVerdict(metric = {}, baselineObj = null, opts = {}) {
   const gpm = resolveMetricGpm(metric);
   const baselineGpm = Math.max(0, Number(baselineObj?.baselineGpm ?? baselineObj ?? 0));
   const reachMeta = { reach: exposure, reachIsProxy: reachInfo.isProxy };
+  const likes = Math.max(0, Number(metric?.likes || 0));
+  const saves = Math.max(0, Number(metric?.saves || 0));
+  const comments = Math.max(0, Number(metric?.comments || 0));
+  const shares = Math.max(0, Number(metric?.shares || 0));
+  const daysZeroExposure = Math.max(0, Number(metric?.daysZeroExposure || 0));
+  const metricDataObserved = Boolean(
+    String(metric?.metricsSyncedAt || '').trim()
+    || exposure > 0
+    || clicks > 0
+    || orders > 0
+    || gmv > 0
+    || likes > 0
+    || saves > 0
+    || comments > 0
+    || shares > 0
+    || daysZeroExposure > 0
+  );
+  const engagement = likes + saves * 2 + comments * 2 + shares * 3;
+  const engagementRate = exposure > 0 ? engagement / exposure : 0;
 
   // 冷启动 0 单期流量信号补位：不破坏 GPM 单指标核心，仅在 0 单时区分「破流有流量」与「未起量」给出明确下一步动作
   const computeTrafficSignal = () => {
+    if (!metricDataObserved) return { trafficSignal: '', trafficLabel: '', trafficHint: '' };
     if (orders > 0 || metric?.status === '已下架') return { trafficSignal: '', trafficLabel: '', trafficHint: '' };
-    if (exposure >= 300 || clicks >= 10) {
+    const proxyTrafficQualified = reachInfo.isProxy
+      ? (exposure >= 300 && (engagementRate >= 0.02 || engagement >= 10))
+      : (exposure >= 300 || clicks >= 10);
+    if (clicks >= 10 || proxyTrafficQualified) {
       return {
         trafficSignal: 'has_traffic',
         trafficLabel: '有流量',
@@ -260,8 +283,26 @@ export function evaluateGpmVerdict(metric = {}, baselineObj = null, opts = {}) {
       tone: '',
       action: '',
       actionLabel: '',
+      dataAvailable: metricDataObserved,
       ...reachMeta,
       reason: '该内容已下架归档',
+    };
+  }
+
+  // 指标缺失保护：T+N 但仍未拿到任何同步指标时，先判「待同步」而不是误判输/待改图
+  if (!metricDataObserved && daysOnline > 0) {
+    return {
+      gmv,
+      gpm,
+      baselineGpm,
+      verdict: 'sync_pending',
+      label: '待同步',
+      tone: '',
+      action: 'sync_metrics',
+      actionLabel: '待同步',
+      dataAvailable: false,
+      ...reachMeta,
+      reason: '尚未同步到该作品的有效指标，先完成数据同步/认领后再判输赢',
     };
   }
 
@@ -500,48 +541,47 @@ export function buildWinnerRegistry({
 
   winners.sort((a, b) => Number(a.archived) - Number(b.archived) || b.maxGpm - a.maxGpm || b.totalOrders - a.totalOrders);
 
-  // 升级触发条件
-  const cardWinners = winners.filter((w) => !w.archived && w.carriers.includes('card'));
-  const reviewReadyCombos = winners.filter((w) => w.needsAttributionReview);
-  const upgradeSignals = {
-    cardWinnerCount: cardWinners.length,
-    cardWinnersMigrateThreshold: cfg.cardWinnersMigrateThreshold,
-    readyToMigrateToContent: cardWinners.length >= cfg.cardWinnersMigrateThreshold,
-    migrateHint: cardWinners.length >= cfg.cardWinnersMigrateThreshold
-      ? `商品卡已跑出 ${cardWinners.length} 条稳定赢家，可直接迁移至图文/视频放量（视频不从零试错）`
-      : '',
-    reviewReadyCount: reviewReadyCombos.length,
-    reviewReadyComboKeys: reviewReadyCombos.map((w) => w.comboKey),
-  };
-
-  // 今日 70/30 配比统计
+  // 今日 70/20/10 订单导向配比统计（与 computeOrderQuota 保持同一口径，不再维护两套配额）
   const todayPrefix = String(todayStr || new Date().toISOString().slice(0, 10));
   const todayQueue = (Array.isArray(queue) ? queue : []).filter((q) => String(q.createdAt || q.updatedAt || '').startsWith(todayPrefix));
+  const activeWinnerComboKeys = new Set(winners.filter((w) => !w.archived).map((w) => w.comboKey));
+  let provenCount = 0;
   let variantCountToday = 0;
-  let newComboCountToday = 0;
+  let exploreCount = 0;
   for (const q of todayQueue) {
-    if (q.parentWinnerRaceId || normalizeVariantAxis(q.variantAxis)) variantCountToday += 1;
-    else newComboCountToday += 1;
+    const isVariant = Boolean(q.parentWinnerRaceId || normalizeVariantAxis(q.variantAxis));
+    const comboKey = String(q.comboKey || '').trim();
+    if (isVariant) variantCountToday += 1;
+    else if (comboKey && activeWinnerComboKeys.has(comboKey)) provenCount += 1;
+    else exploreCount += 1;
   }
-  const totalToday = variantCountToday + newComboCountToday;
-  const variantPct = totalToday > 0 ? Math.round((variantCountToday / totalToday) * 100) : 0;
+  const totalToday = provenCount + variantCountToday + exploreCount;
+  const pctOf = (n) => (totalToday > 0 ? Math.round((n / totalToday) * 100) : 0);
   const activeWinnerCount = winners.filter((w) => !w.archived).length;
+  const targetDaily = Math.max(1, Number(opts.dailyNoteTarget || 3) || 3);
+  const slotPlan = computeOrderQuota(targetDaily);
   const nextRecommendation = activeWinnerCount === 0
-    ? 'new_combo'
-    : (totalToday === 0 || variantPct < 70 ? 'chase_variant' : 'new_combo');
-
+    ? 'explore'
+    : (slotPlan.explore > 0 && exploreCount < slotPlan.explore
+      ? 'explore'
+      : (variantCountToday < slotPlan.variant ? 'variant' : 'proven'));
   const dailyMix = {
+    provenCount,
     variantCount: variantCountToday,
-    newComboCount: newComboCountToday,
+    exploreCount,
+    newComboCount: exploreCount,
     totalCount: totalToday,
-    variantPct,
-    targetVariantPct: 70,
+    provenPct: pctOf(provenCount),
+    variantPct: pctOf(variantCountToday),
+    explorePct: pctOf(exploreCount),
+    targetProvenPct: 70,
+    targetVariantPct: 20,
+    targetExplorePct: 10,
+    quota: slotPlan,
     nextRecommendation,
     hint: activeWinnerCount === 0
-      ? '暂无赢家：今日优先测新「卖点×场景」组合'
-      : (nextRecommendation === 'chase_variant'
-        ? `今日配比 ${variantCountToday} 变体 / ${newComboCountToday} 新组合（目标 70/30）· 下条建议追赢家变体`
-        : `今日配比 ${variantCountToday} 变体 / ${newComboCountToday} 新组合（目标 70/30）· 下条建议测新组合`),
+      ? '暂无赢家：今日优先探索新「卖点×场景」组合（目标 70/20/10）'
+      : `今日配比 ${provenCount} 已验证 / ${variantCountToday} 单变量 / ${exploreCount} 探索（目标 70/20/10）`,
   };
 
   // 汇总每个商品下按 sceneId 的赢家摘要（供产品详情页直接显示）
@@ -567,7 +607,6 @@ export function buildWinnerRegistry({
     winners,
     comboIndex,
     profileSceneStats,
-    upgradeSignals,
     dailyMix,
   };
 }

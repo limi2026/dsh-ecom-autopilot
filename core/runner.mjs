@@ -44,7 +44,7 @@ import {
   resolveSellingPoints,
 } from './drafting.mjs';
 import { findScriptFile, getPlatform, isPlatformEnabled, resolve as resolvePlatformCapability } from './platforms/registry.mjs';
-import { raceMetricPlatform } from './platforms/visibility.mjs';
+import { raceMetricPlatform, scopeStateByPlatforms } from './platforms/visibility.mjs';
 import { getAdapter } from './adapters/index.mjs';
 import {
   assertDailyQuota,
@@ -53,7 +53,7 @@ import {
   ensureQuotaDate,
   sanitizeBannedWords,
 } from './guards.mjs';
-import { buildComboKey, normalizeVariantAxis, resolveRaceComboMeta, variantAxisLabel } from './gpm-loop.mjs';
+import { buildComboKey, buildWinnerRegistry, normalizeVariantAxis, resolveMetricReach, resolveRaceComboMeta, variantAxisLabel } from './gpm-loop.mjs';
 import { normalizeAudienceTags, normalizeImageEditMode, normalizeNoteType, nowIso, resolveImageSetMedia } from './models.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -71,6 +71,21 @@ function isRealPublishedId(value) {
 function resolveExec({ platform, contentType, action }) {
   return resolvePlatformCapability({ platform, contentType, action })
     || resolvePlatformCapability({ platform: DEFAULT_PLATFORM, contentType, action });
+}
+
+// 生图/造 Live 只允许绑定当前启用平台内的有效商品档案：已删除、已下架、隐藏平台的旧 ID 一律报错，不静默换品
+function resolveGenerationProfile(state, profileId = '') {
+  const scoped = scopeStateByPlatforms(state || {});
+  const active = (scoped.baseProfiles || []).filter((p) => (
+    p && p.id && p.publishStatus !== 'delisted' && p.deleted !== true
+  ));
+  const wanted = String(profileId || '').trim();
+  if (wanted) {
+    const hit = active.find((p) => p.id === wanted);
+    if (!hit) throw new Error(`目标商品档案「${wanted}」已删除、已下架或不在当前启用平台，已停止生成`);
+    return hit;
+  }
+  return active.find((p) => p.cardType === '主卡') || active[0] || null;
 }
 
 export function findEgoBrowserCli() {
@@ -1917,10 +1932,8 @@ export function createTaskRunner({ store, service, selectorsStore, getDshCtx = (
     const state = store.read();
     const selectors = selectorsStore.read();
     const refs = task.contextRefs || {};
-    const profile = state.baseProfiles.find((p) => p.id === refs.profileId)
-      || state.baseProfiles.find((p) => p.cardType === '主卡')
-      || state.baseProfiles[0];
-    if (!profile) throw new Error('产品库暂无可用商品档案');
+    const profile = resolveGenerationProfile(state, refs.profileId);
+    if (!profile) throw new Error('当前启用平台暂无可用商品档案');
 
     const viralRef = refs.viralRefId
       ? state.viralRefs.find((v) => v.id === refs.viralRefId)
@@ -3418,10 +3431,8 @@ export function createTaskRunner({ store, service, selectorsStore, getDshCtx = (
     const state = store.read();
     const selectors = selectorsStore.read();
     const refs = task.contextRefs || {};
-    const profile = state.baseProfiles.find((p) => p.id === refs.profileId)
-      || state.baseProfiles.find((p) => p.cardType === '主卡')
-      || state.baseProfiles[0];
-    if (!profile) throw new Error('产品库暂无可用商品档案');
+    const profile = resolveGenerationProfile(state, refs.profileId);
+    if (!profile) throw new Error('当前启用平台暂无可用商品档案');
 
     const viralRef = refs.viralRefId
       ? state.viralRefs.find((v) => v.id === refs.viralRefId)
@@ -3787,10 +3798,8 @@ export function createTaskRunner({ store, service, selectorsStore, getDshCtx = (
     const state = store.read();
     const selectors = selectorsStore.read();
     const refs = task.contextRefs || {};
-    const profile = state.baseProfiles.find((p) => p.id === refs.profileId)
-      || state.baseProfiles.find((p) => p.cardType === '主卡')
-      || state.baseProfiles[0];
-    if (!profile) throw new Error('产品库暂无可用主卡');
+    const profile = resolveGenerationProfile(state, refs.profileId);
+    if (!profile) throw new Error('当前启用平台暂无可用商品档案');
 
     const viralRef = refs.viralRefId
       ? state.viralRefs.find((v) => v.id === refs.viralRefId)
@@ -5352,100 +5361,125 @@ export function createTaskRunner({ store, service, selectorsStore, getDshCtx = (
     if (!Array.isArray(records) || records.length === 0) return { claimedCount: 0, claimedIds: [] };
     const claimedIds = [];
     const nowIso = new Date().toISOString();
+    const isSyntheticId = (v) => /^(?:xhs_ark_|xhs_prod_|dy_(?:note|vid)_|note_dy_|vid_dy_)/i.test(String(v || '').trim());
+    const metricKeys = ['exposure', 'browse', 'clicks', 'likes', 'saves', 'comments', 'shares', 'orders', 'gmv'];
     store.mutate((st) => {
       const notes = Array.isArray(st.graphicNotes) ? st.graphicNotes : [];
       const raceList = Array.isArray(st.raceMetrics) ? st.raceMetrics : [];
       const queueList = Array.isArray(st.queue) ? st.queue : [];
+      const mergeMetrics = (dest, src) => {
+        if (!dest || !src) return;
+        for (const k of metricKeys) {
+          dest[k] = Math.max(Number(dest[k] || 0), Number(src[k] || 0));
+        }
+        if (src.createdAt && String(src.createdAt) < String(dest.createdAt || '')) dest.createdAt = src.createdAt;
+      };
       for (const rec of records) {
-        if (!rec || (!rec.xhsNoteId && !rec.title)) continue;
-        const xid = String(rec.xhsNoteId || rec.douyinNoteId || '').trim();
-        // Skip if already bound to a published note
-        const alreadyBound = xid && notes.find((n) => n && (n.xhsNoteId === xid || n.douyinNoteId === xid) && n.publishStatus === 'published');
-        if (alreadyBound) {
-          // Ensure raceMetrics row exists for already bound note
-          const hasRace = raceList.some((r) => r && (r.noteId === alreadyBound.id || (xid && (r.xhsNoteId === xid || r.douyinNoteId === xid))));
-          if (!hasRace) {
-            raceList.unshift({
-              id: `race_xhs_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 5)}`,
-              contentType: 'note',
-              platform: 'xhs',
-              noteId: alreadyBound.id,
-              baseProfileId: alreadyBound.baseProfileId || '',
-              xhsNoteId: xid,
-              douyinNoteId: xid,
-              title: alreadyBound.title || rec.title || '未命名小红书笔记',
-              image: (Array.isArray(alreadyBound.images) && alreadyBound.images[0]) || '001.jpg',
-              exposure: Number(rec.exposure) || 0,
-              browse: Number(rec.browse) || 0,
-              clicks: Number(rec.clicks) || 0,
-              likes: Number(rec.likes) || 0,
-              saves: Number(rec.saves) || 0,
-              comments: Number(rec.comments) || 0,
-              shares: Number(rec.shares) || 0,
-              orders: Number(rec.orders) || 0,
-              gmv: Number(rec.gmv) || 0,
-              daysOnline: 1,
-              daysZeroExposure: ((Number(rec.exposure) || 0) + (Number(rec.browse) || 0)) > 0 ? 0 : 1,
-              status: (Number(rec.orders) || 0) > 0 ? '优胜加推' : '观察中',
-              publishedAt: rec.publishedAt || nowIso,
-            });
+        if (!rec || (!rec.xhsNoteId && !rec.douyinNoteId && !rec.title)) continue;
+        const xid = String(rec.xhsNoteId || (String(rec.platform || '').toLowerCase() === 'xhs' ? rec.douyinNoteId : '') || '').trim();
+        if (!xid && !rec.title) continue;
+
+        // 1) 精确已绑定真实 xhsNoteId 的已发布本地图文
+        let targetNote = xid
+          ? notes.find((n) => n && n.publishStatus === 'published' && String(n.xhsNoteId || '').trim() === xid)
+          : null;
+        // 2) 兼容旧数据：已发布本地图文仍为空或合成 xhs_ark_*，按标题认领并升级为真实 xhsNoteId
+        if (!targetNote && xid && rec.title) {
+          let best = null;
+          let bestScore = 0;
+          for (const n of notes) {
+            if (!n || n.publishStatus !== 'published') continue;
+            const nid = String(n.xhsNoteId || '').trim();
+            if (nid && !isSyntheticId(nid)) continue;
+            const sc = titleSimilarityScore(n.title, rec.title);
+            if (sc >= 0.65 && sc > bestScore) {
+              bestScore = sc;
+              best = n;
+            }
           }
-          continue;
+          targetNote = best;
         }
-        // Fuzzy-match pending (mobile-published) notes by title
-        let bestNote = null;
-        let bestScore = 0;
-        for (const n of notes) {
-          if (!n || n.publishStatus === 'published') continue;
-          const sc = titleSimilarityScore(n.title, rec.title);
-          if (sc >= 0.65 && sc > bestScore) {
-            bestScore = sc;
-            bestNote = n;
+        // 3) 未发布/手机端已发待认领图文：继续按标题模糊认领
+        let pendingClaim = false;
+        if (!targetNote && rec.title) {
+          let bestNote = null;
+          let bestScore = 0;
+          for (const n of notes) {
+            if (!n || n.publishStatus === 'published') continue;
+            const sc = titleSimilarityScore(n.title, rec.title);
+            if (sc >= 0.65 && sc > bestScore) {
+              bestScore = sc;
+              bestNote = n;
+            }
+          }
+          if (bestNote) {
+            targetNote = bestNote;
+            pendingClaim = true;
           }
         }
-        if (!bestNote) continue;
-        bestNote.publishStatus = 'published';
-        bestNote.platform = 'xhs';
-        if (xid) {
-          bestNote.xhsNoteId = xid;
-          bestNote.douyinNoteId = bestNote.douyinNoteId || xid;
+        if (!targetNote) continue;
+
+        const wasPending = targetNote.publishStatus !== 'published';
+        targetNote.platform = 'xhs';
+        if (xid) targetNote.xhsNoteId = xid;
+        // 小红书笔记只保留 xhsNoteId，清理历史上误写入的 douyinNoteId / 合成占位
+        if (targetNote.douyinNoteId && (isSyntheticId(targetNote.douyinNoteId) || targetNote.douyinNoteId === targetNote.xhsNoteId)) {
+          delete targetNote.douyinNoteId;
         }
-        bestNote.publishedAt = rec.publishedAt || nowIso;
-        bestNote.updatedAt = nowIso;
-        for (const q of queueList) {
-          if (q && (q.noteId === bestNote.id || q.refId === bestNote.id)) {
-            q.publishStatus = 'published';
-            q.checked = false;
+        if (pendingClaim || wasPending) {
+          targetNote.publishStatus = 'published';
+          targetNote.publishedAt = rec.publishedAt || targetNote.publishedAt || nowIso;
+          targetNote.updatedAt = nowIso;
+          for (const q of queueList) {
+            if (q && (q.noteId === targetNote.id || q.refId === targetNote.id)) {
+              q.publishStatus = 'published';
+              q.checked = false;
+              q.platform = 'xhs';
+              q.updatedAt = nowIso;
+            }
           }
+          claimedIds.push(targetNote.id);
         }
-        const existingRace = raceList.find((r) => r && r.noteId === bestNote.id);
-        if (existingRace) {
-          existingRace.platform = 'xhs';
-          if (xid) {
-            existingRace.xhsNoteId = xid;
-            existingRace.douyinNoteId = existingRace.douyinNoteId || xid;
+
+        // 合并赛马记录：本地已有关联行 + 同 xhsNoteId 的未关联重复行去重合并
+        let linkedRace = raceList.find((r) => r && r.noteId === targetNote.id) || null;
+        const externalIdx = xid
+          ? raceList.findIndex((r) => r && r !== linkedRace
+            && (String(r.xhsNoteId || '').trim() === xid || String(r.douyinNoteId || '').trim() === xid))
+          : -1;
+        const externalRace = externalIdx >= 0 ? raceList[externalIdx] : null;
+        if (linkedRace) {
+          if (externalRace) {
+            mergeMetrics(linkedRace, externalRace);
+            raceList.splice(externalIdx, 1);
           }
-          existingRace.exposure = Math.max(Number(existingRace.exposure) || 0, Number(rec.exposure) || 0);
-          existingRace.browse = Math.max(Number(existingRace.browse) || 0, Number(rec.browse) || 0);
-          existingRace.clicks = Math.max(Number(existingRace.clicks) || 0, Number(rec.clicks) || 0);
-          existingRace.likes = Math.max(Number(existingRace.likes) || 0, Number(rec.likes) || 0);
-          existingRace.saves = Math.max(Number(existingRace.saves) || 0, Number(rec.saves) || 0);
-          existingRace.comments = Math.max(Number(existingRace.comments) || 0, Number(rec.comments) || 0);
-          existingRace.shares = Math.max(Number(existingRace.shares) || 0, Number(rec.shares) || 0);
-          existingRace.orders = Math.max(Number(existingRace.orders) || 0, Number(rec.orders) || 0);
-          existingRace.gmv = Math.max(Number(existingRace.gmv) || 0, Number(rec.gmv) || 0);
-          if ((Number(rec.exposure) || 0) > 0 || (Number(rec.browse) || 0) > 0) existingRace.daysZeroExposure = 0;
-        } else {
+          linkedRace.noteId = targetNote.id;
+          linkedRace.baseProfileId = targetNote.baseProfileId || linkedRace.baseProfileId || '';
+          linkedRace.platform = 'xhs';
+          if (xid) linkedRace.xhsNoteId = xid;
+          delete linkedRace.douyinNoteId;
+          linkedRace.title = targetNote.title || linkedRace.title;
+          linkedRace.image = (Array.isArray(targetNote.images) && targetNote.images[0]) || linkedRace.image || '001.jpg';
+          linkedRace.metricsSyncedAt = nowIso;
+        } else if (externalRace) {
+          externalRace.noteId = targetNote.id;
+          externalRace.baseProfileId = targetNote.baseProfileId || externalRace.baseProfileId || '';
+          externalRace.platform = 'xhs';
+          if (xid) externalRace.xhsNoteId = xid;
+          delete externalRace.douyinNoteId;
+          externalRace.title = targetNote.title || externalRace.title;
+          externalRace.image = (Array.isArray(targetNote.images) && targetNote.images[0]) || externalRace.image || '001.jpg';
+          externalRace.metricsSyncedAt = nowIso;
+        } else if (xid) {
           raceList.unshift({
             id: `race_xhs_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 5)}`,
             contentType: 'note',
             platform: 'xhs',
-            noteId: bestNote.id,
-            baseProfileId: bestNote.baseProfileId || '',
+            noteId: targetNote.id,
+            baseProfileId: targetNote.baseProfileId || '',
             xhsNoteId: xid,
-            douyinNoteId: xid,
-            title: bestNote.title || rec.title || '未命名小红书笔记',
-            image: (Array.isArray(bestNote.images) && bestNote.images[0]) || '001.jpg',
+            title: targetNote.title || rec.title || '未命名小红书笔记',
+            image: (Array.isArray(targetNote.images) && targetNote.images[0]) || '001.jpg',
             exposure: Number(rec.exposure) || 0,
             browse: Number(rec.browse) || 0,
             clicks: Number(rec.clicks) || 0,
@@ -5458,10 +5492,10 @@ export function createTaskRunner({ store, service, selectorsStore, getDshCtx = (
             daysOnline: 1,
             daysZeroExposure: ((Number(rec.exposure) || 0) + (Number(rec.browse) || 0)) > 0 ? 0 : 1,
             status: (Number(rec.orders) || 0) > 0 ? '优胜加推' : '观察中',
-            publishedAt: rec.publishedAt || nowIso,
+            publishedAt: rec.publishedAt || targetNote.publishedAt || nowIso,
+            metricsSyncedAt: nowIso,
           });
         }
-        claimedIds.push(bestNote.id);
       }
       st.raceMetrics = raceList;
     });
@@ -5474,7 +5508,8 @@ export function createTaskRunner({ store, service, selectorsStore, getDshCtx = (
     }
     const started = Date.now();
     const selectors = selectorsStore.read();
-    const state = store.read();
+    // 取数按启用平台隔离：停用抖音后不再抓取/回写抖音侧在投记录
+    const state = scopeStateByPlatforms(store.read());
     const platformHint = String(task.contextRefs?.platform || '').toLowerCase();
     const filterType = String(task.contextRefs?.contentType || 'all').toLowerCase();
 
@@ -7785,7 +7820,10 @@ export function createTaskRunner({ store, service, selectorsStore, getDshCtx = (
   }
 
   async function runAutoRsiEvolution({ maxTasks = 0, autoStart = false, bottleneck = '' } = {}) {
-    const st = store.read();
+    const st = scopeStateByPlatforms(store.read());
+    const activeProfileIds = new Set((st.baseProfiles || []).filter((p) => (
+      p && p.id && p.publishStatus !== 'delisted' && p.deleted !== true
+    )).map((p) => p.id));
     const nowMs = Date.now();
     const dailyCap = Math.max(1, Math.min(10, Number(maxTasks) || Number(st.quota?.dailyCardLimit || 5) || 5));
     const todayStr = new Date(nowMs).toISOString().slice(0, 10);
@@ -7810,17 +7848,25 @@ export function createTaskRunner({ store, service, selectorsStore, getDshCtx = (
       daysOnline: deriveDaysOnline(r, findNoteForRace(r), nowMs),
     }));
 
-    // 1. Extract pitfall keywords using relative judgment:
-    // Only extract from bottom 25% mature notes when account median exposure >= 100 (protects cold-start accounts).
+    const reachOf = (r) => resolveMetricReach(r).reach;
+    const registry = buildWinnerRegistry({
+      raceMetrics: st.raceMetrics,
+      baseProfiles: st.baseProfiles,
+      queue: st.queue,
+    });
+    const winnerMetaById = new Map((registry.winners || []).map((w) => [String(w.bestRaceId || ''), w]));
+
+    // 1. Extract pitfall keywords using relative judgment (统一按有效触达，含小红书 browse 代理):
+    // Only extract from bottom 25% mature notes when account median reach >= 100 (protects cold-start accounts).
     const pitfallTermsAdded = [];
     const existingNeg = new Set((st.negativeKeywords || []).map((x) => String(x || '').trim()).filter(Boolean));
     const matureNotes = noteRace.filter((r) => Number(r.daysOnline || 0) >= 2);
-    const medianExp = median(matureNotes.map((r) => Number(r.exposure || 0)));
-    if (medianExp >= 100 && matureNotes.length >= 2) {
-      const sortedByExp = [...matureNotes].sort((a, b) => Number(a.exposure || 0) - Number(b.exposure || 0));
-      const bottomCut = Math.max(1, Math.floor(sortedByExp.length * 0.25));
-      const lowNotes = sortedByExp.slice(0, bottomCut).filter((r) => (
-        Number(r.daysOnline || 0) >= 3 && Number(r.exposure || 0) < 100 && Number(r.orders || 0) === 0
+    const medianReach = median(matureNotes.map((r) => reachOf(r)));
+    if (medianReach >= 100 && matureNotes.length >= 2) {
+      const sortedByReach = [...matureNotes].sort((a, b) => reachOf(a) - reachOf(b));
+      const bottomCut = Math.max(1, Math.floor(sortedByReach.length * 0.25));
+      const lowNotes = sortedByReach.slice(0, bottomCut).filter((r) => (
+        Number(r.daysOnline || 0) >= 3 && reachOf(r) < 100 && Number(r.orders || 0) === 0
       ));
       for (const lr of lowNotes) {
         const sp = String(lr.sellingPoint || '').trim();
@@ -7841,20 +7887,20 @@ export function createTaskRunner({ store, service, selectorsStore, getDshCtx = (
       (Number(b.orders || 0) - Number(a.orders || 0))
       || (Number(b.gmv || 0) - Number(a.gmv || 0))
       || ((Number(b.likes || 0) + Number(b.saves || 0)) - (Number(a.likes || 0) + Number(a.saves || 0)))
-      || (Number(b.exposure || 0) - Number(a.exposure || 0))
+      || (reachOf(b) - reachOf(a))
     );
     let winners = noteRace
-      .filter((r) => Number(r.orders || 0) > 0 || (Number(r.exposure || 0) >= 500 && (Number(r.likes || 0) + Number(r.saves || 0)) >= 20))
+      .filter((r) => Number(r.orders || 0) > 0 || (reachOf(r) >= 500 && (Number(r.likes || 0) + Number(r.saves || 0)) >= 20))
       .sort(sortByPerf);
     let winnerMode = 'absolute';
 
     if (winners.length === 0 && matureNotes.length >= 5) {
       const topCut = Math.max(1, Math.ceil(matureNotes.length * 0.2));
-      const relFloor = Math.max(1, medianExp * 2);
+      const relFloor = Math.max(1, medianReach * 2);
       const relWinners = [...matureNotes]
-        .sort((a, b) => Number(b.exposure || 0) - Number(a.exposure || 0))
+        .sort((a, b) => reachOf(b) - reachOf(a))
         .slice(0, topCut)
-        .filter((r) => Number(r.exposure || 0) >= relFloor);
+        .filter((r) => reachOf(r) >= relFloor);
       if (relWinners.length > 0) {
         winners = relWinners;
         winnerMode = 'relative';
@@ -7868,27 +7914,43 @@ export function createTaskRunner({ store, service, selectorsStore, getDshCtx = (
       const hands = (Array.isArray(st.handModelLibrary) && st.handModelLibrary.length > 0)
         ? st.handModelLibrary.filter((h) => h && h.id)
         : allLib.filter((s) => s.assetKind === 'hand');
-      const axes = bottleneck === 'click'
-        ? ['copy', 'swap_background', 'swap_hand']
-        : ['swap_background', 'swap_hand', 'copy'];
 
       for (const w of winners) {
         if (dispatchedTasks.length >= remainingQuota) break;
         const srcNote = findNoteForRace(w);
         if (!srcNote) continue;
-        const profId = srcNote.baseProfileId || w.baseProfileId || (st.baseProfiles?.[0]?.id || '');
-        if (!profId) continue;
+        const candidateProfId = srcNote.baseProfileId || w.baseProfileId || '';
+        if (!candidateProfId || !activeProfileIds.has(candidateProfId)) continue;
+        const profId = candidateProfId;
+        const noteComboKey = String(srcNote.comboKey || w.comboKey || '').trim();
+        const registryEntry = winnerMetaById.get(String(w.id || '')) || (noteComboKey ? registry.comboIndex.get(noteComboKey) : null) || null;
+        // 已止损归档的赢家不再继续追变体
+        if (registryEntry && registryEntry.archived) continue;
 
-        // Pick next single-variable mutation axis
-        let chosenAxis = axes[dispatchedTasks.length % axes.length];
-        if (chosenAxis === 'swap_background' && scenes.length === 0) chosenAxis = hands.length > 0 ? 'swap_hand' : 'copy';
-        if (chosenAxis === 'swap_hand' && hands.length === 0) chosenAxis = scenes.length > 0 ? 'swap_background' : 'copy';
+        // 真实单变量轴：优先复用赢家清单的 nextSuggestedAxis，无样本时按瓶颈选择 hook/visual/structure
+        const fallbackAxis = bottleneck === 'click'
+          ? 'hook'
+          : (scenes.length > 0 || hands.length > 0 ? 'visual' : 'structure');
+        const chosenAxis = normalizeVariantAxis(registryEntry?.nextSuggestedAxis) || fallbackAxis;
+        const axisLabel = variantAxisLabel(chosenAxis) || chosenAxis;
 
         const refs = {
           contentType: 'note',
           sourceNoteId: srcNote.id,
           profileId: profId,
           noteType: srcNote.noteType || 'cart',
+          viralRefId: srcNote.viralRefId || '',
+          parentWinnerRaceId: registryEntry?.bestRaceId || w.id || '',
+          loopAction: 'chase_variant',
+          variantAxis: chosenAxis,
+          comboKey: registryEntry?.comboKey || noteComboKey,
+          topic: registryEntry?.topic || w.topic || srcNote.topic || '',
+          sellingPoint: registryEntry?.sellingPoint || w.sellingPoint || srcNote.sellingPoint || '',
+          sceneId: w.sceneId || srcNote.sceneId || '',
+          sceneImageId: w.sceneId || srcNote.sceneLibraryId || '',
+          variantId: w.variantId || srcNote.variantId || '',
+          imageMode: chosenAxis === 'hook' ? 'cover_only' : 'ai_ugc',
+          imageEditMode: 'copy_only',
           rsiAuto: true,
           rsiWinnerMode: winnerMode,
           rsiSourceRaceId: w.id,
@@ -7896,19 +7958,7 @@ export function createTaskRunner({ store, service, selectorsStore, getDshCtx = (
           jimengVideoModel: st.modelConfig?.videoModel || 'dreamina_seedance_40_vision',
           resolution: st.modelConfig?.videoResolution || '720p',
         };
-        if (chosenAxis === 'swap_background') {
-          const pickedScene = scenes[dispatchedTasks.length % scenes.length];
-          refs.liveReplicateEditMode = 'swap_background';
-          refs.sceneImageId = pickedScene.id;
-        } else if (chosenAxis === 'swap_hand') {
-          const pickedHand = hands[dispatchedTasks.length % hands.length];
-          refs.liveReplicateEditMode = 'swap_hand';
-          refs.handModelId = pickedHand.id;
-        } else {
-          refs.liveReplicateEditMode = 'copy';
-        }
 
-        const axisLabel = chosenAxis === 'swap_background' ? '换背景' : (chosenAxis === 'swap_hand' ? '换手模' : '换文案');
         const created = service.dispatchTask({
           command: 'generate_image',
           prompt: `RSI 自动进化（${winnerMode === 'relative' ? '相对赢家' : '赢家'}·${axisLabel}）：基于「${String(srcNote.title || w.title || '').slice(0, 18)}」`,
@@ -7920,6 +7970,7 @@ export function createTaskRunner({ store, service, selectorsStore, getDshCtx = (
           sourceTitle: srcNote.title || w.title || '',
           axis: chosenAxis,
           axisLabel,
+          variantAxis: chosenAxis,
           winnerMode,
         });
         if (autoStart) {
@@ -7948,7 +7999,7 @@ export function createTaskRunner({ store, service, selectorsStore, getDshCtx = (
   }
 
   async function patrolXhsCases({ keyword = '', minLikes = 100, limit = 18, finalLimit = 3, maxKeywords = 6, notesPerKeyword = 3, maxDetail = 16, profileId = '' } = {}) {
-    const st = store.read();
+    const st = scopeStateByPlatforms(store.read());
     const selectors = selectorsStore.read();
     const kwOpt = String(keyword || '').trim();
     // 当前商品（默认第一个档案）及其已配置卖点：关键词与案例围绕卖点筛，宁精勿多

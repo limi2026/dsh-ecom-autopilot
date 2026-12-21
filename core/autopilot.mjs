@@ -3,6 +3,7 @@
 import { computeFunnel, isNoteMetric } from './funnel.mjs';
 import { buildComboPerformance, computeOrderQuota, resolveMetricReach } from './gpm-loop.mjs';
 import { listEnabledPlatforms } from './platforms/registry.mjs';
+import { scopeStateByPlatforms } from './platforms/visibility.mjs';
 
 const DAY_MS = 86400000;
 const SYNC_INTERVAL_MS = 6 * 3600000;
@@ -56,11 +57,21 @@ export function todayLiveCount(mediaAssets = [], now = Date.now()) {
   )).length;
 }
 
+function isActiveProfile(profile) {
+  return Boolean(profile && profile.id && profile.publishStatus !== 'delisted' && profile.deleted !== true);
+}
+
+export function activeAutopilotProfiles(state = {}) {
+  const scoped = scopeStateByPlatforms(state || {});
+  return (scoped.baseProfiles || []).filter(isActiveProfile);
+}
+
 export function leastCoveredProfile(state = {}, now = Date.now()) {
-  const profiles = (state.baseProfiles || []).filter(Boolean);
+  const scoped = scopeStateByPlatforms(state || {});
+  const profiles = (scoped.baseProfiles || []).filter(isActiveProfile);
   if (profiles.length === 0) return null;
   const counts = new Map(profiles.map((p) => [p.id, 0]));
-  for (const n of (state.graphicNotes || [])) {
+  for (const n of (scoped.graphicNotes || [])) {
     if (!n || !counts.has(n.baseProfileId)) continue;
     const ref = ts(n.publishedAt) || ts(n.updatedAt) || ts(n.createdAt);
     if (now - ref <= 7 * DAY_MS) {
@@ -72,21 +83,23 @@ export function leastCoveredProfile(state = {}, now = Date.now()) {
 }
 
 export function liveCasePool(state = {}) {
-  return (state.viralRefs || []).filter((v) => (
+  const scoped = scopeStateByPlatforms(state || {});
+  return (scoped.viralRefs || []).filter((v) => (
     v && (v.hasLivePhoto || (Array.isArray(v.liveMedia) && v.liveMedia.some((m) => m && m.video)))
   ));
 }
 
 export function leastUsedCase(state = {}) {
-  const cases = liveCasePool(state);
+  const scoped = scopeStateByPlatforms(state || {});
+  const cases = liveCasePool(scoped);
   if (cases.length === 0) return null;
   const counts = new Map(cases.map((c) => [c.id, 0]));
-  for (const n of (state.graphicNotes || [])) {
+  for (const n of (scoped.graphicNotes || [])) {
     if (n && n.viralRefId && counts.has(n.viralRefId)) {
       counts.set(n.viralRefId, (counts.get(n.viralRefId) || 0) + 1);
     }
   }
-  for (const t of (state.tasks || [])) {
+  for (const t of (scoped.tasks || [])) {
     const vid = t && t.contextRefs && t.contextRefs.viralRefId;
     if (vid && counts.has(vid)) {
       counts.set(vid, (counts.get(vid) || 0) + 1);
@@ -123,11 +136,17 @@ function dedupeAndCap(actions = [], { maxHeavy = 1 } = {}) {
 }
 
 // 纯函数：给定状态与漏斗，输出本轮应执行的动作清单（永不含 publish）
-export function planTick(state = {}, { funnel = null, mediaAssets = [], now = Date.now(), manual = false } = {}) {
+export function planTick(rawState = {}, { funnel = null, mediaAssets = [], now = Date.now(), manual = false } = {}) {
+  // 与前端读模型共用「启用平台」裁剪口径，禁止把已停用平台/已删除/已下架商品选进自动造 Live
+  const state = scopeStateByPlatforms(rawState || {});
   const ap = state.autopilot || {};
-  const profiles = (state.baseProfiles || []).filter(Boolean);
+  const profiles = (state.baseProfiles || []).filter(isActiveProfile);
   if (profiles.length === 0) return [{ type: 'waiting_product' }];
   if (hasWaitingAuth(state, { now })) return [{ type: 'wait_auth' }];
+  const validProfileIds = new Set(profiles.map((p) => p.id));
+  const usableMediaAssets = (mediaAssets || []).filter((m) => (
+    m && (!m.baseProfileId || validProfileIds.has(m.baseProfileId))
+  ));
 
   const activeTasks = (state.tasks || []).filter((t) => {
     if (!t || (t.status !== 'running' && t.status !== 'pending')) return false;
@@ -147,12 +166,16 @@ export function planTick(state = {}, { funnel = null, mediaAssets = [], now = Da
   ));
   const dailyNoteTarget = Math.max(1, Number(ap.dailyNoteTarget || 3));
   if (ap.autoAssembleNote !== false && pendingNotes.length < dailyNoteTarget) {
-    const unusedLive = (mediaAssets || []).filter((m) => m && m.mediaType === 'live' && Number(m.usedCount || 0) === 0);
+    const unusedLive = usableMediaAssets.filter((m) => m.mediaType === 'live' && Number(m.usedCount || 0) === 0);
     if (unusedLive.length > 0) {
+      const chosenProfileId = unusedLive.find((m) => m.baseProfileId)?.baseProfileId
+        || leastCoveredProfile(state, now)?.id
+        || profiles[0].id;
+      const pool = unusedLive.filter((m) => !m.baseProfileId || m.baseProfileId === chosenProfileId);
       actions.push({
         type: 'assemble_note',
-        ids: unusedLive.slice(0, Math.min(4, unusedLive.length)).map((x) => x.id),
-        profileId: unusedLive[0].baseProfileId || profiles[0].id,
+        ids: pool.slice(0, Math.min(4, pool.length)).map((x) => x.id),
+        profileId: chosenProfileId,
       });
     }
   }
@@ -174,7 +197,7 @@ export function planTick(state = {}, { funnel = null, mediaAssets = [], now = Da
 
   // 重动作优先级 3：按 70/20/10 订单导向配额造 Live（无历史订单样本时自动退化为商品平均轮转）
   const dailyLiveTarget = Math.max(1, Number(ap.dailyLiveTarget || 6));
-  const genToday = todayLiveCount(mediaAssets, now);
+  const genToday = todayLiveCount(usableMediaAssets, now);
   if (ap.autoGenerateLive !== false && targetProf && pickedCase && genToday < dailyLiveTarget) {
     const perf = buildComboPerformance(state);
     const hasPerf = perf.proven.length > 0 || perf.variant.length > 0;
@@ -232,6 +255,9 @@ export function planTick(state = {}, { funnel = null, mediaAssets = [], now = Da
 }
 
 export async function executeActions(actions = [], { state, service, runner } = {}) {
+  const scoped = scopeStateByPlatforms(state || {});
+  const activeProfiles = activeAutopilotProfiles(scoped);
+  const activeCases = liveCasePool(scoped);
   const actionsTaken = [];
   for (const act of actions) {
     if (act.type === 'assemble_note') {
@@ -260,8 +286,8 @@ export async function executeActions(actions = [], { state, service, runner } = 
       }
     } else if (act.type === 'explore' || act.type === 'generate_live') {
       if (runner && typeof runner.startTaskAsync === 'function') {
-        const targetProf = (state.baseProfiles || []).find((p) => p && p.id === act.profileId) || state.baseProfiles?.[0];
-        const pickedCase = (state.viralRefs || []).find((v) => v && v.id === act.caseId);
+        const targetProf = activeProfiles.find((p) => p && p.id === act.profileId) || null;
+        const pickedCase = activeCases.find((v) => v && v.id === act.caseId) || null;
         if (targetProf && pickedCase) {
           const tag = act.type === 'explore' ? '冷启动探索' : '日目标造 Live';
           const genTask = service.dispatchTask({
@@ -409,11 +435,20 @@ export function describePlannedActions(state = {}, actions = [], { now = Date.no
 export function createAutopilotRunner({ store, service, runner = null } = {}) {
   let running = false;
 
+  function scopedRuntimeState() {
+    const st = scopeStateByPlatforms(store.read());
+    const profiles = (st.baseProfiles || []).filter(isActiveProfile);
+    const validIds = new Set(profiles.map((p) => p.id));
+    const mediaAssets = service.listMediaAssets(st).filter((m) => (
+      m && (!m.baseProfileId || validIds.has(m.baseProfileId))
+    ));
+    return { st, mediaAssets };
+  }
+
   function previewAutopilotTick() {
     const ap = service.getAutopilotState();
-    const st = store.read();
+    const { st, mediaAssets } = scopedRuntimeState();
     const now = Date.now();
-    const mediaAssets = service.listMediaAssets();
     const funnel = computeFunnel(st, undefined, now);
     const rawActions = planTick(st, { funnel, mediaAssets, now, manual: true });
     const actions = describePlannedActions(st, rawActions, { now });
@@ -440,12 +475,11 @@ export function createAutopilotRunner({ store, service, runner = null } = {}) {
     running = true;
     try {
       const ap = service.getAutopilotState();
-      const st = store.read();
+      const { st, mediaAssets } = scopedRuntimeState();
       const now = Date.now();
       const nowStr = new Date(now).toISOString();
       const nextStr = ap.enabled ? new Date(now + ap.intervalMin * 60000).toISOString() : '';
 
-      const mediaAssets = service.listMediaAssets();
       const funnel = computeFunnel(st, undefined, now);
       let actions = planTick(st, { funnel, mediaAssets, now, manual });
       if (Array.isArray(allowedTypes)) {

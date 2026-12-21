@@ -53,7 +53,7 @@ import {
   variantAxisLabel,
 } from './gpm-loop.mjs';
 import { ensurePlatformState, getPlatform, isPlatformEnabled, listEnabledPlatforms, listPlatforms as listPlatformPacks, readPlatformIcon, resolve as resolvePlatformCapability } from './platforms/registry.mjs';
-import { profilePlatform, queueItemPlatform, raceMetricPlatform, scopeStateByPlatforms } from './platforms/visibility.mjs';
+import { profilePlatform, queueItemPlatform, raceMetricPlatform, scopeStateByPlatforms, taskPlatform } from './platforms/visibility.mjs';
 import {
   GuardError,
   assertDailyQuota,
@@ -748,8 +748,26 @@ export function createService(store, options = {}) {
     const cleanDays = Number(state.quota.cleanDays || 7);
     const mainCardCodes = getMainCardCodes(state);
     const gpmBaseline = computeAccountGpmBaseline(state.raceMetrics);
+    const activeProfileIds = new Set((state.baseProfiles || []).filter((p) => (
+      p && p.id && p.publishStatus !== 'delisted' && p.deleted !== true
+    )).map((p) => p.id));
+
+    // 只有归属当前启用平台有效商品的记录才能进入赢家/追变体/换组合/清理动作；
+    // 未关联账号存量笔记、已删除/下架商品孤儿记录先剔除，避免污染 RSI 信号。
+    const attributableRace = [];
+    for (const m of (state.raceMetrics || [])) {
+      if (!m) continue;
+      const cType = resolveItemContentType(m);
+      const note = cType === 'note' ? findNote(state, m.noteId || m.douyinNoteId || m.xhsNoteId) : null;
+      const video = cType === 'video' ? findVideo(state, m.videoId || m.douyinVideoId) : null;
+      const profileId = String(m.baseProfileId || (note && note.baseProfileId) || (video && video.baseProfileId) || '').trim();
+      if (!profileId || !activeProfileIds.has(profileId)) continue;
+      const noteId = String(m.noteId || (note && note.id) || '').trim();
+      const normalized = { ...m, baseProfileId: profileId, noteId };
+      attributableRace.push(normalized);
+    }
     const registry = buildWinnerRegistry({
-      raceMetrics: state.raceMetrics,
+      raceMetrics: attributableRace,
       baseProfiles: state.baseProfiles,
       queue: state.queue,
       baseline: gpmBaseline,
@@ -758,14 +776,21 @@ export function createService(store, options = {}) {
     const nowMs = Date.now();
     const enriched = state.raceMetrics.map((m) => {
       const cType = resolveItemContentType(m);
-      const profile = findProfile(state, m.baseProfileId);
       const note = cType === 'note' ? findNote(state, m.noteId || m.douyinNoteId || m.xhsNoteId) : null;
       const video = cType === 'video' ? findVideo(state, m.videoId || m.douyinVideoId) : null;
+      const rawProfile = findProfile(state, m.baseProfileId);
+      const resolvedProfileId = String(m.baseProfileId || (note && note.baseProfileId) || (video && video.baseProfileId) || (rawProfile && rawProfile.id) || '').trim();
+      const profile = findProfile(state, resolvedProfileId) || rawProfile;
+      const hasActiveProfile = Boolean(resolvedProfileId && activeProfileIds.has(resolvedProfileId));
+      const attributionStatus = hasActiveProfile
+        ? 'linked'
+        : ((resolvedProfileId || rawProfile || note || video) ? 'orphan' : 'unlinked');
+      const resolvedNoteId = String(m.noteId || (note && note.id) || '').trim();
       const metricPlatform = raceMetricPlatform(m, state);
       const cleanupSupported = Boolean(resolvePlatformCapability({ platform: metricPlatform, contentType: cType, action: 'cleanup' }));
       const adapter = getAdapter(cType);
-      const verdict = adapter.evaluateCleanup({ profile, note, video, metric: m, cleanDays, skipCleanDays: false, mainCardCodes });
-      const singleVerdict = adapter.evaluateCleanup({ profile, note, video, metric: m, cleanDays, skipCleanDays: true, mainCardCodes });
+      const verdict = adapter.evaluateCleanup({ profile: profile || null, note, video, metric: m, cleanDays, skipCleanDays: false, mainCardCodes });
+      const singleVerdict = adapter.evaluateCleanup({ profile: profile || null, note, video, metric: m, cleanDays, skipCleanDays: true, mainCardCodes });
       const matchedSet = cType === 'card' && m.imageSetId && profile && Array.isArray(profile.imageSets)
         ? profile.imageSets.find((s) => s.id === m.imageSetId)
         : null;
@@ -775,20 +800,62 @@ export function createService(store, options = {}) {
       const matchedVariant = matchedScene && m.variantId && Array.isArray(matchedScene.variants)
         ? matchedScene.variants.find((v) => v.id === m.variantId)
         : null;
-      const combo = resolveRaceComboMeta(m, profile);
+      const comboMetric = { ...m, baseProfileId: resolvedProfileId || m.baseProfileId || '', noteId: resolvedNoteId };
+      const combo = resolveRaceComboMeta(comboMetric, profile || null);
       const daysOnlineDerived = deriveDaysOnline(m, note || (cType === 'note' ? null : null), nowMs);
-      const gpmVerdict = evaluateGpmVerdict({ ...m, daysOnline: daysOnlineDerived }, gpmBaseline);
+      let gpmVerdict = evaluateGpmVerdict({ ...comboMetric, daysOnline: daysOnlineDerived }, gpmBaseline);
+      if (attributionStatus === 'unlinked') {
+        gpmVerdict = {
+          ...gpmVerdict,
+          verdict: 'observing',
+          label: '待关联',
+          tone: '',
+          trafficSignal: '',
+          trafficLabel: '',
+          trafficHint: '',
+          originalAction: gpmVerdict.action,
+          action: 'link',
+          actionLabel: '待关联',
+          reason: '账号存量笔记尚未关联本地图文/商品，先认领关联后再追变体',
+        };
+      } else if (attributionStatus === 'orphan') {
+        gpmVerdict = {
+          ...gpmVerdict,
+          verdict: 'observing',
+          label: '待绑定',
+          tone: '',
+          trafficSignal: '',
+          trafficLabel: '',
+          trafficHint: '',
+          originalAction: gpmVerdict.action,
+          action: 'rebind',
+          actionLabel: '待绑定',
+          reason: '关联商品档案已删除或已下架，无法继续追变体/换组合',
+        };
+      }
       const winnerEntry = registry.comboIndex.get(combo.comboKey) || null;
       const vAxis = normalizeVariantAxis(m.variantAxis);
       const cleanTitle = sanitizeRaceTitle(m.title, {
         contentType: cType,
         preferredTitle: (note && note.title) || (video && video.title) || '',
       });
+      const linkReady = attributionStatus === 'linked';
+      const dataReady = gpmVerdict.dataAvailable !== false;
+      const cleanupBlockedReason = m.status === '已下架'
+        ? '已下架'
+        : (!cleanupSupported
+          ? '当前平台暂不支持自动清理'
+          : (!linkReady
+            ? '未关联当前有效商品/本地图文，无法确认归属'
+            : (!dataReady ? '指标尚未同步，无法确认零曝光' : '')));
       return {
         ...m,
         title: cleanTitle || m.title,
         contentType: cType,
         platform: metricPlatform,
+        baseProfileId: resolvedProfileId || m.baseProfileId || '',
+        noteId: resolvedNoteId,
+        attributionStatus,
         clicks: Math.max(0, Number(m.clicks || 0)),
         daysOnline: daysOnlineDerived,
         gmv: gpmVerdict.gmv,
@@ -813,22 +880,48 @@ export function createService(store, options = {}) {
           : cType === 'note'
             ? '图文'
             : (m.imageSetId ? (matchedSet ? matchedSet.name : '套图') : (profile ? profile.cardType : '未知')),
-        canDelist: m.status !== '已下架' && cleanupSupported && verdict.allowed,
-        delistBlockReason: m.status === '已下架' ? '已下架' : (!cleanupSupported ? '当前平台暂不支持自动清理' : verdict.reason),
-        canSingleDelist: m.status !== '已下架' && cleanupSupported && singleVerdict.allowed,
-        singleDelistBlockReason: m.status === '已下架' ? '已下架' : (!cleanupSupported ? '当前平台暂不支持自动清理' : singleVerdict.reason),
+        canDelist: m.status !== '已下架' && cleanupSupported && linkReady && dataReady && verdict.allowed,
+        delistBlockReason: cleanupBlockedReason || verdict.reason,
+        canSingleDelist: m.status !== '已下架' && cleanupSupported && linkReady && dataReady && singleVerdict.allowed,
+        singleDelistBlockReason: cleanupBlockedReason || singleVerdict.reason,
       };
     });
 
     const items = onlyZeroExposure
-      ? enriched.filter((m) => m.status !== '已下架' && resolveMetricReach(m).reach === 0 && m.daysZeroExposure >= cleanDays)
+      ? enriched.filter((m) => (
+        m.status !== '已下架' && m.attributionStatus === 'linked' && m.gpmVerdict?.dataAvailable !== false
+        && resolveMetricReach(m).reach === 0 && m.daysZeroExposure >= cleanDays
+      ))
       : enriched;
 
     const activeEnriched = enriched.filter((m) => m.status !== '已下架');
+    const linkedActive = activeEnriched.filter((m) => m.attributionStatus === 'linked');
+    const activeWinnerComboKeys = new Set(registry.winners.filter((w) => !w.archived).map((w) => w.comboKey));
+    const chaseCombos = new Set();
+    const switchCombos = new Set();
+    let chaseNextAxis = '';
+    for (const m of linkedActive) {
+      const v = m.gpmVerdict || {};
+      if (v.dataAvailable === false || m.winnerArchived) continue;
+      const comboKey = String(m.comboKey || m.id || '').trim();
+      if (!comboKey) continue;
+      if (v.action === 'chase_variant') {
+        if (!chaseCombos.has(comboKey)) {
+          chaseCombos.add(comboKey);
+          if (!chaseNextAxis) chaseNextAxis = normalizeVariantAxis(m.winnerNextAxis) || 'hook';
+        }
+      }
+      if (v.action === 'switch_combo' && !activeWinnerComboKeys.has(comboKey)) switchCombos.add(comboKey);
+    }
     const actionSummary = {
-      chaseCount: activeEnriched.filter((m) => (m.gpmVerdict?.action === 'chase_variant') && !m.winnerArchived).length,
-      switchCount: activeEnriched.filter((m) => m.gpmVerdict?.action === 'switch_combo').length,
-      cleanCount: activeEnriched.filter((m) => m.canDelist).length,
+      chaseCount: chaseCombos.size,
+      switchCount: switchCombos.size,
+      cleanCount: linkedActive.filter((m) => m.canDelist).length,
+      unlinkedCount: activeEnriched.filter((m) => m.attributionStatus === 'unlinked').length,
+      orphanCount: activeEnriched.filter((m) => m.attributionStatus === 'orphan').length,
+      syncPendingCount: linkedActive.filter((m) => m.gpmVerdict?.verdict === 'sync_pending').length,
+      chaseNextAxis: chaseNextAxis || '',
+      chaseAxisLabel: chaseNextAxis ? variantAxisLabel(chaseNextAxis) : '',
     };
 
     return {
@@ -839,7 +932,6 @@ export function createService(store, options = {}) {
       gpmBaseline,
       winnerRegistry: registry.winners,
       dailyMix: registry.dailyMix,
-      upgradeSignals: registry.upgradeSignals,
       profileSceneStats: registry.profileSceneStats,
       actionSummary,
     };
@@ -848,13 +940,29 @@ export function createService(store, options = {}) {
   // ── 5. get_pending_tasks ───────────────────────────────────────────────────
   function getPendingTasks({ command } = {}) {
     const state = store.read();
-    const tasks = state.tasks.filter((t) => {
+    const scoped = scopeStateByPlatforms(state);
+    const tasks = visibleTasksForState(state, scoped).filter((t) => {
       const active = t.status === 'pending' || t.status === 'running' || t.status === 'waiting_auth';
       if (!active) return false;
       if (command && t.command !== command) return false;
       return true;
     });
     return { tasks };
+  }
+
+  // 读模型任务隔离：停用平台的专属任务、或指向隐藏平台商品的任务从列表/动态流隐藏
+  function visibleTasksForState(state, scoped) {
+    const enabledIds = new Set(listEnabledPlatforms(state).map((p) => p.id));
+    const rawProfileById = new Map((state.baseProfiles || []).filter((p) => p && p.id).map((p) => [p.id, p]));
+    const scopedProfileIds = new Set((scoped.baseProfiles || []).filter((p) => p && p.id).map((p) => p.id));
+    return (state.tasks || []).filter((t) => {
+      if (!t) return false;
+      const tPlat = taskPlatform(t);
+      if (tPlat && !enabledIds.has(tPlat)) return false;
+      const pid = String(t?.contextRefs?.profileId || '').trim();
+      if (pid && rawProfileById.has(pid) && !scopedProfileIds.has(pid)) return false;
+      return true;
+    });
   }
 
   // ── 6. save_generated_card (写入目标商品的新套图并推入今日发车，不克隆副卡) ────
@@ -1713,7 +1821,7 @@ export function createService(store, options = {}) {
       const titleMatchesSynthetic = (r, rec, cType) => {
         if (resolveItemContentType(r) !== cType || resolveItemContentType(rec) !== cType) return false;
         const curExtId = cType === 'note' ? String(r.douyinNoteId || r.xhsNoteId || '') : String(r.douyinVideoId || '');
-        const isSynthetic = !curExtId || /^dy_(?:note|vid)_/i.test(curExtId);
+        const isSynthetic = !curExtId || /^(?:dy_(?:note|vid)_|xhs_ark_|xhs_prod_)/i.test(curExtId);
         if (!isSynthetic) return false;
         const rt = normTitle(r.title);
         const ct = normTitle(rec.title);
@@ -1801,8 +1909,13 @@ export function createService(store, options = {}) {
             preferredTitle: linkedNote?.title || linkedVideo?.title || (existing?.title ? sanitizeRaceTitle(existing.title, { contentType: cType }) : ''),
           },
         );
+        const recIsXhsNote = cType === 'note' && (
+          String(rec.platform || '').toLowerCase() === 'xhs' || Boolean(rec.xhsNoteId)
+        );
         const merged = normalizeRaceMetric({
           ...rec,
+          // 小红书笔记只写 xhsNoteId，不再把真实笔记 ID 伪装成 douyinNoteId，避免平台归属混淆
+          ...(recIsXhsNote ? { douyinNoteId: '', platform: 'xhs' } : {}),
           title: preservedTitle || rec.title,
           exposure: nextExposure,
           browse: nextBrowse,
@@ -1811,6 +1924,7 @@ export function createService(store, options = {}) {
           gmv: nextGmv,
           daysZeroExposure: nextDaysZero,
           status: nextStatus,
+          metricsSyncedAt: nowIso(),
         }, existing, cleanDays);
 
         if (nextStatus === '已下架') {
@@ -4043,8 +4157,10 @@ export function createService(store, options = {}) {
   }
 
   function listMediaAssets(stateArg = null) {
-    const state = stateArg || store.read();
+    // 统一按启用平台裁剪读模型：停用抖音后不再把抖音图文/视频素材混入小红书素材列表
+    const state = scopeStateByPlatforms(stateArg || store.read());
     const metaMap = ensureMediaMeta(state);
+    const scopedProfileIds = new Set((state.baseProfiles || []).filter((p) => p && p.id).map((p) => p.id));
     const byKey = new Map();
 
     const makeMediaKey = (image, video) => String(video || image || '').trim();
@@ -4268,6 +4384,8 @@ export function createService(store, options = {}) {
     for (const [mId, meta] of Object.entries(metaMap)) {
       if (!meta || meta.deleted) continue;
       if (!meta.image && !meta.video) continue;
+      // 归属已停用平台/已删除商品的素材不进入当前平台读模型；无归属的共享上传素材保留
+      if (meta.baseProfileId && !scopedProfileIds.has(meta.baseProfileId)) continue;
       addItem({
         image: meta.image || '',
         video: meta.video || '',
@@ -4286,13 +4404,21 @@ export function createService(store, options = {}) {
     const metricByNoteId = new Map();
     for (const rm of (state.raceMetrics || [])) {
       if (!rm || rm.contentType !== 'note') continue;
-      const nid = String(rm.productId || '').trim();
+      // 真实赛马记录用 noteId；兼容旧测试/历史数据的 productId 字段
+      const nid = String(rm.noteId || rm.productId || '').trim();
       if (!nid) continue;
-      const prevM = metricByNoteId.get(nid) || { exposure: 0, orders: 0, likes: 0, saves: 0 };
+      const reachInfo = resolveMetricReach(rm);
+      const prevM = metricByNoteId.get(nid) || {
+        exposure: 0, browse: 0, reach: 0, orders: 0, likes: 0, saves: 0, comments: 0, shares: 0,
+      };
       prevM.exposure = Math.max(prevM.exposure, Number(rm.exposure || 0));
+      prevM.browse = Math.max(prevM.browse, Number(rm.browse || 0));
+      prevM.reach = Math.max(prevM.reach, reachInfo.reach);
       prevM.orders = Math.max(prevM.orders, Number(rm.orders || 0));
       prevM.likes = Math.max(prevM.likes, Number(rm.likes || 0));
       prevM.saves = Math.max(prevM.saves, Number(rm.saves || 0));
+      prevM.comments = Math.max(prevM.comments, Number(rm.comments || 0));
+      prevM.shares = Math.max(prevM.shares, Number(rm.shares || 0));
       metricByNoteId.set(nid, prevM);
     }
 
@@ -4300,14 +4426,21 @@ export function createService(store, options = {}) {
     const recordUsage = (fileKey, noteMetric, isCover) => {
       const k = String(fileKey || '').trim();
       if (!k) return;
-      const cur = usageByFile.get(k) || { usedCount: 0, coverCount: 0, totalExposure: 0, totalOrders: 0, totalLikes: 0, totalSaves: 0 };
+      const cur = usageByFile.get(k) || {
+        usedCount: 0, coverCount: 0, totalExposure: 0, totalBrowse: 0, totalReach: 0,
+        totalOrders: 0, totalLikes: 0, totalSaves: 0, totalComments: 0, totalShares: 0,
+      };
       cur.usedCount += 1;
       if (isCover) cur.coverCount += 1;
       if (noteMetric) {
         cur.totalExposure += Number(noteMetric.exposure || 0);
+        cur.totalBrowse += Number(noteMetric.browse || 0);
+        cur.totalReach += Number(noteMetric.reach || 0);
         cur.totalOrders += Number(noteMetric.orders || 0);
         cur.totalLikes += Number(noteMetric.likes || 0);
         cur.totalSaves += Number(noteMetric.saves || 0);
+        cur.totalComments += Number(noteMetric.comments || 0);
+        cur.totalShares += Number(noteMetric.shares || 0);
       }
       usageByFile.set(k, cur);
     };
@@ -4339,23 +4472,34 @@ export function createService(store, options = {}) {
       const u = usageByFile.get(item.key) || usageByFile.get(item.video) || usageByFile.get(item.image) || null;
       const usedCount = u ? u.usedCount : 0;
       const totalExposure = u ? u.totalExposure : 0;
+      const totalBrowse = u ? u.totalBrowse : 0;
+      const totalReach = u ? u.totalReach : Math.max(totalExposure, totalBrowse);
       const totalOrders = u ? u.totalOrders : 0;
       const totalLikes = u ? u.totalLikes : 0;
       const totalSaves = u ? u.totalSaves : 0;
+      const totalComments = u ? u.totalComments : 0;
+      const totalShares = u ? u.totalShares : 0;
+      const totalEngagement = totalLikes + totalSaves + totalComments + totalShares;
       const ageDays = item.createdAt ? Math.max(0, (nowMs - Date.parse(item.createdAt)) / 86400000) : 0;
       let rsiStatus = 'new';
-      if (totalOrders > 0 || totalExposure >= 1000 || totalLikes >= 20 || totalSaves >= 10) {
+      // 统一按有效触达 + 互动/出单口径判定赢家素材（小红书 browse 观看代理同样计入 totalReach）
+      if (totalOrders > 0 || totalReach >= 1000 || totalEngagement >= 20) {
         rsiStatus = 'winner';
-      } else if (usedCount > 0 && ageDays >= 3 && totalExposure === 0 && totalOrders === 0) {
+      } else if (usedCount > 0 && ageDays >= 3 && totalReach === 0 && totalOrders === 0 && totalEngagement === 0) {
         rsiStatus = 'eliminated';
       }
       return {
         ...item,
         usedCount,
         totalExposure,
+        totalBrowse,
+        totalReach,
         totalOrders,
         totalLikes,
         totalSaves,
+        totalComments,
+        totalShares,
+        totalEngagement,
         rsiStatus,
       };
     }).sort((a, b) => {
@@ -4510,13 +4654,23 @@ export function createService(store, options = {}) {
   function assembleNoteFromMedia({ ids = [], profileId = '', noteType = 'organic', title = '', body = '', hashtags = [] } = {}) {
     const cleanIds = [...new Set((Array.isArray(ids) ? ids : []).map((x) => String(x || '').trim()).filter(Boolean))];
     if (cleanIds.length === 0) throw new GuardError('MISSING_REQUIRED_FIELD', '请至少勾选 1 个素材用于组装图文');
-    const state = store.read();
+    const state = scopeStateByPlatforms(store.read());
     const allItems = listMediaAssets(state);
     const picked = cleanIds.map((id) => allItems.find((x) => x.id === id)).filter(Boolean).slice(0, 9);
     if (picked.length === 0) throw new GuardError('NOT_FOUND', '未找到勾选的素材');
 
-    const resolvedProfileId = String(profileId || picked.find((x) => x.baseProfileId)?.baseProfileId || state.baseProfiles[0]?.id || '').trim();
-    const profile = state.baseProfiles.find((p) => p.id === resolvedProfileId) || null;
+    // 只允许绑定当前启用平台内的有效商品档案；已删除/已下架/隐藏平台的旧 profileId 一律不采用
+    const activeProfiles = (state.baseProfiles || []).filter((p) => (
+      p && p.id && p.publishStatus !== 'delisted' && p.deleted !== true
+    ));
+    const wantedProfileId = String(profileId || '').trim();
+    let profile = wantedProfileId ? activeProfiles.find((p) => p.id === wantedProfileId) : null;
+    if (!profile) {
+      const assetProfileId = picked.find((x) => x.baseProfileId && activeProfiles.some((p) => p.id === x.baseProfileId))?.baseProfileId || '';
+      profile = activeProfiles.find((p) => p.id === assetProfileId) || activeProfiles[0] || null;
+    }
+    if (!profile) throw new GuardError('NOT_FOUND', '当前启用平台暂无可用商品档案，无法组装图文');
+    const resolvedProfileId = profile.id;
     const isCart = noteType === 'cart' && Boolean(profile && profile.douyinProductId);
 
     const images = [];
@@ -4600,7 +4754,7 @@ export function createService(store, options = {}) {
   function stitchVideoFromMedia({ ids = [], profileId = '', setAsMainVideo = false } = {}) {
     const cleanIds = [...new Set((Array.isArray(ids) ? ids : []).map((x) => String(x || '').trim()).filter(Boolean))];
     if (cleanIds.length < 2) throw new GuardError('MISSING_REQUIRED_FIELD', '请至少勾选 2 条实况/视频素材进行拼接');
-    const state = store.read();
+    const state = scopeStateByPlatforms(store.read());
     const allItems = listMediaAssets(state);
     const picked = cleanIds.map((id) => allItems.find((x) => x.id === id)).filter((x) => x && x.video && store.resolveVideoFile(x.video)).slice(0, 12);
     if (picked.length < 2) throw new GuardError('MISSING_REQUIRED_FIELD', '所选素材中可用的实况/视频不足 2 条');
@@ -4656,7 +4810,7 @@ export function createService(store, options = {}) {
   function applyMediaToProduct({ ids = [], profileId = '', includeMainVideo = true } = {}) {
     const cleanIds = [...new Set((Array.isArray(ids) ? ids : []).map((x) => String(x || '').trim()).filter(Boolean))];
     if (cleanIds.length === 0) throw new GuardError('MISSING_REQUIRED_FIELD', '请至少勾选 1 个素材装入产品主图');
-    const state = store.read();
+    const state = scopeStateByPlatforms(store.read());
     const allItems = listMediaAssets(state);
     const picked = cleanIds.map((id) => allItems.find((x) => x.id === id)).filter(Boolean).slice(0, 9);
     if (picked.length === 0) throw new GuardError('NOT_FOUND', '未找到勾选的素材');
@@ -4803,7 +4957,7 @@ export function createService(store, options = {}) {
       shortVideos: ensureShortVideos(scoped),
       copyPacks: ensureCopyPacks(scoped),
       sceneLibrary: listSceneLibrary(),
-      mediaAssets: listMediaAssets(state),
+      mediaAssets: listMediaAssets(scoped),
       viralRefs: buildViralRefs(scoped, { sortBy: 'hasOrder' }).items,
       queue: scoped.queue,
       // 已装平台读模型：前端只渲染这个列表里的平台入口（未启用即不出现），并按 capabilities 决定按钮。
@@ -4825,14 +4979,14 @@ export function createService(store, options = {}) {
       gpmBaseline: raceInfo.gpmBaseline,
       winnerRegistry: raceInfo.winnerRegistry,
       dailyMix: raceInfo.dailyMix,
-      upgradeSignals: raceInfo.upgradeSignals,
       profileSceneStats: raceInfo.profileSceneStats,
       actionSummary: raceInfo.actionSummary,
       complianceRedlines: raceInfo.complianceRedlines,
       negativeKeywords: state.negativeKeywords || [],
       tasks: (() => {
-        const activeAuth = getActiveWaitingAuthTask(state);
-        return state.tasks.slice(0, 20).map((t) => (
+        const visibleTasks = visibleTasksForState(state, scoped);
+        const activeAuth = getActiveWaitingAuthTask({ ...state, tasks: visibleTasks });
+        return visibleTasks.slice(0, 20).map((t) => (
           t && t.status === 'waiting_auth' && (!activeAuth || activeAuth.taskId !== t.taskId)
             ? { ...t, status: 'failed', authPrompt: null, error: t.error || '登录等待已过期，原等待任务已归档' }
             : t

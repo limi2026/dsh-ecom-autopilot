@@ -3755,7 +3755,10 @@ test('极简内容循环 v2：GPM单指标基准与4态判定 + 赢家清单与�
   const winAEntry = reg.comboIndex.get('bp1::镜头全包::sc1');
   assert.ok(winAEntry && winAEntry.archived, '连续 2 条变体低于账号均值必须自动止损归档');
   assert.equal(winAEntry.consecutiveLosses, 2);
-  assert.equal(reg.upgradeSignals.readyToMigrateToContent, true, '商品卡稳定赢家 ≥5 条须触发迁移图文/视频升级信号');
+  assert.equal(reg.dailyMix.targetProvenPct, 70, '今日配比统一为 70/20/10 口径');
+  assert.equal(reg.dailyMix.targetVariantPct, 20);
+  assert.equal(reg.dailyMix.targetExplorePct, 10);
+  assert.equal('upgradeSignals' in reg, false, '已移除未使用的旧商品卡迁移信号，避免与新配额冲突');
 
   // 4) 真实环境集成：止损 0-Token 硬锁 + 策略判输与物理下架硬锁解耦 + 合规红线 0-Token 拦截 + 解耦场景图复用 + 单变量变体直通
   const seenCalls = [];
@@ -8325,7 +8328,12 @@ test('P1-P2 闭环：视觉 AI 自动质检防穿帮 + 全自动 RSI 单变量�
   assert.equal(evoRes.ok, true);
   assert.equal(evoRes.winnersFound, 1);
   assert.equal(evoRes.dispatchedTasks.length, 1, '应为爆款笔记自动派发 1 条单变量进化任务');
-  assert.equal(evoRes.dispatchedTasks[0].axis, 'swap_background', '有场景库时优先单变量换背景进化');
+  assert.equal(evoRes.dispatchedTasks[0].axis, 'hook', '首条变体须按赢家清单 nextSuggestedAxis 单变量进化');
+  const evoTask = store.read().tasks.find((t) => t.taskId === evoRes.dispatchedTasks[0].taskId);
+  assert.equal(evoTask.contextRefs.parentWinnerRaceId, 'race_rsi_win_1', '自动进化必须携带赢家 ID');
+  assert.equal(evoTask.contextRefs.variantAxis, 'hook', '自动进化必须把单变量轴写入 variantAxis 供生成链路消费');
+  assert.equal(evoTask.contextRefs.loopAction, 'chase_variant');
+  assert.equal(evoTask.contextRefs.sourceNoteId, 'note_rsi_win_1');
   assert.ok(evoRes.pitfallTermsAdded.includes('过时花纹边框'), '连续低曝光笔记卖点应自动沉淀至避坑词');
   assert.ok((store.read().negativeKeywords || []).includes('过时花纹边框'));
 
@@ -8797,7 +8805,7 @@ test('v5.1 relative winner evolution, cold-start pitfall guard, and /state?since
   const now = Date.now();
   const daysAgo = (d) => new Date(now - d * 86400000).toISOString();
   store.mutate((st) => {
-    st.baseProfiles = [{ id: 'bp1', title: '测试手机壳', minPrice: 29, douyinProductId: '3858000001' }];
+    st.baseProfiles = [{ id: 'bp1', title: '测试手机壳', platform: 'xhs', minPrice: 29, douyinProductId: '3858000001' }];
     st.negativeKeywords = [];
     st.sceneLibrary = [{ id: 'sc1', scene: '咖啡馆桌面', image: '001.jpg', assetKind: 'scene' }];
     // 5 mature cold-start notes: median = 30 (< 100), top note = 90 (>= 2x median = 60)
@@ -8836,7 +8844,7 @@ test('v5.1 relative winner evolution, cold-start pitfall guard, and /state?since
   assert.equal(evo.winnerMode, 'relative');
   assert.equal(evo.dispatchedTasks.length, 1);
   assert.equal(evo.dispatchedTasks[0].sourceNoteId, 'n_rel_4');
-  assert.equal(evo.dispatchedTasks[0].axis, 'copy', 'click bottleneck prioritizes copy/cover axis');
+  assert.equal(evo.dispatchedTasks[0].axis, 'hook', 'click bottleneck prioritizes hook/cover axis');
   assert.equal(evo.pitfallTermsAdded.length, 0, 'median < 100 must NOT pollute negativeKeywords');
   assert.equal((store.read().negativeKeywords || []).length, 0);
 
@@ -9926,4 +9934,347 @@ test('自动驾驶登录态：陈旧 waiting_auth 不误报，真实失效返回
       && clientSrc.includes('data-open-task-session="\' + esc(authTask0.taskId) + \'"'),
     '登录失效交互须提供直达扫码登录页/平台登录链接与「已登录」一键刷新恢复',
   );
+});
+
+test('P0 RSI 信号修正：缺指标待同步 + 代理互动阈值 + 动作按组合聚合去噪 + 未关联/孤儿剔除', async () => {
+  const { evaluateGpmVerdict } = await import('../core/gpm-loop.mjs');
+  const base = { baselineGpm: 0 };
+  const syncedAt = new Date().toISOString();
+
+  // 1) 缺指标状态：全 0 且未同步 -> 待同步，不判输/待改图
+  const missing = evaluateGpmVerdict({ exposure: 0, browse: 0, clicks: 0, orders: 0, daysOnline: 3 }, base);
+  assert.equal(missing.verdict, 'sync_pending');
+  assert.equal(missing.dataAvailable, false);
+  assert.equal(missing.action, 'sync_metrics');
+  const syncedZero = evaluateGpmVerdict({ exposure: 0, browse: 0, clicks: 0, orders: 0, daysOnline: 3, metricsSyncedAt: syncedAt }, base);
+  assert.equal(syncedZero.verdict, 'lose', '已同步且确认 0 触达的作品 T+3 仍应正常判输');
+
+  // 2) 小红书 browse 代理通量阈值：528 观看 3 赞 0 点击不得叫“追爆款”
+  const weakProxy = evaluateGpmVerdict({ platform: 'xhs', exposure: 0, browse: 528, clicks: 0, likes: 3, saves: 0, orders: 0, daysOnline: 1, metricsSyncedAt: syncedAt }, base);
+  assert.notEqual(weakProxy.trafficSignal, 'has_traffic');
+  assert.notEqual(weakProxy.action, 'chase_variant');
+  const strongProxy = evaluateGpmVerdict({ platform: 'xhs', exposure: 0, browse: 528, clicks: 0, likes: 12, saves: 3, orders: 0, daysOnline: 1, metricsSyncedAt: syncedAt }, base);
+  assert.equal(strongProxy.trafficSignal, 'has_traffic', '高互动率代理流量才可触发有流量信号');
+
+  const env = makeEnv(async () => ({ ok: true }));
+  const daysAgo = (d) => new Date(Date.now() - d * 86400000).toISOString();
+  env.store.mutate((st) => {
+    const mkNote = (id, title, pid = 'bp1', xhsNoteId = '') => ({
+      id, contentType: 'note', baseProfileId: pid, title, body: '正文', hashtags: [],
+      images: ['001.jpg', '002.jpg', '003.jpg'], publishStatus: 'published',
+      platform: 'xhs', ...(xhsNoteId ? { xhsNoteId } : {}), publishedAt: daysAgo(3),
+    });
+    st.graphicNotes.push(
+      mkNote('note_chase_a', '赢家A1', 'bp1', 'x1'),
+      mkNote('note_chase_b', '赢家A2', 'bp1', 'x2'),
+      mkNote('note_switch_c', '输家换组合', 'bp1', 'x3'),
+      mkNote('note_missing_d', '缺指标待同步', 'bp1', 'xhs_ark_pending'),
+      mkNote('note_orphan_e', '已删商品孤儿图文', 'bp_deleted', 'xorph'),
+    );
+    st.raceMetrics = [
+      { id: 'r_chase_1', contentType: 'note', platform: 'xhs', noteId: 'note_chase_a', baseProfileId: 'bp1', xhsNoteId: 'x1', title: '赢家A1', sellingPoint: '防摔', sceneId: 'sc1', comboKey: 'bp1::防摔::sc1', exposure: 0, browse: 1200, clicks: 50, orders: 2, gmv: 60, daysZeroExposure: 0, status: '观察中', metricsSyncedAt: syncedAt },
+      { id: 'r_chase_2', contentType: 'note', platform: 'xhs', noteId: 'note_chase_b', baseProfileId: 'bp1', xhsNoteId: 'x2', title: '赢家A2', sellingPoint: '防摔', sceneId: 'sc1', comboKey: 'bp1::防摔::sc1', exposure: 0, browse: 1500, clicks: 60, orders: 3, gmv: 90, daysZeroExposure: 0, status: '观察中', metricsSyncedAt: syncedAt },
+      { id: 'r_switch', contentType: 'note', platform: 'xhs', noteId: 'note_switch_c', baseProfileId: 'bp1', xhsNoteId: 'x3', title: '输家换组合', sellingPoint: '轻薄', sceneId: 'sc2', comboKey: 'bp1::轻薄::sc2', exposure: 0, browse: 1200, clicks: 5, orders: 0, gmv: 0, daysZeroExposure: 0, status: '观察中', metricsSyncedAt: syncedAt },
+      { id: 'r_missing', contentType: 'note', platform: 'xhs', noteId: 'note_missing_d', baseProfileId: 'bp1', xhsNoteId: 'xhs_ark_pending', title: '缺指标待同步', exposure: 0, browse: 0, clicks: 0, orders: 0, gmv: 0, daysZeroExposure: 0, status: '观察中' },
+      { id: 'r_orphan', contentType: 'note', platform: 'xhs', noteId: 'note_orphan_e', baseProfileId: 'bp_deleted', xhsNoteId: 'xorph', title: '已删商品孤儿图文', exposure: 0, browse: 0, clicks: 0, orders: 0, gmv: 0, daysZeroExposure: 10, status: '待下架' },
+      { id: 'r_unlinked', contentType: 'note', platform: 'xhs', xhsNoteId: 'x_unlinked', title: '账号存量弱互动', exposure: 0, browse: 528, clicks: 0, likes: 3, saves: 0, orders: 0, gmv: 0, daysZeroExposure: 0, status: '观察中', metricsSyncedAt: syncedAt },
+    ];
+  });
+  const info = env.service.getRaceMetrics();
+  const byId = new Map(info.items.map((r) => [r.id, r]));
+  assert.equal(byId.get('r_unlinked').attributionStatus, 'unlinked');
+  assert.equal(byId.get('r_unlinked').gpmVerdict.action, 'link', '未关联账号笔记不得进入追爆款/待改图动作');
+  assert.notEqual(byId.get('r_unlinked').gpmVerdict.action, 'chase_variant');
+  assert.equal(byId.get('r_orphan').attributionStatus, 'orphan');
+  assert.equal(byId.get('r_orphan').gpmVerdict.action, 'rebind');
+  assert.equal(byId.get('r_orphan').canDelist, false, '已删除商品孤儿记录不得进入清理信号');
+  assert.equal(byId.get('r_missing').gpmVerdict.verdict, 'sync_pending');
+  assert.equal(byId.get('r_missing').gpmVerdict.action, 'sync_metrics');
+  assert.equal(byId.get('r_missing').canDelist, false, '缺指标不得误判零曝光可清理');
+  assert.equal(info.actionSummary.chaseCount, 1, '同组合两条赢家笔记按组合聚合只计 1 个追变体动作');
+  assert.equal(info.actionSummary.switchCount, 1);
+  assert.equal(info.actionSummary.cleanCount, 0);
+  assert.equal(info.actionSummary.unlinkedCount, 1);
+  assert.equal(info.actionSummary.orphanCount, 1);
+  assert.equal(info.actionSummary.syncPendingCount, 1);
+  assert.equal(info.actionSummary.chaseNextAxis, 'hook', '追变体信号须附带下一单变量轴供悬停解释');
+});
+
+test('P1 首页 RSI 信号可读性：代理观看/GPM 说明 + 悬停原因 + 赢家基准/下一轴 + 素材代理触达赢家', async () => {
+  const { store, service } = makeEnv(async () => ({ ok: true }));
+  store.mutate((st) => {
+    const pid = st.baseProfiles[0].id;
+    st.graphicNotes.push(
+      { id: 'note_asset_proxy_reach', contentType: 'note', baseProfileId: pid, title: '代理观看赢家素材', body: '正文', hashtags: [], images: ['001.jpg'], liveMedia: [{ image: '001.jpg', video: '', isLive: true }], publishStatus: 'published' },
+      { id: 'note_asset_proxy_inter', contentType: 'note', baseProfileId: pid, title: '代理互动赢家素材', body: '正文', hashtags: [], images: ['002.jpg'], liveMedia: [{ image: '002.jpg', video: '', isLive: true }], publishStatus: 'published' },
+    );
+    st.raceMetrics = [
+      { id: 'race_asset_proxy_reach', contentType: 'note', platform: 'xhs', noteId: 'note_asset_proxy_reach', xhsNoteId: 'xr1', baseProfileId: pid, title: '代理观看赢家素材', exposure: 0, browse: 1200, likes: 3, saves: 0, comments: 0, shares: 0, orders: 0, gmv: 0, price: 20 },
+      { id: 'race_asset_proxy_inter', contentType: 'note', platform: 'xhs', noteId: 'note_asset_proxy_inter', xhsNoteId: 'xr2', baseProfileId: pid, title: '代理互动赢家素材', exposure: 0, browse: 300, likes: 15, saves: 5, comments: 0, shares: 0, orders: 0, gmv: 0, price: 20 },
+    ];
+  });
+  const assets = service.listMediaAssets();
+  const reachAsset = assets.find((a) => a.mediaType === 'live' && a.image === '001.jpg');
+  const interAsset = assets.find((a) => a.mediaType === 'live' && a.image === '002.jpg');
+  assert.ok(reachAsset && interAsset);
+  assert.equal(reachAsset.rsiStatus, 'winner', '小红书 browse 有效触达达标即可标记赢家素材');
+  assert.ok(reachAsset.totalBrowse >= 1200 && reachAsset.totalReach >= 1200);
+  assert.equal(interAsset.rsiStatus, 'winner', '互动量达标（点赞+收藏+评论+分享≥20）也可标记赢家素材');
+  assert.ok(interAsset.totalEngagement >= 20);
+
+  const clientSrc = fs.readFileSync(new URL('../client.js', import.meta.url), 'utf8');
+  assert.ok(
+    clientSrc.includes("proxyView ? '观看*' : '曝光'")
+      && clientSrc.includes('按有效触达（千帆观看 browse 代理，非曝光）计算 GPM')
+      && clientSrc.includes("GPM' + (isProxyGpm ? '*' : '')"),
+    '赛马行须显示 观看 528* 并带 GPM 代理计算说明',
+  );
+  assert.ok(
+    clientSrc.includes('未关联')
+      && clientSrc.includes("attribution === 'unlinked'")
+      && clientSrc.includes("attribution === 'orphan'"),
+    '未关联记录须显示「未关联」，不能与删除档案混淆',
+  );
+  assert.ok(
+    clientSrc.includes('chaseSignalTitle')
+      && clientSrc.includes('赢家组合，下一轴 ')
+      && clientSrc.includes('T+3 观看不足或低转化')
+      && clientSrc.includes('data-race-action-filter="chase" title=')
+      && clientSrc.includes('data-race-action-filter="switch" title='),
+    'RSI 三按钮保留极简形态，悬停须解释追变体下一轴与待改图原因',
+  );
+  assert.ok(
+    clientSrc.includes('id="eaWinnerBaseline"')
+      && clientSrc.includes('GPM 基准 ¥')
+      && clientSrc.includes('（样本 ')
+      && clientSrc.includes('下一轴：')
+      && clientSrc.includes("data-next-axis=\"' + esc(wNextAxis) + '\""),
+    '赢家 tab 须展示 GPM 基准、样本数与下一单变量轴',
+  );
+  assert.ok(
+    clientSrc.includes("('观看 ' + wmBrowse + '*')")
+      && clientSrc.includes("' · 互动 ' + wmInter"),
+    '首页赢家 Live 资产须按有效触达展示代理观看 / 互动 / 出单',
+  );
+});
+
+test('平台数据隔离：抖音停用后读模型/素材/取数/自动进化均不混入抖音平台数据', async () => {
+  const env = makeEnv(async () => ({ ok: true }));
+  const now = new Date().toISOString();
+  env.store.mutate((st) => {
+    st.platforms = {
+      xhs: { ...(st.platforms?.xhs || {}), enabled: true },
+      douyin: { ...(st.platforms?.douyin || {}), enabled: false },
+    };
+    st.baseProfiles = [
+      { id: 'bp_xhs_only', platform: 'xhs', cardType: '主卡', title: '小红书当前商品', shortTitle: '小红书商品', publishStatus: 'published', mainImages: ['001.jpg'], minPrice: 20, updatedAt: now },
+      { id: 'bp_dy_only', platform: 'douyin', cardType: '主卡', title: '抖音停用商品', shortTitle: '抖音商品', publishStatus: 'published', mainImages: ['002.jpg'], minPrice: 20, updatedAt: now },
+    ];
+    st.graphicNotes = [
+      { id: 'note_xhs_iso', contentType: 'note', platform: 'xhs', baseProfileId: 'bp_xhs_only', xhsNoteId: 'xhs_iso_1', title: '小红书隔离图文', body: '正文', hashtags: [], images: ['001.jpg'], liveMedia: [{ image: '001.jpg', video: '', isLive: true }], publishStatus: 'published', publishedAt: now },
+      { id: 'note_dy_iso', contentType: 'note', platform: 'douyin', baseProfileId: 'bp_dy_only', douyinNoteId: 'dy_iso_1', title: '抖音隔离图文', body: '正文', hashtags: [], images: ['002.jpg'], liveMedia: [{ image: '002.jpg', video: '', isLive: true }], publishStatus: 'published', publishedAt: now },
+    ];
+    st.raceMetrics = [
+      { id: 'r_xhs_iso', contentType: 'note', platform: 'xhs', noteId: 'note_xhs_iso', baseProfileId: 'bp_xhs_only', xhsNoteId: 'xhs_iso_1', title: '小红书隔离图文', exposure: 0, browse: 600, clicks: 10, orders: 0, gmv: 0, daysOnline: 2, daysZeroExposure: 0, status: '观察中', metricsSyncedAt: now },
+      { id: 'r_dy_iso', contentType: 'note', platform: 'douyin', noteId: 'note_dy_iso', baseProfileId: 'bp_dy_only', douyinNoteId: 'dy_iso_1', title: '抖音隔离图文', exposure: 2000, clicks: 100, orders: 8, gmv: 300, daysOnline: 2, daysZeroExposure: 0, status: '优胜加推', metricsSyncedAt: now },
+    ];
+    st.queue = [
+      { id: 'q_xhs_iso', contentType: 'note', noteId: 'note_xhs_iso', baseProfileId: 'bp_xhs_only', title: '小红书隔离图文', image: '001.jpg', publishStatus: 'ready', qcPassed: true, platform: 'xhs' },
+      { id: 'q_dy_iso', contentType: 'note', noteId: 'note_dy_iso', baseProfileId: 'bp_dy_only', title: '抖音隔离图文', image: '002.jpg', publishStatus: 'ready', qcPassed: true, platform: 'douyin' },
+    ];
+    st.shortVideos = [{ id: 'v_dy_iso', platform: 'douyin', baseProfileId: 'bp_dy_only', title: '抖音隔离视频', videoFile: 'x.mp4' }];
+    st.tasks = [
+      { taskId: 't_xhs_iso', command: 'generate_image', status: 'done', contextRefs: { contentType: 'note', platform: 'xhs', profileId: 'bp_xhs_only' }, createdAt: now, updatedAt: now },
+      { taskId: 't_dy_iso', command: 'generate_image', status: 'done', contextRefs: { contentType: 'note', platform: 'douyin', profileId: 'bp_dy_only' }, createdAt: now, updatedAt: now },
+    ];
+  });
+
+  const full = env.service.getFullState();
+  assert.deepEqual(full.baseProfiles.map((p) => p.id), ['bp_xhs_only']);
+  assert.deepEqual(full.graphicNotes.map((n) => n.id), ['note_xhs_iso']);
+  assert.deepEqual(full.raceMetrics.map((r) => r.id), ['r_xhs_iso']);
+  assert.deepEqual(full.queue.map((q) => q.id), ['q_xhs_iso']);
+  assert.deepEqual(full.shortVideos, []);
+  assert.equal(full.tasks.some((t) => t.taskId === 't_dy_iso'), false, '抖音专属任务不得出现在停用平台后的动态列表');
+  assert.equal(full.tasks.some((t) => t.taskId === 't_xhs_iso'), true);
+  assert.equal(full.mediaAssets.some((a) => a.image === '002.jpg' || a.baseProfileId === 'bp_dy_only'), false, '抖音图文的 Live 素材不得混入素材库');
+  assert.equal(full.mediaAssets.some((a) => a.image === '001.jpg'), true);
+
+  const serviceAssets = env.service.listMediaAssets();
+  assert.equal(serviceAssets.some((a) => a.baseProfileId === 'bp_dy_only' || a.image === '002.jpg'), false, '默认素材列表接口同样按启用平台隔离');
+  const raceInfo = env.service.getRaceMetrics();
+  assert.equal(raceInfo.items.some((r) => r.id === 'r_dy_iso'), false);
+
+  const evo = await env.runner.runAutoRsiEvolution({ maxTasks: 1, autoStart: false });
+  assert.equal(evo.dispatchedTasks.length, 0, '抖音出单赢家不得在抖音停用后触发自动进化任务');
+});
+
+test('P0 RSI 自动进化与小红书认领：代理触达相对赢家 + 真单变量 refs + 归档跳过 + 认领合并去重', async () => {
+  // 1) 小红书认领：已发布旧图文 xhs_ark_* 按标题升级真实 xhsNoteId，合并未关联重复行且不再写 douyinNoteId
+  const env = makeEnv(async (scriptName) => {
+    if (scriptName === 'xhs-metrics.mjs') {
+      return {
+        ok: true,
+        platform: 'xhs',
+        arkEnriched: true,
+        records: [{
+          contentType: 'note',
+          platform: 'xhs',
+          xhsNoteId: '6ac111111111111111111111',
+          title: '酒红壳真实爆款测试',
+          exposure: 900,
+          browse: 450,
+          clicks: 30,
+          likes: 20,
+          saves: 8,
+          orders: 3,
+          gmv: 66,
+        }],
+      };
+    }
+    if (scriptName === 'douyin-note-metrics.mjs') return { ok: true, records: [] };
+    throw new Error(`unexpected script ${scriptName}`);
+  });
+  const daysAgo = (d) => new Date(Date.now() - d * 86400000).toISOString();
+  env.store.mutate((st) => {
+    st.graphicNotes.push({
+      id: 'note_claim_pub',
+      contentType: 'note',
+      baseProfileId: 'bp1',
+      title: '酒红壳真实爆款测试',
+      body: '实拍正文',
+      hashtags: ['手机壳'],
+      images: ['001.jpg', '002.jpg', '003.jpg'],
+      publishStatus: 'published',
+      platform: 'xhs',
+      xhsNoteId: 'xhs_ark_placeholder',
+      publishedAt: daysAgo(2),
+    });
+    st.raceMetrics = [
+      { id: 'r_claim_linked', contentType: 'note', platform: 'xhs', noteId: 'note_claim_pub', baseProfileId: 'bp1', xhsNoteId: 'xhs_ark_placeholder', title: '酒红壳真实爆款测试', status: '观察中', exposure: 0, browse: 0, clicks: 0, orders: 0, gmv: 0, daysZeroExposure: 0 },
+      { id: 'r_claim_unlinked', contentType: 'note', platform: 'xhs', xhsNoteId: '6ac111111111111111111111', title: '酒红壳真实爆款测试', status: '观察中', exposure: 880, browse: 420, clicks: 20, orders: 2, gmv: 50, daysZeroExposure: 0 },
+    ];
+  });
+  const syncTask = env.service.dispatchTask({
+    command: 'fetch_metrics',
+    prompt: '同步小红书数据',
+    contextRefs: { contentType: 'note', platform: 'xhs' },
+  });
+  const syncDone = await env.runner.executeTask(syncTask.taskId);
+  assert.equal(syncDone.status, 'done');
+  const stAfter = env.store.read();
+  const claimedNote = stAfter.graphicNotes.find((n) => n.id === 'note_claim_pub');
+  assert.equal(claimedNote.xhsNoteId, '6ac111111111111111111111');
+  assert.equal(Boolean(claimedNote.douyinNoteId), false, '小红书笔记不得写入 douyinNoteId');
+  const linkedRows = stAfter.raceMetrics.filter((r) => r.noteId === 'note_claim_pub');
+  assert.equal(linkedRows.length, 1, '关联行与同 xhsNoteId 未关联行必须合并去重');
+  const raceRow = linkedRows[0];
+  assert.equal(raceRow.xhsNoteId, '6ac111111111111111111111');
+  assert.equal(Boolean(raceRow.douyinNoteId), false);
+  assert.ok(raceRow.metricsSyncedAt, '同步后须标记 metricsSyncedAt');
+  assert.equal(raceRow.exposure, 900);
+  assert.equal(raceRow.browse, 450);
+  assert.equal(raceRow.orders, 3);
+  assert.equal(stAfter.raceMetrics.some((r) => r.xhsNoteId === '6ac111111111111111111111' && !r.noteId), false);
+
+  // 2) 自动进化按有效触达找相对赢家、沉淀避坑词，并真正把单变量轴写入生成链路 refs
+  const env2 = makeEnv(async () => ({ ok: true }));
+  env2.store.mutate((st) => {
+    const publishedAt = daysAgo(4);
+    const browses = [40, 250, 300, 350, 900];
+    st.graphicNotes = browses.map((_, i) => ({
+      id: `note_proxy_${i}`, contentType: 'note', baseProfileId: 'bp1',
+      title: `代理流量测试${i}`, body: '正文', hashtags: [],
+      images: ['001.jpg', '002.jpg', '003.jpg'], publishStatus: 'published', publishedAt,
+    }));
+    st.raceMetrics = browses.map((br, i) => ({
+      id: `race_proxy_${i}`, contentType: 'note', platform: 'xhs', noteId: `note_proxy_${i}`,
+      baseProfileId: 'bp1', xhsNoteId: `x_proxy_${i}`, title: `代理流量测试${i}`,
+      sellingPoint: i === 0 ? '过时花纹' : `卖点${i}`, exposure: 0, browse: br,
+      clicks: 0, likes: 0, saves: 0, orders: 0, gmv: 0, daysZeroExposure: 0, daysOnline: 4,
+      status: '观察中', metricsSyncedAt: new Date().toISOString(),
+    }));
+    st.tasks = [];
+    st.negativeKeywords = [];
+  });
+  const evo = await env2.runner.runAutoRsiEvolution({ maxTasks: 1, autoStart: false, bottleneck: 'click' });
+  assert.equal(evo.ok, true);
+  assert.equal(evo.winnerMode, 'relative', '仅有小红书 browse 代理触达时也必须能识别相对赢家');
+  assert.equal(evo.dispatchedTasks.length, 1);
+  assert.equal(evo.dispatchedTasks[0].sourceNoteId, 'note_proxy_4');
+  assert.equal(evo.dispatchedTasks[0].axis, 'hook');
+  assert.ok(evo.pitfallTermsAdded.includes('过时花纹'), '低代理触达卖点应沉淀避坑词');
+  const evoTask = env2.store.read().tasks.find((t) => t.taskId === evo.dispatchedTasks[0].taskId);
+  assert.equal(evoTask.contextRefs.parentWinnerRaceId, 'race_proxy_4');
+  assert.equal(evoTask.contextRefs.loopAction, 'chase_variant');
+  assert.equal(evoTask.contextRefs.variantAxis, 'hook', '单变量轴必须写入 variantAxis 供生成策划消费');
+  assert.equal(evoTask.contextRefs.rsiAuto, true);
+
+  // 3) 已触发连续 2 条变体止损归档的赢家不得继续自动追变体
+  const env3 = makeEnv(async () => ({ ok: true }));
+  env3.store.mutate((st) => {
+    const now = new Date().toISOString();
+    st.graphicNotes = [{
+      id: 'note_arch_win', contentType: 'note', baseProfileId: 'bp1', title: '归档赢家',
+      body: '正文', hashtags: [], images: ['001.jpg', '002.jpg', '003.jpg'],
+      publishStatus: 'published', publishedAt: now,
+    }];
+    st.raceMetrics = [
+      { id: 'race_arch_win', contentType: 'note', platform: 'xhs', noteId: 'note_arch_win', baseProfileId: 'bp1', xhsNoteId: 'xa0', title: '归档赢家', sellingPoint: '防摔', sceneId: 'sc1', comboKey: 'bp1::防摔::sc1', exposure: 1500, clicks: 50, orders: 5, gmv: 150, daysOnline: 4, daysZeroExposure: 0, status: '优胜加推', metricsSyncedAt: now, createdAt: now, updatedAt: now },
+      { id: 'race_arch_v1', contentType: 'note', platform: 'xhs', xhsNoteId: 'xa1', title: '止损变体1', sellingPoint: '防摔', sceneId: 'sc1', comboKey: 'bp1::防摔::sc1', parentWinnerRaceId: 'race_arch_win', variantAxis: 'hook', exposure: 1500, clicks: 10, orders: 0, gmv: 0, daysOnline: 4, daysZeroExposure: 0, status: '观察中', metricsSyncedAt: now, createdAt: now, updatedAt: now },
+      { id: 'race_arch_v2', contentType: 'note', platform: 'xhs', xhsNoteId: 'xa2', title: '止损变体2', sellingPoint: '防摔', sceneId: 'sc1', comboKey: 'bp1::防摔::sc1', parentWinnerRaceId: 'race_arch_win', variantAxis: 'visual', exposure: 1500, clicks: 10, orders: 0, gmv: 0, daysOnline: 4, daysZeroExposure: 0, status: '观察中', metricsSyncedAt: now, createdAt: now, updatedAt: now },
+    ];
+    st.tasks = [];
+  });
+  const evoArchived = await env3.runner.runAutoRsiEvolution({ maxTasks: 1, autoStart: false });
+  assert.equal(evoArchived.dispatchedTasks.length, 0, '已止损归档的赢家不得继续自动派发变体');
+});
+
+test('自动造 Live 严禁对已删除/已下架/停用平台隐藏商品静默换品生成', async () => {
+  let scriptCalls = 0;
+  const { store, service, runner } = makeEnv(async () => {
+    scriptCalls += 1;
+    return { ok: false, reason: '不应调用即梦脚本' };
+  });
+
+  // 1) 任务引用了早已删除的商品档案：必须失败并明确报错，不能静默回退到其他商品
+  const goneTask = service.dispatchTask({
+    command: 'generate_image',
+    prompt: '自动驾驶造 Live',
+    contextRefs: {
+      contentType: 'note',
+      profileId: 'bp_deleted_missing',
+      isReplicateModal: true,
+      replicateOutputMode: 'live',
+      enableLivePhoto: true,
+      livePhotoMode: 'ai',
+      liveReplicateEditMode: 'product_only',
+    },
+  });
+  const goneRes = await runner.executeTask(goneTask.taskId);
+  assert.equal(goneRes.status, 'failed');
+  assert.match(String(goneRes.error || ''), /已删除、已下架或不在当前启用平台/);
+
+  // 2) 任务引用了停用平台隐藏的商品档案：同样必须拦截
+  store.mutate((st) => {
+    st.baseProfiles[1].platform = 'douyin';
+    if (st.platforms && st.platforms.douyin) st.platforms.douyin.enabled = false;
+  });
+  const hiddenTask = service.dispatchTask({
+    command: 'generate_image',
+    prompt: '自动驾驶造 Live',
+    contextRefs: {
+      contentType: 'note',
+      profileId: 'bp2',
+      isReplicateModal: true,
+      replicateOutputMode: 'live',
+      enableLivePhoto: true,
+      livePhotoMode: 'ai',
+      liveReplicateEditMode: 'product_only',
+    },
+  });
+  const hiddenRes = await runner.executeTask(hiddenTask.taskId);
+  assert.equal(hiddenRes.status, 'failed');
+  assert.match(String(hiddenRes.error || ''), /已删除、已下架或不在当前启用平台/);
+  assert.equal(scriptCalls, 0, '被拦截的任务不得触发任何即梦脚本调用');
 });

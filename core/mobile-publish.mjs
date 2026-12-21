@@ -9,9 +9,11 @@ import os from 'node:os';
 import path from 'node:path';
 import { renderQrSvg } from './qr-svg.mjs';
 import { buildDailyPlan } from './funnel.mjs';
+import { scopeStateByPlatforms } from './platforms/visibility.mjs';
 
-function pickDailyPackNotes(st) {
-  if (!st) return [];
+function pickDailyPackNotes(rawSt) {
+  if (!rawSt) return [];
+  const st = scopeStateByPlatforms(rawSt);
   const notes = Array.isArray(st.graphicNotes) ? st.graphicNotes : [];
   const pendingQ = Array.isArray(st.queue)
     ? st.queue.filter((q) => q && q.publishStatus !== 'published' && q.publishStatus !== 'pending_claim' && (q.contentType === 'note' || Boolean(q.noteId)))

@@ -24,6 +24,16 @@ export function profilePlatform(profile) {
   return LEGACY_PLATFORM;
 }
 
+// 公开版：按任务显式目标平台判定；未显式指定平台的任务视为全渠道/共享任务（返回 ''）。
+export function taskPlatform(task) {
+  if (!task) return '';
+  const refs = task.contextRefs || {};
+  const raw = refs.publishPlatform || refs.syncPlatform || refs.platform || '';
+  if (raw) return platformIdOf(raw);
+  if (task.command === 'generate_image' && refs.contentType === 'video') return 'douyin';
+  return '';
+}
+
 function notePlatform(note, ctx) {
   if (!note) return '';
   const explicit = platformIdOf(note.platform);

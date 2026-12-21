@@ -70,7 +70,6 @@ async function main() {
         contentType: 'note',
         platform: 'xhs',
         xhsNoteId: id,
-        douyinNoteId: id,
         title,
         exposure: 0,
         browse: 0,
@@ -95,7 +94,6 @@ async function main() {
       byId.set(key, {
         ...prev,
         xhsNoteId: id || prev.xhsNoteId,
-        douyinNoteId: id || prev.douyinNoteId,
         title: title || prev.title,
         // 曝光只认 imp_count；read_count 是观看（browse 代理指标），绝不冒充曝光或商品点击
         exposure: Math.max(Number(prev.exposure) || 0, imp),
@@ -218,7 +216,6 @@ async function main() {
                 contentType: 'note',
                 platform: 'xhs',
                 xhsNoteId: nid,
-                douyinNoteId: nid,
                 title: String(a.note_title || a.title || '').trim(),
                 exposure: 0,
                 browse: 0,

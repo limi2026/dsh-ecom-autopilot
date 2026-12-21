@@ -1384,6 +1384,7 @@ export function normalizeRaceMetric(input = {}, existing = null, cleanDays = 7) 
       : (base.negativeKeywords || []),
     createdAt: String(base.createdAt || input.createdAt || nowIso()),
     updatedAt: nowIso(),
+    metricsSyncedAt: String(input.metricsSyncedAt ?? base.metricsSyncedAt ?? '').trim(),
   };
 }
 

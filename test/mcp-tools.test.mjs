@@ -426,6 +426,35 @@ test('平台能力守卫：小红书图文/商品不提供清理与重新上架�
   );
 });
 
+test('assembleNoteFromMedia: 传入已删除/隐藏旧 profileId 时自动绑定当前启用平台有效商品，无有效商品则拒绝生成孤儿图文', () => {
+  const { store, service } = makeTempEnv();
+  store.mutate((st) => {
+    st.platforms = {
+      xhs: { ...(st.platforms?.xhs || {}), enabled: true },
+      douyin: { ...(st.platforms?.douyin || {}), enabled: false },
+    };
+    st.baseProfiles[0].platform = 'xhs';
+  });
+  const asset = service.listMediaAssets().find((a) => a && (a.baseProfileId === 'bp1' || !a.baseProfileId));
+  assert.ok(asset, '测试夹具应至少存在一条归属当前商品或共享的素材');
+
+  const out = service.assembleNoteFromMedia({ ids: [asset.id], profileId: 'bp_deleted_missing' });
+  assert.equal(out.ok, true);
+  assert.equal(out.note.baseProfileId, 'bp1', '不得把已删除/隐藏 profileId 写入图文');
+  const raw = store.read();
+  assert.equal(raw.graphicNotes.find((n) => n.id === out.note.id).baseProfileId, 'bp1');
+  assert.equal(raw.queue.find((q) => q.noteId === out.note.id).baseProfileId, 'bp1');
+
+  store.mutate((st) => {
+    st.baseProfiles = st.baseProfiles.map((p) => ({ ...p, publishStatus: 'delisted' }));
+  });
+  assert.throws(
+    () => service.assembleNoteFromMedia({ ids: [asset.id], profileId: 'bp_deleted_missing' }),
+    (err) => err.code === 'NOT_FOUND',
+    '当前启用平台无有效商品时应拒绝组装，避免生成孤儿 baseProfileId 图文',
+  );
+});
+
 test('发布平台守卫：未安装平台、停用平台在派发 publish_product 前本地 0-Token 拦截', () => {
   const { store, service } = makeTempEnv();
   assert.throws(
