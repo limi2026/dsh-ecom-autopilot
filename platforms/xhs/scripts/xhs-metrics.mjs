@@ -73,19 +73,23 @@ async function main() {
         douyinNoteId: id,
         title,
         exposure: 0,
+        browse: 0,
         clicks: 0,
         likes: 0,
         saves: 0,
         comments: 0,
+        shares: 0,
         orders: 0,
         gmv: 0,
         publishedAt: '',
       };
       const imp = toNum(raw.imp_count ?? raw.impression ?? raw.exposure ?? raw.expose_count);
       const read = toNum(raw.read_count ?? raw.view_count ?? raw.views ?? raw.click_count);
+      const goodsClicks = toNum(raw.goods_click_cnt ?? raw.goods_click_count ?? raw.goodsClickCount ?? raw.product_click_cnt ?? raw.product_clicks);
       const likes = toNum(raw.like_count ?? raw.likes);
       const favs = toNum(raw.fav_count ?? raw.collect_count ?? raw.collected_count ?? raw.saves);
       const comments = toNum(raw.comment_count ?? raw.comments);
+      const shares = toNum(raw.share_count ?? raw.shares);
       const orders = toNum(raw.order_count ?? raw.orders ?? raw.pay_order_cnt);
       const gmv = toNum(raw.gmv ?? raw.pay_gmv ?? raw.order_amount);
       byId.set(key, {
@@ -93,13 +97,16 @@ async function main() {
         xhsNoteId: id || prev.xhsNoteId,
         douyinNoteId: id || prev.douyinNoteId,
         title: title || prev.title,
-        exposure: Math.max(prev.exposure, imp || read),
-        clicks: Math.max(prev.clicks, read),
-        likes: Math.max(prev.likes, likes),
-        saves: Math.max(prev.saves, favs),
-        comments: Math.max(prev.comments, comments),
-        orders: Math.max(prev.orders, orders),
-        gmv: Math.max(prev.gmv, gmv),
+        // 曝光只认 imp_count；read_count 是观看（browse 代理指标），绝不冒充曝光或商品点击
+        exposure: Math.max(Number(prev.exposure) || 0, imp),
+        browse: Math.max(Number(prev.browse) || 0, read),
+        clicks: Math.max(Number(prev.clicks) || 0, goodsClicks),
+        likes: Math.max(Number(prev.likes) || 0, likes),
+        saves: Math.max(Number(prev.saves) || 0, favs),
+        comments: Math.max(Number(prev.comments) || 0, comments),
+        shares: Math.max(Number(prev.shares) || 0, shares),
+        orders: Math.max(Number(prev.orders) || 0, orders),
+        gmv: Math.max(Number(prev.gmv) || 0, gmv),
         publishedAt: String(raw.post_time || raw.time || raw.create_time || prev.publishedAt || ''),
       });
     };
@@ -229,6 +236,7 @@ async function main() {
             }
             // browse_num 只作为「观看」单独存放，绝不冒充曝光
             rec.browse = Math.max(Number(rec.browse) || 0, Number(a.browse_num ?? a.browse_count ?? 0) || 0);
+            rec.clicks = Math.max(Number(rec.clicks) || 0, Number(a.goods_click_cnt ?? a.goods_click_count ?? a.product_click_cnt ?? a.product_clicks ?? 0) || 0);
             rec.likes = Math.max(Number(rec.likes) || 0, Number(a.like_num ?? a.like_count ?? 0) || 0);
             rec.saves = Math.max(Number(rec.saves) || 0, Number(a.collect_num ?? a.collect_count ?? 0) || 0);
             rec.comments = Math.max(Number(rec.comments) || 0, Number(a.comment_num ?? a.comment_count ?? 0) || 0);

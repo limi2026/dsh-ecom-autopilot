@@ -1,7 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { computeFunnel, buildDailyPlan, deriveDaysOnline } from '../core/funnel.mjs';
-import { checkTitleTemplateDup } from '../core/guards.mjs';
+import { buildComboPerformance, computeOrderQuota, resolveMetricGpm, resolveMetricReach } from '../core/gpm-loop.mjs';
+import { checkTitleTemplateDup, evaluateNoteCleanupEligibility } from '../core/guards.mjs';
 
 const DAY = 86400000;
 const NOW = Date.parse('2026-12-18T12:00:00Z');
@@ -121,4 +122,84 @@ test('checkTitleTemplateDup: catches shared 8-char prefix and high bigram simila
   assert.equal(checkTitleTemplateDup('新机刚拿两天手滑摔了一下，还好戴着软壳', ['新机刚拿两天手滑摔了一下，还好戴着硬壳']).dup, true);
   assert.equal(checkTitleTemplateDup('换iPhone18pro买壳踩过的3个大坑', ['换iPhone18买壳踩过的3个大坑']).dup, true);
   assert.equal(checkTitleTemplateDup('勃艮第红实况阳光下太通透了', ['换iPhone18买壳踩过的3个大坑']).dup, false);
+});
+
+test('有效触达口径：优先真实曝光，曝光缺失时回落 browse 代理且不叠加，漏斗第二格显示观看并标 proxy', () => {
+  assert.deepEqual(resolveMetricReach({ exposure: 1200, browse: 300 }), { reach: 1200, exposure: 1200, browse: 300, isProxy: false });
+  const proxyInfo = resolveMetricReach({ exposure: 0, browse: 420 });
+  assert.deepEqual(proxyInfo, { reach: 420, exposure: 0, browse: 420, isProxy: true });
+  assert.deepEqual(resolveMetricReach({ exposure: 0, browse: 0 }), { reach: 0, exposure: 0, browse: 0, isProxy: false });
+  assert.equal(resolveMetricGpm({ exposure: 0, browse: 420, orders: 2, price: 20 }), 95.24, '曝光缺失时 GPM 以 browse 代理触达为分母');
+
+  const notes = Array.from({ length: 8 }, (_, i) => ({
+    id: `xn${i}`, publishStatus: 'published', publishedAt: iso(NOW - 3 * DAY), baseProfileId: 'p1', xhsNoteId: `6ac9000000000000${i}`,
+  }));
+  const race = Array.from({ length: 2 }, (_, i) => ({
+    id: `xr${i}`, noteId: `xn${i}`, contentType: 'note', platform: 'xhs', status: '观察中',
+    exposure: 0, browse: 600, clicks: 12, orders: 1, createdAt: iso(NOW - 3 * DAY),
+  }));
+  const fn = computeFunnel({
+    autopilot: { dailyNoteTarget: 2, lastMetricsSyncAt: iso(NOW - 3600000) },
+    graphicNotes: notes,
+    raceMetrics: race,
+  }, undefined, NOW);
+  assert.equal(fn.totalReach, 1200, '两篇各 browse 600，有效触达合计 1200');
+  assert.equal(fn.totalBrowse, 1200);
+  assert.equal(fn.reachPerNote, 600);
+  assert.equal(fn.reachIsProxy, true);
+  assert.equal(fn.stages[1].label, '观看');
+  assert.equal(fn.stages[1].proxy, true);
+  assert.equal(fn.ctr, 0.02, '点击率分母改用有效触达');
+  assert.equal(fn.bottleneck, '', '观看 600 ≥ 200、点击率 2% ≥ 1%、转化率达标时无堵点');
+  const cleanupVerdict = evaluateNoteCleanupEligibility({
+    note: { id: 'xn0', xhsNoteId: '6ac90000000000000' },
+    metric: { exposure: 0, browse: 420, orders: 0, daysZeroExposure: 10, xhsNoteId: '6ac90000000000000' },
+    cleanDays: 7,
+  });
+  assert.equal(cleanupVerdict.allowed, false, '仅有 browse 观看代理触达的图文同样禁止按零曝光清理');
+});
+
+test('订单导向 70/20/10：computeOrderQuota 与 buildDailyPlan 按已验证/变体/探索配额选篇', () => {
+  assert.deepEqual(computeOrderQuota(10), { total: 10, proven: 7, variant: 2, explore: 1 });
+  assert.deepEqual(computeOrderQuota(6), { total: 6, proven: 4, variant: 1, explore: 1 });
+  assert.deepEqual(computeOrderQuota(1), { total: 1, proven: 0, variant: 0, explore: 1 });
+
+  const openings = ['手滑党防摔实测', '通勤党磁吸实测', '卧室床头实拍款', '咖啡馆桌搭实拍', '公交地铁通勤拍', '周末逛街随手拍', '宿舍书桌实测款', '健身房运动实测'];
+  const graphicNotes = [
+    { id: 'h_proven', baseProfileId: 'p1', sceneId: 'scA', title: '历史已出单爆款验证篇', publishStatus: 'published', publishedAt: iso(NOW - 2 * DAY) },
+    { id: 'h_variant', baseProfileId: 'p1', sceneId: 'scB', title: '历史有流量未出单篇', publishStatus: 'published', publishedAt: iso(NOW - 2 * DAY) },
+    ...openings.map((op, i) => ({
+      id: `prov_${i}`, baseProfileId: 'p1', sceneId: 'scA', title: `${op}已验证款${i}`, publishStatus: 'unpublished', images: ['001.jpg'], hasLivePhoto: false,
+    })),
+    ...['对比实拍有流量', '细节特写显质感', '上机实拍看配色'].map((op, i) => ({
+      id: `var_${i}`, baseProfileId: 'p1', sceneId: 'scB', title: `${op}变体${i}`, publishStatus: 'unpublished', images: ['001.jpg'], hasLivePhoto: false,
+    })),
+    ...['新品探索甲款', '新品探索乙款'].map((op, i) => ({
+      id: `exp_${i}`, baseProfileId: 'p2', sceneId: 'scNew', title: `${op}${i}`, publishStatus: 'unpublished', images: ['001.jpg'], hasLivePhoto: false,
+    })),
+  ];
+  const queue = graphicNotes.filter((n) => n.id !== 'h_proven' && n.id !== 'h_variant').map((n, i) => ({
+    id: `q_${n.id}`, noteId: n.id, contentType: 'note', baseProfileId: n.baseProfileId,
+    publishStatus: 'ready', qcPassed: true, updatedAt: iso(NOW - (i + 1) * 1000),
+  }));
+  const state = {
+    autopilot: { dailyNoteTarget: 3 },
+    baseProfiles: [{ id: 'p1', douyinProductId: '3858000001' }, { id: 'p2', douyinProductId: '3858000002' }],
+    graphicNotes,
+    raceMetrics: [
+      { id: 'r_proven', noteId: 'h_proven', contentType: 'note', baseProfileId: 'p1', status: '观察中', exposure: 1000, clicks: 20, orders: 3, price: 19.9, updatedAt: iso(NOW - 1 * DAY) },
+      { id: 'r_variant', noteId: 'h_variant', contentType: 'note', baseProfileId: 'p1', status: '观察中', exposure: 800, clicks: 15, orders: 0, price: 19.9, updatedAt: iso(NOW - 1 * DAY) },
+    ],
+    queue,
+  };
+  const perf = buildComboPerformance(state);
+  assert.equal(perf.proven.some((c) => c.comboKey === 'p1::scA' && c.orders === 3), true);
+  assert.equal(perf.variant.some((c) => c.comboKey === 'p1::scB'), true);
+
+  const plan = buildDailyPlan(state, { limit: 10, now: NOW });
+  assert.equal(plan.items.length, 10);
+  const idList = plan.items.map((it) => it.noteId);
+  assert.equal(idList.filter((id) => id.startsWith('prov_')).length, 7, '已验证组合占 70%（7/10）');
+  assert.equal(idList.filter((id) => id.startsWith('var_')).length, 2, '同商品/相对赢家变体占 20%（2/10）');
+  assert.equal(idList.filter((id) => id.startsWith('exp_')).length, 1, '新组合探索占 10%（1/10）');
 });

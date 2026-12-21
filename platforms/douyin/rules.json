@@ -6,7 +6,6 @@
   "cartTitleMaxChars": 10,
   "noteImageMin": 3,
   "noteImageMax": 9,
-  "afterSearchKeywordsMax": 3,
   "extraBannedWords": [],
   "note": "抖店标题按平台字符单位计（ASCII=1、汉字=2，上限 60，约 30 汉字）；小黄车标题现网代码截 10 字；渠道品红线见 scripts/douyin-publish.mjs。"
 }

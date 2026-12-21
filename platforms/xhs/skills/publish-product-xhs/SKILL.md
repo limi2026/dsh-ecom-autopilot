@@ -27,10 +27,12 @@ description: 小红书千帆商品上架 SOP（两步表单 + SKU 全行价格�
 
 ## 2. 结果与失败码
 
-- 成功：`ok: true`、`xhsProductId`（URL 中 12~24 位数字，缺失时 `xhs_prod_*` 兜底）、`videoUploaded`、`specImagesUploaded`、`fillRes{ filledPrices, filledStocks, rows }`、`proofImage`。
+- 成功：`ok: true`、`xhsProductId`（真实商品 ID，依次取发布接口/URL/「审核中」列表按标题反查；无真实 ID 时严禁占位兜底，直接返回 `PUBLISH_UNVERIFIED`）、`videoUploaded`、`specImagesUploaded`、`fillRes{ filledPrices, filledStocks, rows }`、`proofImage`。
 - `MISSING_FIELDS`（`xhs_product_preflight`）：缺标题 / 主图。
 - `WAITING_AUTH`（`xhs_ark_product_login`）：千帆未登录，先把二维码截图发给用户。
 - `SELECTOR_MISMATCH`：`xhs_ark_product_step1_next`（标题长度/主图/类目没过）、`xhs_ark_product_form`（第二步表单没出来）、`xhs_ark_product_submit`（找不到提交按钮）、`xhs_ark_product_submit_validation`（附平台校验原文）。
+- `PUBLISH_NOT_CONFIRMED`（`xhs_ark_product_verify`）：未检测到上架成功回执，先确认页面是否仍停留创建页或校验未过。
+- `PUBLISH_UNVERIFIED`（`xhs_ark_product_verify`）：已有成功回执但未捕获到真实商品 ID，从商品管理「审核中」列表按标题补齐真实 ID 后回写。
 - `RUNTIME_ERROR`：脚本异常，按 `snapshot` 继续。
 
 ## 3. 回写

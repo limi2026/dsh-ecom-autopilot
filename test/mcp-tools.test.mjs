@@ -225,3 +225,234 @@ test('sync_race_metrics 遇 errors 熔断拒绝覆盖，且下架严格受防误
   const updated = service.getRaceMetrics().items.find((x) => x.id === 'race_003');
   assert.equal(updated.status, '已下架');
 });
+
+test('update_publish_status 支持小红书 xhsNoteId / xhsProductId 回写并写入真实平台字段', () => {
+  const { store, service } = makeTempEnv();
+
+  // 1) 小红书静态图文：无 douyinProductId 也能发布，回写 xhsNoteId 后同步笔记/赛马/队列
+  const noteId = 'note_xhs_fallback_1';
+  const qNoteId = 'q_xhs_fallback_1';
+  store.mutate((st) => {
+    st.graphicNotes.push({
+      id: noteId,
+      contentType: 'note',
+      noteType: 'cart',
+      baseProfileId: 'bp1',
+      douyinProductId: '',
+      title: '小红书千帆回写测试静态图文',
+      body: '真实开箱体验分享正文',
+      hashtags: ['苹果18手机壳'],
+      images: ['001.jpg', '002.jpg'],
+      publishStatus: 'ready',
+    });
+    st.queue.push({
+      id: qNoteId,
+      contentType: 'note',
+      noteType: 'cart',
+      noteId,
+      baseProfileId: 'bp1',
+      douyinProductId: '',
+      title: '小红书千帆回写测试静态图文',
+      image: '001.jpg',
+      checked: true,
+      qcPassed: true,
+      publishStatus: 'ready',
+    });
+  });
+  const noteTask = service.dispatchTask({
+    command: 'publish_product',
+    contextRefs: { queueIds: [qNoteId], publishPlatform: 'xhs' },
+  });
+  assert.throws(
+    () => service.updatePublishStatus({
+      taskId: noteTask.taskId,
+      items: [{ queueId: qNoteId, status: 'published', proofImage: 'proof.png' }],
+    }),
+    (err) => err.code === 'PUBLISH_UNVERIFIED',
+    '仅靠 proofImage 无真实 xhsNoteId 必须拒绝标记已发布',
+  );
+  service.updatePublishStatus({
+    taskId: noteTask.taskId,
+    items: [{ queueId: qNoteId, status: 'published', xhsNoteId: '6ac88800000000001b009999', proofImage: 'proof.png' }],
+  });
+  const stAfter = store.read();
+  const noteAfter = stAfter.graphicNotes.find((n) => n.id === noteId);
+  const qNoteAfter = stAfter.queue.find((q) => q.id === qNoteId);
+  const raceAfter = stAfter.raceMetrics.find((r) => r.noteId === noteId);
+  assert.equal(noteAfter.publishStatus, 'published');
+  assert.equal(noteAfter.platform, 'xhs');
+  assert.equal(noteAfter.xhsNoteId, '6ac88800000000001b009999');
+  assert.equal(noteAfter.douyinNoteId, '6ac88800000000001b009999');
+  assert.equal(qNoteAfter.xhsNoteId, '6ac88800000000001b009999');
+  assert.equal(qNoteAfter.douyinNoteId, '6ac88800000000001b009999');
+  assert.equal(qNoteAfter.platform, 'xhs');
+  assert.ok(raceAfter && raceAfter.platform === 'xhs' && raceAfter.xhsNoteId === '6ac88800000000001b009999');
+  assert.equal(service.getTask(noteTask.taskId).status, 'done');
+
+  // 2) 小红书店铺商品上架：回写 xhsProductId 同步商品档案 xhsProductId/platform 与赛马记录
+  service.updatePublishStatus({
+    items: [{ queueId: 'q_001', status: 'published', xhsProductId: '6b238ecc23c7910001d7b995', proofImage: 'proof_prod.png' }],
+  });
+  const stCard = store.read();
+  const profileAfter = stCard.baseProfiles.find((p) => p.id === 'bp1');
+  const qCardAfter = stCard.queue.find((q) => q.id === 'q_001');
+  const raceCard = stCard.raceMetrics.find((r) => r.itemId === 'q_001');
+  assert.equal(profileAfter.xhsProductId, '6b238ecc23c7910001d7b995');
+  assert.equal(profileAfter.platform, 'xhs');
+  assert.equal(qCardAfter.xhsProductId, '6b238ecc23c7910001d7b995');
+  assert.equal(qCardAfter.douyinProductId, '6b238ecc23c7910001d7b995');
+  assert.ok(raceCard && raceCard.platform === 'xhs' && raceCard.douyinProductId === '6b238ecc23c7910001d7b995');
+
+  // 3) 小红书赛马数据按 xhsNoteId 精准匹配已有赛马记录而非重复新增
+  const beforeCount = store.read().raceMetrics.length;
+  service.syncRaceMetrics({
+    records: [{
+      contentType: 'note',
+      platform: 'xhs',
+      xhsNoteId: '6ac88800000000001b009999',
+      title: '小红书千帆回写测试静态图文',
+      exposure: 860,
+      clicks: 42,
+      orders: 0,
+    }],
+  });
+  const stSynced = store.read();
+  assert.equal(stSynced.raceMetrics.length, beforeCount, 'xhsNoteId 命中已有赛马记录时不得重复新增');
+  assert.equal(stSynced.raceMetrics.find((r) => r.noteId === noteId).exposure, 860);
+});
+
+test('store.mutate 失败自动回滚 + 多条目发布部分失败不留下半写入脏状态', () => {
+  const { store, service } = makeTempEnv();
+  const beforeQuota = Number(store.read().quota.publishedToday || 0);
+  assert.throws(
+    () => service.updatePublishStatus({
+      items: [
+        { queueId: 'q_001', status: 'published', douyinProductId: '3899000011112222333' },
+        { queueId: 'q_002', status: 'published' }, // 缺真实 ID，必抛 PUBLISH_UNVERIFIED
+      ],
+    }),
+    (err) => err.code === 'PUBLISH_UNVERIFIED',
+  );
+  const st = store.read();
+  assert.equal(st.queue.find((q) => q.id === 'q_001').publishStatus, 'ready', '首条已写入状态须随失败整体回滚');
+  assert.equal(st.raceMetrics.some((r) => r.itemId === 'q_001'), false, '失败回滚后不得残留赛马记录');
+  assert.equal(Number(st.quota.publishedToday || 0), beforeQuota, '失败回滚后当日发布计数不得增加');
+});
+
+test('POST /upload-image 放宽 JSON 上限：超过 2MB 的真实照片 dataUrl 可正常上传入库', async () => {
+  const http = await import('node:http');
+  const { createHttpHandler } = await import('../core/http-handler.mjs');
+  const { store, service } = makeTempEnv();
+  const handler = createHttpHandler({ store, service });
+  const server = http.createServer((req, res) => handler(req, res));
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const port = server.address().port;
+  try {
+    const imgBuf = Buffer.alloc(3 * 1024 * 1024, 0x5a);
+    const dataUrl = `data:image/png;base64,${imgBuf.toString('base64')}`;
+    const res = await fetch(`http://127.0.0.1:${port}/ecom-autopilot/upload-image`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ filename: 'real_photo_3mb.png', dataUrl }),
+    });
+    const json = await res.json();
+    assert.equal(res.status, 200, JSON.stringify(json));
+    assert.equal(json.ok, true);
+    assert.ok(json.data.filename.endsWith('.png'));
+    const saved = fs.readFileSync(path.join(store.uploadsDir, json.data.filename));
+    assert.equal(saved.length, imgBuf.length, '3MB 原图须完整落盘，不得被 2MB JSON 默认上限误拦');
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+  }
+});
+
+test('平台能力守卫：小红书图文/商品不提供清理与重新上架能力时读模型禁用按钮且派发被拦截', () => {
+  const { store, service } = makeTempEnv();
+  store.mutate((st) => {
+    st.graphicNotes.push({
+      id: 'note_xhs_cleanup_probe',
+      contentType: 'note',
+      platform: 'xhs',
+      xhsNoteId: '6ac88800000000001b008888',
+      baseProfileId: 'bp1',
+      title: '小红书零曝光待清理探测图文',
+      body: '测试正文',
+      images: ['001.jpg', '002.jpg', '003.jpg'],
+      publishStatus: 'published',
+    });
+    st.raceMetrics.push({
+      id: 'race_xhs_cleanup_probe',
+      contentType: 'note',
+      platform: 'xhs',
+      noteId: 'note_xhs_cleanup_probe',
+      baseProfileId: 'bp1',
+      xhsNoteId: '6ac88800000000001b008888',
+      douyinNoteId: '6ac88800000000001b008888',
+      title: '小红书零曝光待清理探测图文',
+      status: '待下架',
+      exposure: 0,
+      clicks: 0,
+      orders: 0,
+      daysZeroExposure: 10,
+      daysOnline: 10,
+    });
+    st.raceMetrics.push({
+      id: 'race_xhs_relist_probe',
+      contentType: 'card',
+      platform: 'xhs',
+      baseProfileId: 'bp1',
+      douyinProductId: '6b238ecc23c7910001d70001',
+      title: '小红书已下架商品探测卡',
+      price: 29.9,
+      status: '已下架',
+      exposure: 0,
+      clicks: 0,
+      orders: 0,
+    });
+  });
+  const info = service.getRaceMetrics();
+  const xhsNoteRow = info.items.find((r) => r.id === 'race_xhs_cleanup_probe');
+  assert.equal(xhsNoteRow.platform, 'xhs');
+  assert.equal(xhsNoteRow.canDelist, false, '小红书未声明 note.cleanup 能力时不得显示批量清理');
+  assert.equal(xhsNoteRow.canSingleDelist, false, '小红书未声明 note.cleanup 能力时不得显示单条清理');
+  assert.match(xhsNoteRow.delistBlockReason, /不支持自动清理/);
+  assert.throws(
+    () => service.dispatchTask({ command: 'delist_product', contextRefs: { raceIds: [xhsNoteRow.id], manualSingle: true } }),
+    (err) => err.code === 'PLATFORM_CAPABILITY_UNAVAILABLE',
+  );
+  assert.throws(
+    () => service.dispatchTask({ command: 'publish_product', contextRefs: { mode: 'relist', raceIds: ['race_xhs_relist_probe'] } }),
+    (err) => err.code === 'PLATFORM_CAPABILITY_UNAVAILABLE',
+  );
+});
+
+test('发布平台守卫：未安装平台、停用平台在派发 publish_product 前本地 0-Token 拦截', () => {
+  const { store, service } = makeTempEnv();
+  assert.throws(
+    () => service.dispatchTask({ command: 'publish_product', contextRefs: { queueIds: ['q_001'], publishPlatform: 'not-exist' } }),
+    (err) => err.code === 'PLATFORM_NOT_INSTALLED',
+  );
+  store.mutate((st) => { st.platforms.douyin.enabled = false; });
+  assert.throws(
+    () => service.dispatchTask({ command: 'publish_product', contextRefs: { queueIds: ['q_001'] } }),
+    (err) => err.code === 'PLATFORM_DISABLED',
+  );
+});
+
+test('队列 QC 按平台区分：小红书静态图文 2 图且无抖店商品 ID 不被抖店挂车门槛误判', () => {
+  const { service } = makeTempEnv();
+  const saved = service.saveGeneratedNote({
+    note: {
+      platform: 'xhs',
+      baseProfileId: 'bp1',
+      title: '小红书静态两图质检测试款',
+      body: '真实开箱体验分享正文',
+      hashtags: ['苹果18手机壳'],
+      images: ['001.jpg', '002.jpg'],
+    },
+  });
+  assert.equal(saved.queueItem.platform, 'xhs');
+  assert.equal(saved.queueItem.qcPassed, true, '小红书静态图文不应被抖店挂车 3~9 图/商品已上架门槛误拦');
+  assert.equal(saved.queueItem.checked, true);
+  assert.equal(saved.queueItem.qcError, '');
+});

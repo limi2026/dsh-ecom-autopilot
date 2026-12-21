@@ -54,8 +54,8 @@ function readRawBody(req, limit = MAX_JSON_BYTES) {
   });
 }
 
-async function readJson(req) {
-  const buf = await readRawBody(req, MAX_JSON_BYTES);
+async function readJson(req, limit = MAX_JSON_BYTES) {
+  const buf = await readRawBody(req, limit);
   if (!buf.length) return {};
   try {
     return JSON.parse(buf.toString('utf8'));
@@ -126,7 +126,9 @@ export function createHttpHandler({ store, service, runner = null, selectorsStor
 
       // Image upload endpoint (base64 dataUrl or raw binary)
       if (method === 'POST' && route === '/upload-image') {
-        const body = await readJson(req);
+        // base64 expands ~4/3，按 16MB 原图上限放宽 JSON 请求体，避免真实照片被 2MB 默认上限误拦
+        const imageJsonLimit = Math.ceil((MAX_UPLOAD_BYTES * 4) / 3) + 64 * 1024;
+        const body = await readJson(req, imageJsonLimit);
         const filename = String(body.filename || 'upload.jpg');
         const dataUrl = String(body.dataUrl || '');
         const match = /^data:image\/(png|jpeg|jpg|webp|gif);base64,(.+)$/i.exec(dataUrl);
@@ -190,7 +192,8 @@ export function createHttpHandler({ store, service, runner = null, selectorsStor
         let filename = String(query.filename || 'main_video.mp4');
         let buf;
         if (ct.includes('application/json')) {
-          const body = await readJson(req);
+          const videoJsonLimit = Math.ceil((MAX_VIDEO_UPLOAD_BYTES * 4) / 3) + 64 * 1024;
+          const body = await readJson(req, videoJsonLimit);
           filename = String(body.filename || filename);
           const dataUrl = String(body.dataUrl || '');
           const match = /^data:video\/([a-z0-9.+-]+);base64,(.+)$/i.exec(dataUrl);
@@ -622,7 +625,7 @@ export function createHttpHandler({ store, service, runner = null, selectorsStor
         const st = store.read();
         const note = (st.graphicNotes || []).find((n) => n && n.id === id);
         if (!note) throw new GuardError('NOT_FOUND', `未找到图文：${id}`);
-        const payload = await buildNotePublishQrPayload(store, note);
+        const payload = await buildNotePublishQrPayload(store, note, { service, runner });
         sendJson(res, 200, { ok: true, data: payload });
         return;
       }
@@ -722,6 +725,10 @@ export function createHttpHandler({ store, service, runner = null, selectorsStor
           keyword: body.keyword,
           minLikes: body.minLikes,
           limit: body.limit,
+          finalLimit: body.finalLimit,
+          maxKeywords: body.maxKeywords,
+          notesPerKeyword: body.notesPerKeyword,
+          profileId: body.profileId,
         });
         sendJson(res, 200, { ok: true, data });
         return;
@@ -1273,12 +1280,22 @@ export function createHttpHandler({ store, service, runner = null, selectorsStor
         return;
       }
       if (method === 'GET' && route === '/mobile/daily-pack/qr') {
-        const payload = await buildDailyPackQrPayload(store);
+        const payload = await buildDailyPackQrPayload(store, { service, runner });
         sendJson(res, 200, { ok: true, data: payload });
         return;
       }
       if (method === 'GET' && route === '/autopilot/preview') {
         sendJson(res, 200, { ok: true, data: previewAutopilotTick() });
+        return;
+      }
+      if (method === 'POST' && route === '/autopilot/auth-resolved') {
+        const cleared = service.resolveAuthWait();
+        const updatedAp = service.appendAutopilotFeed({
+          stage: 'auth',
+          status: 'ok',
+          msg: '已确认浏览器登录有效，恢复自动派发',
+        });
+        sendJson(res, 200, { ok: true, data: { ...cleared, autopilot: updatedAp } });
         return;
       }
       if (method === 'POST' && route === '/autopilot/tick') {

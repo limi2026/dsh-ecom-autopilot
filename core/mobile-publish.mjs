@@ -14,7 +14,7 @@ function pickDailyPackNotes(st) {
   if (!st) return [];
   const notes = Array.isArray(st.graphicNotes) ? st.graphicNotes : [];
   const pendingQ = Array.isArray(st.queue)
-    ? st.queue.filter((q) => q && q.publishStatus !== 'published' && (q.contentType === 'note' || Boolean(q.noteId)))
+    ? st.queue.filter((q) => q && q.publishStatus !== 'published' && q.publishStatus !== 'pending_claim' && (q.contentType === 'note' || Boolean(q.noteId)))
     : [];
   const allPending = pendingQ
     .map((q) => notes.find((n) => n && n.id === (q.noteId || q.productId)))
@@ -28,6 +28,8 @@ const DEFAULT_MOBILE_PORT = 18932;
 let lanServer = null;
 let lanPort = 0;
 let boundStore = null;
+let boundService = null;
+let boundRunner = null;
 
 function escHtml(s) {
   return String(s ?? '')
@@ -160,6 +162,7 @@ export function renderMobilePublishPage(note, platform = 'xhs', { baseOrigin = '
   });
 
   const payloadJson = JSON.stringify({
+    noteId: String(note.id || ''),
     platform: isDouyin ? 'douyin' : 'xhs',
     platName,
     title: copy.title,
@@ -230,6 +233,7 @@ export function renderMobilePublishPage(note, platform = 'xhs', { baseOrigin = '
       <button type="button" class="btn-sub" id="copyTitleBtn">仅复制标题</button>
       <button type="button" class="btn-sub" id="copyBodyBtn">仅复制正文+标签</button>
     </div>
+    <button type="button" class="btn-sub" id="doneBtn" style="height:40px;font-size:13px;font-weight:700;border-color:#bbf7d0;background:#f0fdf4;color:#047857">我已发布，下一篇 →</button>
   </div>
 </footer>
 <div class="toast" id="toast"></div>
@@ -396,7 +400,28 @@ document.getElementById('copyBodyBtn').onclick = async () => {
   const ok = await copyText(DATA.bodyWithTags);
   showToast(ok ? '已复制正文与标签' : '请长按上方文字手动复制');
 };
+async function markPublishedAndNext(){
+  if (!DATA.noteId) { showToast('缺少图文记录'); return; }
+  const btn = document.getElementById('doneBtn');
+  if (btn) { btn.disabled = true; btn.textContent = '正在记录…'; }
+  try {
+    const resp = await fetch('/p/' + encodeURIComponent(DATA.noteId) + '/published?platform=' + encodeURIComponent(DATA.platform || 'xhs'), {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ platform: DATA.platform || 'xhs' }),
+    });
+    const out = await resp.json().catch(() => ({}));
+    if (!resp.ok || !out.ok) throw new Error(out.error || '记录失败');
+    showToast(out.data && out.data.triggeredSync ? '已记录，已自动触发数据同步' : '已记录为已发布待认领');
+    if (btn) btn.textContent = '已记录 ✓';
+    setTimeout(() => { window.location.href = '/daily'; }, 650);
+  } catch (err) {
+    if (btn) { btn.disabled = false; btn.textContent = '我已发布，下一篇 →'; }
+    showToast('记录失败：' + (err && err.message ? err.message : '请重试'));
+  }
+}
 document.getElementById('goBtn').onclick = () => launchApp();
+document.getElementById('doneBtn').onclick = () => markPublishedAndNext();
 if (DATA.platform === 'xhs' && isSystemSafari() && !sessionStorage.getItem('eap_xhs_auto:' + location.pathname)) {
   sessionStorage.setItem('eap_xhs_auto:' + location.pathname, '1');
   window.addEventListener('DOMContentLoaded', () => { setTimeout(() => launchApp(), 150); }, { once: true });
@@ -406,8 +431,10 @@ if (DATA.platform === 'xhs' && isSystemSafari() && !sessionStorage.getItem('eap_
 </html>`;
 }
 
-export async function ensureMobilePublishServer(store) {
+export async function ensureMobilePublishServer(store, { service = undefined, runner = undefined } = {}) {
   boundStore = store;
+  if (service !== undefined) boundService = service;
+  if (runner !== undefined) boundRunner = runner;
   if (lanServer && lanPort > 0) {
     return { lanIp: getLanIpv4(), port: lanPort };
   }
@@ -437,6 +464,58 @@ export async function ensureMobilePublishServer(store) {
           'Access-Control-Allow-Origin': '*',
         });
         fs.createReadStream(fp).pipe(res);
+        return;
+      }
+
+      // 手机端发布完成回执：标记待认领并自动触发一次小红书增量取数
+      const pubDoneMatch = urlObj.pathname.match(/^\/p\/([^/]+)\/published$/);
+      if (req.method === 'POST' && pubDoneMatch) {
+        const nid = decodeURIComponent(pubDoneMatch[1]);
+        const platform = urlObj.searchParams.get('platform') === 'douyin' ? 'douyin' : 'xhs';
+        let marked = false;
+        if (boundStore) {
+          const now = new Date().toISOString();
+          boundStore.mutate((st) => {
+            const note = (st.graphicNotes || []).find((n) => n && n.id === nid);
+            if (!note) return;
+            marked = true;
+            note.mobilePublishedAt = now;
+            note.mobilePublishedPlatform = platform;
+            note.updatedAt = now;
+            for (const q of (st.queue || [])) {
+              if (q && (q.noteId === nid || q.refId === nid) && q.publishStatus !== 'published') {
+                q.publishStatus = 'pending_claim';
+                q.platform = platform;
+                q.mobilePublishedAt = now;
+                q.updatedAt = now;
+              }
+            }
+          });
+        }
+        let triggeredSync = false;
+        if (marked && platform === 'xhs' && boundService && boundRunner) {
+          try {
+            const stNow = boundStore.read();
+            const activeXhsSync = (stNow.tasks || []).find((t) => t && t.command === 'fetch_metrics'
+              && ['pending', 'running', 'waiting_auth'].includes(t.status)
+              && String(t.contextRefs?.platform || '').toLowerCase() === 'xhs');
+            if (!activeXhsSync && typeof boundService.dispatchTask === 'function') {
+              const syncTask = boundService.dispatchTask({
+                command: 'fetch_metrics',
+                prompt: '手机端已发布回执自动增量取数',
+                contextRefs: { contentType: 'note', platform: 'xhs' },
+              });
+              if (syncTask && syncTask.taskId && typeof boundRunner.startTaskAsync === 'function') {
+                boundRunner.startTaskAsync(syncTask.taskId);
+                triggeredSync = true;
+              }
+            }
+          } catch {}
+        }
+        res.writeHead(marked ? 200 : 404, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' });
+        res.end(JSON.stringify(marked
+          ? { ok: true, data: { noteId: nid, platform, triggeredSync } }
+          : { ok: false, error: '未找到对应图文记录' }));
         return;
       }
 
@@ -494,8 +573,8 @@ export async function ensureMobilePublishServer(store) {
   return { lanIp: getLanIpv4(), port: lanPort };
 }
 
-export async function buildNotePublishQrPayload(store, note) {
-  const { lanIp, port } = await ensureMobilePublishServer(store);
+export async function buildNotePublishQrPayload(store, note, deps = {}) {
+  const { lanIp, port } = await ensureMobilePublishServer(store, deps);
   const xhsUrl = `http://${lanIp}:${port}/p/${encodeURIComponent(note.id)}?platform=xhs`;
   const douyinUrl = `http://${lanIp}:${port}/p/${encodeURIComponent(note.id)}?platform=douyin`;
   const copy = buildNoteMobileCopy(note);
@@ -541,8 +620,8 @@ export function renderMobileDailyPackPage(notes = [], { baseOrigin = '' } = {}) 
         + `<div class="tags">${escHtml(copy.tagsLine || copy.body.slice(0, 40))}</div>`
         + `</div></div>`
         + `<div class="acts">`
-        + `<a class="btn xhs" href="${escHtml(xhsHref)}">发小红书</a>`
-        + `<a class="btn dy" href="${escHtml(dyHref)}">发抖音</a>`
+        + `<a class="btn xhs" href="${escHtml(xhsHref)}" onclick="rememberPlat('${escHtml(n.id)}','xhs')">发小红书</a>`
+        + `<a class="btn dy" href="${escHtml(dyHref)}" onclick="rememberPlat('${escHtml(n.id)}','douyin')">发抖音</a>`
         + `<button type="button" class="btn done" onclick="toggleDone('${escHtml(n.id)}',this)">标为已发</button>`
         + `</div></div>`;
     }).join('')
@@ -570,14 +649,31 @@ if(/MicroMessenger/i.test(navigator.userAgent||'')){var wt=document.getElementBy
 var KEY='rsi_daily_done_v1';
 function loadDone(){try{return JSON.parse(localStorage.getItem(KEY)||'{}')}catch(e){return{}}}
 function saveDone(m){try{localStorage.setItem(KEY,JSON.stringify(m))}catch(e){}}
+function rememberPlat(id,plat){try{var m=loadDone();m['plat:'+id]=plat||'xhs';saveDone(m);}catch(e){}}
 function applyDone(){var m=loadDone();document.querySelectorAll('.card').forEach(function(c){var id=c.getAttribute('data-nid');var b=c.querySelector('.btn.done');if(m[id]){c.classList.add('is-done');if(b)b.textContent='已发 ✓';}else{c.classList.remove('is-done');if(b)b.textContent='标为已发';}});}
-function toggleDone(id){var m=loadDone();if(m[id])delete m[id];else m[id]=1;saveDone(m);applyDone();}
+async function toggleDone(id,btn){
+  var m=loadDone();
+  if(m[id]){delete m[id];saveDone(m);applyDone();return;}
+  var plat=(m['plat:'+id]==='douyin')?'douyin':'xhs';
+  if(btn){btn.disabled=true;btn.textContent='记录中…';}
+  try{
+    var resp=await fetch('/p/'+encodeURIComponent(id)+'/published?platform='+plat,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({platform:plat})});
+    var out=await resp.json().catch(function(){return{};});
+    if(!resp.ok||!out.ok)throw new Error(out.error||'记录失败');
+    m[id]=1;saveDone(m);applyDone();
+    if(btn){btn.textContent='已发 ✓';}
+    if(out.data&&out.data.triggeredSync){var tip=document.querySelector('.tips');if(tip)tip.innerHTML='<b>已记录并自动触发数据增量同步。</b>继续下一篇即可，胜者与曝光将在同步后自动更新。';}
+  }catch(err){
+    if(btn){btn.disabled=false;btn.textContent='标为已发';}
+    alert('记录失败：'+(err&&err.message?err.message:'请重试'));
+  }
+}
 applyDone();
 </script></body></html>`;
 }
 
-export async function buildDailyPackQrPayload(store) {
-  const { lanIp, port } = await ensureMobilePublishServer(store);
+export async function buildDailyPackQrPayload(store, deps = {}) {
+  const { lanIp, port } = await ensureMobilePublishServer(store, deps);
   const st = store.read();
   const items = pickDailyPackNotes(st)
     .map((n) => ({

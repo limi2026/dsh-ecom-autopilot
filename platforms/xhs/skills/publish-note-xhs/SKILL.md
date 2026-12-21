@@ -24,7 +24,7 @@ description: 小红书千帆静态图文发布 SOP（挂车 / 非挂车自动降
 
 ## 2. 结果与失败码（脚本标准输出，自愈后按同样字段回写）
 
-- 成功：`ok: true`、`xhsNoteId`（URL `note_id`，缺失时脚本生成 `xhs_ark_*` 兜底）、`mountedOk`、`downgradedToOrganic`、`proofImage`。
+- 成功：`ok: true`、`xhsNoteId`（真实 `note_id`，须同时具备发布成功回执；缺失时返回 `PUBLISH_UNVERIFIED`，严禁占位兜底）、`mountedOk`、`downgradedToOrganic`、`proofImage`。
 - `WAITING_AUTH`（`stage: xhs_ark_login`）：千帆未登录，脚本已截二维码到 `authScreenshotPath`，等用户扫码后继续。
 - `SELECTOR_MISMATCH`：附带 `snapshot`，按页面实际 DOM 完成步骤并沉淀选择器。
 
@@ -35,7 +35,7 @@ update_publish_status({ items: [{ queueId, status: 'published', xhsNoteId, proof
 ```
 - `proofImage` 只传纯文件名（如 `proof_xhs_note_pub_xxx.png`），禁止绝对路径。
 - 若 `downgradedToOrganic === true`，图文 `noteType` 需同步改为 `organic`（runner 已自动改并落库，自愈接管时别忘了）。
-- 与服务端护栏保持一致：看后搜词 ≤ 3、话题无违禁词、图数 3~9 且不混入视频。
+- 与服务端护栏保持一致：话题无违禁词、图数 3~9 且不混入视频。
 
 ## 4. 选择器沉淀
 

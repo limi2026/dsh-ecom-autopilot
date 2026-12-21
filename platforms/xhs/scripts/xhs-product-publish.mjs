@@ -462,7 +462,75 @@ async function main() {
     return;
   }
 
-  // 8. Submit product listing
+  // 8. Install fetch/XHR publish-response sniffer before submit (capture real created product ID)
+  await page.evaluate(() => {
+    if (window.__eapXhsProdPubHooked) return;
+    window.__eapXhsProdPubHooked = true;
+    window.__eapXhsProdPub = { ids: [], toasts: [], reqs: [] };
+    const pickId = (j) => {
+      if (!j || typeof j !== 'object') return '';
+      const cands = [
+        j.product_id, j.productId, j.goods_id, j.goodsId, j.item_id, j.itemId, j.spu_id, j.spuId,
+        j.data && (j.data.product_id || j.data.productId || j.data.goods_id || j.data.goodsId || j.data.item_id || j.data.itemId || j.data.spu_id),
+        j.data && j.data.data && (j.data.data.product_id || j.data.data.productId || j.data.data.goods_id || j.data.data.goodsId || j.data.data.item_id),
+      ];
+      for (const c of cands) {
+        const s = String(c || '').trim();
+        if (s.length >= 8 && /^[a-zA-Z0-9_-]+$/.test(s)) return s;
+      }
+      return '';
+    };
+    const of = window.fetch;
+    window.fetch = async function patchedFetch(...args) {
+      const res = await of.apply(this, args);
+      try {
+        const arg = args[0];
+        const url = String((arg && arg.url) || arg || '');
+        if (/product|goods|item|create|publish|submit/i.test(url) && !/list|search|query|render|meta|config/i.test(url)) {
+          const clone = res.clone();
+          const j = await clone.json().catch(() => null);
+          const pid = pickId(j);
+          window.__eapXhsProdPub.reqs.push({ url: url.slice(0, 120), status: res.status, productId: pid, code: j && j.code });
+          if (pid) window.__eapXhsProdPub.ids.push(pid);
+        }
+      } catch {}
+      return res;
+    };
+    const oOpen = XMLHttpRequest.prototype.open;
+    const oSend = XMLHttpRequest.prototype.send;
+    XMLHttpRequest.prototype.open = function patchedOpen(method, url, ...rest) {
+      this.__eapUrl = String(url || '');
+      return oOpen.call(this, method, url, ...rest);
+    };
+    XMLHttpRequest.prototype.send = function patchedSend(...args) {
+      this.addEventListener('load', function onLoad() {
+        try {
+          const url = String(this.__eapUrl || '');
+          if (/product|goods|item|create|publish|submit/i.test(url) && !/list|search|query|render|meta|config/i.test(url)) {
+            let j = null;
+            try { j = JSON.parse(this.responseText || 'null'); } catch {}
+            const pid = pickId(j);
+            window.__eapXhsProdPub.reqs.push({ url: url.slice(0, 120), status: this.status, productId: pid, code: j && j.code });
+            if (pid) window.__eapXhsProdPub.ids.push(pid);
+          }
+        } catch {}
+      });
+      return oSend.apply(this, args);
+    };
+    try {
+      const mo = new MutationObserver(() => {
+        for (const el of Array.from(document.querySelectorAll('[class*="message"], [class*="toast"], [role="alert"]'))) {
+          const t = String(el.textContent || '').replace(/\s+/g, ' ').trim();
+          if (t && t.length <= 60 && /商品发布成功|发布成功|提交成功|发布失败|提交失败|请/.test(t) && !window.__eapXhsProdPub.toasts.includes(t)) {
+            window.__eapXhsProdPub.toasts.push(t);
+          }
+        }
+      });
+      mo.observe(document.body, { childList: true, subtree: true, characterData: true });
+    } catch {}
+  }).catch(() => {});
+
+  // 9. Submit product listing
   emitLog(3, '正在提交上架小红书店铺商品…');
   const submitRes = await page.evaluate(() => {
     const btns = Array.from(document.querySelectorAll('button, [role="button"]'));
@@ -489,28 +557,44 @@ async function main() {
     return;
   }
 
-  await sleep(3500);
-
-  // Check if Ark popped any validation error after clicking 「提交商品」
-  const postSubmitCheck = await page.evaluate(() => {
-    const url = String(location.href || '');
-    const txt = String(document.body?.innerText || '');
-    const errMatch = txt.match(/(?:提交失败|发布失败|请填写[^\n]{2,30}|不能为空|未填写[^\n]{2,20})/);
-    const okMatch = /提交成功|发布成功|商品创建成功|审核中/.test(txt) || !url.includes('/good/create');
-    return { url, ok: okMatch && !errMatch, errText: errMatch ? errMatch[0] : '' };
-  });
-
-  if (postSubmitCheck && !postSubmitCheck.ok && postSubmitCheck.errText) {
-    const snap = await safeSnapshot(page);
-    emitResult({
-      ok: false,
-      code: 'SELECTOR_MISMATCH',
-      stage: 'xhs_ark_product_submit_validation',
-      url: postSubmitCheck.url || ARK_CREATE_URL,
-      snapshot: snap,
-      reason: `提交商品触发千帆表单校验：${postSubmitCheck.errText}`,
+  // 10. REAL post-submit verification: must observe success receipt AND capture a real product ID
+  let successReceipt = '';
+  let productId = '';
+  let errText = '';
+  let finalUrl = '';
+  for (let attempt = 0; attempt < 15; attempt += 1) {
+    await sleep(1000);
+    const st = await page.evaluate(() => {
+      const url = String(location.href || '');
+      const txt = String(document.body?.innerText || '');
+      const sn = window.__eapXhsProdPub || { ids: [], toasts: [] };
+      const errMatch = txt.match(/(?:提交失败|发布失败|请填写[^\n]{2,30}|不能为空|未填写[^\n]{2,20}|商品名称和商品[^\n]{0,40}重名)/);
+      const errToast = (sn.toasts || []).find((t) => /提交失败|发布失败|不能为空|请填写|请选择|重名/.test(t));
+      const okToast = (sn.toasts || []).find((t) => /商品发布成功|发布成功|提交成功|已进入审核/.test(t));
+      const successUrl = /\/good\/success|good\/list|list\/auditing|app-item\/list/i.test(url);
+      const successText = /商品发布成功|商品创建成功|发布成功|提交成功|已进入审核/.test(txt);
+      const urlId = (url.match(/[?&](?:product_id|productId|goods_id|item_id|id)=([0-9a-f]{24}|\d{10,24})/i)
+        || url.match(/\/([0-9a-f]{24})(?:$|[/?#])/i)
+        || url.match(/(\d{12,24})/)
+        || [])[1] || '';
+      const bodyId = (txt.match(/商品\s*(?:ID|编号)[：:\s]*([0-9a-f]{24}|\d{10,24})/i) || [])[1] || '';
+      const apiId = (sn.ids || [])[0] || '';
+      return {
+        url,
+        errText: errToast || (errMatch ? errMatch[0] : ''),
+        successUrl,
+        successText,
+        okToast: okToast || '',
+        id: apiId || urlId || bodyId || '',
+      };
     });
-    return;
+    finalUrl = st.url || finalUrl;
+    if (st.errText && !errText) errText = st.errText;
+    if (st.id && !productId) productId = st.id;
+    if (!successReceipt && (st.successUrl || st.successText || st.okToast)) {
+      successReceipt = st.okToast || (st.successUrl ? 'success_url' : 'success_text');
+    }
+    if (errText || (successReceipt && productId)) break;
   }
 
   let proofImage = '';
@@ -521,13 +605,82 @@ async function main() {
     }
   } catch {}
 
-  const afterUrl = (postSubmitCheck && postSubmitCheck.url) || await page.url().catch(() => ARK_CREATE_URL);
-  const idMatch = String(afterUrl || '').match(/(\d{12,24})/);
+  if (errText) {
+    const snap = await safeSnapshot(page);
+    emitResult({
+      ok: false,
+      code: 'SELECTOR_MISMATCH',
+      stage: 'xhs_ark_product_submit_validation',
+      url: finalUrl || ARK_CREATE_URL,
+      snapshot: snap,
+      proofImage,
+      reason: `提交商品触发千帆表单校验：${errText}`,
+    });
+    return;
+  }
+
+  if (!successReceipt) {
+    const snap = await safeSnapshot(page);
+    emitResult({
+      ok: false,
+      code: 'PUBLISH_NOT_CONFIRMED',
+      stage: 'xhs_ark_product_verify',
+      platform: 'xhs',
+      url: finalUrl || ARK_CREATE_URL,
+      snapshot: snap,
+      proofImage,
+      reason: '点击提交后未检测到千帆上架成功回执（成功页/成功提示/审核中），已拒绝误报上架成功',
+    });
+    return;
+  }
+
+  // 发布接口/URL 未带真实商品 ID 时，从「审核中」列表按商品标题反查真实 24 位十六进制 ID
+  if (!productId) {
+    try {
+      await page.goto('https://ark.xiaohongshu.com/app-item/list/auditing', { timeout: 35000 });
+      await sleep(4000);
+      productId = await page.evaluate((t) => {
+        const key = String(t || '').slice(0, 8);
+        const hexRe = /\b([0-9a-f]{24})\b/i;
+        const rows = Array.from(document.querySelectorAll('tr, li, [class*="row"], [class*="item"], [class*="card"], a'));
+        for (const el of rows) {
+          const txt = String(el.innerText || el.textContent || '');
+          if (!key || !txt.includes(key)) continue;
+          const attr = [el.getAttribute('href'), el.getAttribute('data-id'), el.getAttribute('data-row-key'), el.getAttribute('data-key')].filter(Boolean).join(' ');
+          const m = attr.match(hexRe) || txt.match(hexRe);
+          if (m) return m[1];
+          const link = el.querySelector && el.querySelector('a[href*="id="], a[href*="/good/"]');
+          if (link) {
+            const hm = String(link.getAttribute('href') || '').match(hexRe);
+            if (hm) return hm[1];
+          }
+        }
+        return '';
+      }, title);
+    } catch {}
+  }
+
+  if (!productId) {
+    const snap = await safeSnapshot(page);
+    emitResult({
+      ok: false,
+      code: 'PUBLISH_UNVERIFIED',
+      stage: 'xhs_ark_product_verify',
+      platform: 'xhs',
+      url: await page.url().catch(() => finalUrl || ARK_CREATE_URL),
+      snapshot: snap,
+      proofImage,
+      reason: '已检测到发布成功回执，但未捕获到真实小红书商品 ID（URL/接口/审核中列表均未命中），已拒绝占位 ID 兜底',
+    });
+    return;
+  }
+
   emitResult({
     ok: true,
     stage: 'xhs_ark_product_published',
-    url: afterUrl,
-    xhsProductId: idMatch ? idMatch[1] : `xhs_prod_${Date.now().toString(36)}`,
+    platform: 'xhs',
+    url: finalUrl || (await page.url().catch(() => ARK_CREATE_URL)),
+    xhsProductId: productId,
     proofImage,
     videoUploaded,
     specImagesUploaded,

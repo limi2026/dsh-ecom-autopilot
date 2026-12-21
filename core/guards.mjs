@@ -1,7 +1,7 @@
 // 0-Token deterministic local hard guards (AGENTS.md §2.2 & §5, 后端.md §5.4).
 import fs from 'node:fs';
 import { isAllowedVideoFile, isVideoFile, todayDateString } from './models.mjs';
-import { evaluateWinnerChaseEligibility } from './gpm-loop.mjs';
+import { evaluateWinnerChaseEligibility, resolveMetricReach } from './gpm-loop.mjs';
 
 export class GuardError extends Error {
   constructor(code, message, details = {}) {
@@ -166,8 +166,9 @@ export function evaluateDelistEligibility({ profile, metric, cleanDays = 7, skip
   if (Number(metric.orders) > 0) {
     return { allowed: false, reason: `禁止下架历史出单商品（已出单 ${metric.orders} 单）` };
   }
-  if (Number(metric.exposure) > 0) {
-    return { allowed: false, reason: `禁止下架有曝光商品（当前曝光 ${metric.exposure}）` };
+  const cardReach = resolveMetricReach(metric);
+  if (cardReach.reach > 0) {
+    return { allowed: false, reason: `禁止下架有曝光商品（当前曝光 ${cardReach.reach}）` };
   }
   if (!skipCleanDays && Number(metric.daysZeroExposure) < Number(cleanDays)) {
     return {
@@ -360,18 +361,6 @@ export function checkNotePublishReadiness(note, profile, { requirePublishedProdu
       };
     }
   }
-  const afterSearchText = Array.isArray(note.afterSearchKeywords) ? note.afterSearchKeywords.join(' ') : String(note.afterSearchKeywords || '');
-  if (afterSearchText) {
-    const bannedSearch = checkBannedWords(afterSearchText, extraRedlines);
-    if (!bannedSearch.ok) {
-      return {
-        ok: false,
-        code: 'BANNED_WORD_BLOCKED',
-        reason: `看后搜词命中违禁/红线词：${bannedSearch.hits.join('、')}`,
-        hits: bannedSearch.hits,
-      };
-    }
-  }
   // 非挂车养号/拉互动图文：保留违禁词/图数/查重校验，豁免挂车商品已上架要求
   const isOrganic = String(note.noteType || '').toLowerCase() === 'organic';
   if (isOrganic) {
@@ -419,8 +408,9 @@ export function evaluateNoteCleanupEligibility({ note, metric, cleanDays = 7, sk
   if (Number(metric.orders) > 0) {
     return { allowed: false, reason: `禁止清理历史出单图文（已出单 ${metric.orders} 单）` };
   }
-  if (Number(metric.exposure) > 0) {
-    return { allowed: false, reason: `禁止清理有曝光图文（当前曝光 ${metric.exposure}）` };
+  const noteReach = resolveMetricReach(metric);
+  if (noteReach.reach > 0) {
+    return { allowed: false, reason: `禁止清理有曝光图文（当前曝光 ${noteReach.reach}）` };
   }
   if (!skipCleanDays && Number(metric.daysZeroExposure) < Number(cleanDays)) {
     return {
@@ -546,7 +536,8 @@ export function assertWinnerChaseAllowed(params = {}) {
 export function evaluateVideoCleanupEligibility({ video, metric, cleanDays = 7, skipCleanDays = false }) {
   if (!metric) return { allowed: false, reason: '未找到对应的视频赛马记录' };
   if (Number(metric.orders) > 0) return { allowed: false, reason: `禁止清理历史出单视频（已出单 ${metric.orders} 单）` };
-  if (Number(metric.exposure) > 0) return { allowed: false, reason: `禁止清理有播放曝光视频（当前播放 ${metric.exposure}）` };
+  const videoReach = resolveMetricReach(metric);
+  if (videoReach.reach > 0) return { allowed: false, reason: `禁止清理有播放曝光视频（当前播放 ${videoReach.reach}）` };
   if (!skipCleanDays && Number(metric.daysZeroExposure) < Number(cleanDays)) {
     return { allowed: false, reason: `连续零曝光天数未达标（当前 ${metric.daysZeroExposure} 天 < 阈值 ${cleanDays} 天）` };
   }
@@ -623,7 +614,7 @@ export function checkTitleTemplateDup(title = '', recentTitles = []) {
 function inferCandidateContentType(item) {
   if (!item || typeof item !== 'object') return 'card';
   if (item.contentType === 'video' || item.videoId || item.douyinVideoId) return 'video';
-  if (item.contentType === 'note' || item.noteId || item.douyinNoteId) return 'note';
+  if (item.contentType === 'note' || item.noteId || item.douyinNoteId || item.xhsNoteId) return 'note';
   return 'card';
 }
 

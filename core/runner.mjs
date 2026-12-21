@@ -1,7 +1,7 @@
 // Script-First, LLM-Fallback Task Runner for dsh-ecom-autopilot.
 // Runs deterministic ego-browser nodejs scripts (or optional Image API) with 0 Agent loops on the happy path;
 // pauses with waiting_auth on login/captcha (0 Token); escalates cleanly to needs_fallback on selector/layout changes.
-import { spawn } from 'node:child_process';
+import { spawn, execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -12,6 +12,7 @@ import {
   REDCROW_UNIFIED_SCRAPBOOK_STYLE,
   aiTagMediaAsset as aiTagMediaAssetWithLlm,
   inspectLiveCoverWithLlm,
+  evaluateCaseCoverWithLlm,
   extractCaseVisualSpec,
   buildAiLivePhotoPrompt,
   buildBackgroundRefPrompt,
@@ -42,14 +43,29 @@ import {
   resolveDistinctSceneVisual,
   resolveSellingPoints,
 } from './drafting.mjs';
-import { findScriptFile, resolve as resolvePlatformCapability } from './platforms/registry.mjs';
-import { sanitizeBannedWords } from './guards.mjs';
+import { findScriptFile, getPlatform, isPlatformEnabled, resolve as resolvePlatformCapability } from './platforms/registry.mjs';
+import { raceMetricPlatform } from './platforms/visibility.mjs';
+import { getAdapter } from './adapters/index.mjs';
+import {
+  assertDailyQuota,
+  assertFloorPrice,
+  assertNoSevenDayDuplicate,
+  ensureQuotaDate,
+  sanitizeBannedWords,
+} from './guards.mjs';
 import { buildComboKey, normalizeVariantAxis, resolveRaceComboMeta, variantAxisLabel } from './gpm-loop.mjs';
 import { normalizeAudienceTags, normalizeImageEditMode, normalizeNoteType, nowIso, resolveImageSetMedia } from './models.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const SCRIPTS_DIR = path.resolve(__dirname, '..', 'scripts');
 const DEFAULT_PLATFORM = 'douyin';
+const SYNTHETIC_PUBLISH_ID_RE = /^(?:dy_(?:note|vid)_|vid_dy_|note_dy_|xhs_ark_|xhs_prod_)/i;
+
+// 发布/上架成功必须以平台真实外部 ID 为准，严禁脚本占位符兜底后落库为已发布
+function isRealPublishedId(value) {
+  const id = String(value || '').trim();
+  return Boolean(id) && !SYNTHETIC_PUBLISH_ID_RE.test(id);
+}
 
 // 平台能力查表：平台包未声明该能力时回落默认平台，保持既有「非小红书即抖店」行为逐字段等价。
 function resolveExec({ platform, contentType, action }) {
@@ -81,6 +97,93 @@ function randomJitterMs(range = [15, 45]) {
   const min = Math.max(1, Number(range?.[0] ?? 15));
   const max = Math.max(min, Number(range?.[1] ?? 45));
   return Math.round((min + Math.random() * (max - min)) * 1000);
+}
+
+// 本地 0-Token 首图主色分析（视觉模型不可用时的降级）：sips 转小 BMP 后统计 HSV 色域占比
+function analyzeCaseCoverLocal(imagePath, sellingPoints = []) {
+  try {
+    if (!imagePath || !fs.existsSync(imagePath)) return { ok: false, skipped: true, source: 'local' };
+    const tmp = path.join(os.tmpdir(), `eap-cover-${process.pid}-${Date.now().toString(36)}.bmp`);
+    try {
+      execFileSync('sips', ['-Z', '96', '-s', 'format', 'bmp', imagePath, '--out', tmp], { stdio: 'ignore', timeout: 10000 });
+    } catch {
+      return { ok: false, skipped: true, source: 'local' };
+    }
+    if (!fs.existsSync(tmp)) return { ok: false, skipped: true, source: 'local' };
+    const b = fs.readFileSync(tmp);
+    try { fs.unlinkSync(tmp); } catch {}
+    if (b.length < 54 || b.toString('ascii', 0, 2) !== 'BM') return { ok: false, skipped: true, source: 'local' };
+    const off = b.readUInt32LE(10);
+    const w = Math.abs(b.readInt32LE(18));
+    const h = Math.abs(b.readInt32LE(22));
+    const bpp = b.readUInt16LE(28);
+    const comp = b.readUInt32LE(30);
+    if (!w || !h || comp !== 0 || (bpp !== 24 && bpp !== 32)) return { ok: false, skipped: true, source: 'local' };
+    const bytesPer = bpp / 8;
+    const rowBytes = Math.floor((bpp * w + 31) / 32) * 4;
+    const buckets = { wine: 0, pink: 0, purple: 0, blue: 0, green: 0, yellow: 0, neutral: 0, dark: 0 };
+    let total = 0;
+    for (let y = 0; y < h; y += 1) {
+      const ro = off + y * rowBytes;
+      for (let x = 0; x < w; x += 1) {
+        const i = ro + x * bytesPer;
+        if (i + 2 >= b.length) continue;
+        const B = b[i] / 255; const G = b[i + 1] / 255; const R = b[i + 2] / 255;
+        total += 1;
+        const mx = Math.max(R, G, B); const mn = Math.min(R, G, B); const d = mx - mn;
+        let hh = 0;
+        if (d > 0) {
+          if (mx === R) hh = ((G - B) / d) % 6;
+          else if (mx === G) hh = (B - R) / d + 2;
+          else hh = (R - G) / d + 4;
+          hh *= 60;
+          if (hh < 0) hh += 360;
+        }
+        const sat = mx > 0 ? d / mx : 0;
+        const val = mx;
+        if (val < 0.12) { buckets.dark += 1; continue; }
+        if (sat < 0.14) { buckets.neutral += 1; continue; }
+        if ((hh >= 335 || hh <= 14) && sat >= 0.28 && val <= 0.78) buckets.wine += 1;
+        else if (hh >= 285 && hh < 350 && (val > 0.78 || sat < 0.45)) buckets.pink += 1;
+        else if (hh >= 240 && hh < 300) buckets.purple += 1;
+        else if (hh >= 170 && hh < 250) buckets.blue += 1;
+        else if (hh >= 70 && hh < 170) buckets.green += 1;
+        else if (hh >= 25 && hh < 70) buckets.yellow += 1;
+        else buckets.neutral += 1;
+      }
+    }
+    const spText = Array.isArray(sellingPoints) ? sellingPoints.join(' ') : String(sellingPoints || '');
+    let family = 'wine';
+    if (/勃艮第|酒红|红/.test(spText)) family = 'wine';
+    else if (/透黑|黑色|黑/.test(spText)) family = 'dark';
+    else if (/透明|高透|清透|白/.test(spText)) family = 'neutral';
+    else if (/蓝/.test(spText)) family = 'blue';
+    else if (/绿/.test(spText)) family = 'green';
+    else if (/紫/.test(spText)) family = 'purple';
+    else if (/粉/.test(spText)) family = 'pink';
+    else if (/黄|橙/.test(spText)) family = 'yellow';
+    const target = buckets[family] || 0;
+    const conflicts = Object.keys(buckets)
+      .filter((k) => k !== family && !['neutral', 'dark', 'yellow'].includes(k))
+      .reduce((acc, k) => acc + buckets[k], 0);
+    const ratio = total > 0 ? target / total : 0;
+    const dominance = target / Math.max(1, target + conflicts);
+    const needRatio = family === 'wine' ? 0.06 : 0.12;
+    const colorMatch = Math.round(Math.max(0, Math.min(100, (dominance * 0.65 + Math.min(1, ratio / needRatio) * 0.35) * 100)));
+    return {
+      ok: true,
+      skipped: false,
+      source: 'local',
+      colorMatch,
+      clarity: 60,
+      styleScore: 60,
+      promoBadge: false,
+      hasOtherColor: conflicts > target,
+      reason: `本地主色 ${family}=${(ratio * 100).toFixed(1)}% 冲突色=${(total > 0 ? (conflicts / total) * 100 : 0).toFixed(1)}%`,
+    };
+  } catch {
+    return { ok: false, skipped: true, source: 'local' };
+  }
 }
 
 export function createTaskRunner({ store, service, selectorsStore, getDshCtx = () => null, egoExecutor = null, defaultTextRenderEngine = 'local' }) {
@@ -240,6 +343,202 @@ export function createTaskRunner({ store, service, selectorsStore, getDshCtx = (
       qrDetected: Boolean(res.qrDetected),
       capturedAt: nowIso(),
     };
+  }
+
+  function findRuntimeProfile(state, idOrCode) {
+    if (!idOrCode) return null;
+    return (state.baseProfiles || []).find((p) => p && (p.id === idOrCode || p.code === idOrCode)) || null;
+  }
+
+  function findRuntimeNote(state, id) {
+    if (!id) return null;
+    return (state.graphicNotes || []).find((n) => n && (n.id === id
+      || (n.douyinNoteId && n.douyinNoteId === id)
+      || (n.xhsNoteId && n.xhsNoteId === id))) || null;
+  }
+
+  function findRuntimeVideo(state, id) {
+    if (!id) return null;
+    return (state.shortVideos || []).find((v) => v && (v.id === id || (v.douyinVideoId && v.douyinVideoId === id))) || null;
+  }
+
+  function runtimeContentType(item) {
+    if (!item) return 'card';
+    if (item.contentType === 'video' || item.videoId || item.douyinVideoId) return 'video';
+    if (item.contentType === 'note' || item.noteId || item.douyinNoteId || item.xhsNoteId) return 'note';
+    return 'card';
+  }
+
+  function runtimeMainCardCodes(state) {
+    return new Set(
+      (state.baseProfiles || [])
+        .filter((p) => p && p.cardType === '主卡' && p.code)
+        .map((p) => String(p.code).trim()),
+    );
+  }
+
+  function runtimeQuotaCheck(state, command, priorCount = 0) {
+    const quotaSnap = { ...(state.quota || {}) };
+    ensureQuotaDate(quotaSnap);
+    if (priorCount > 0) {
+      if (command === 'delist_product') quotaSnap.delistedToday = Number(quotaSnap.delistedToday || 0) + priorCount;
+      if (command === 'publish_product') quotaSnap.publishedToday = Number(quotaSnap.publishedToday || 0) + priorCount;
+    }
+    assertDailyQuota({ command, count: 1, quota: quotaSnap });
+  }
+
+  // 执行期硬锁复检：堵住 dispatch 后改价、改标题、改赛马数据或经 resume/run 绕过派发校验
+  function assertPublishRuntimeGuards({ state, qItem, publishPlatform = 'douyin' }) {
+    const cType = runtimeContentType(qItem);
+    const profile = findRuntimeProfile(state, qItem.baseProfileId);
+    const note = cType === 'note' ? findRuntimeNote(state, qItem.noteId || qItem.douyinNoteId || qItem.xhsNoteId) : null;
+    const video = cType === 'video' ? findRuntimeVideo(state, qItem.videoId) : null;
+    const isOrganicNote = cType === 'note' && normalizeNoteType(note?.noteType || qItem.noteType, 'cart') === 'organic';
+    if (!profile && !isOrganicNote) {
+      throw new Error(`队列条目「${qItem.title || qItem.id}」关联的商品档案不存在，禁止继续发布`);
+    }
+    if (qItem.publishStatus === 'published') {
+      throw new Error(`队列条目「${qItem.title || qItem.id}」已处于已发布状态，禁止重复发布`);
+    }
+    // 发布前商品承接与素材预检：拦住已下架商品、底价异常、缺首图/视频文件，避免低质无承接内容占用额度
+    if (profile) {
+      if (profile.publishStatus === 'delisted') {
+        throw new Error(`队列条目「${qItem.title || qItem.id}」关联商品已下架，停止导流发布`);
+      }
+      if (!Number.isFinite(Number(profile.minPrice)) || Number(profile.minPrice) <= 0) {
+        throw new Error(`队列条目「${qItem.title || qItem.id}」商品底价配置异常（minPrice 必须大于 0），停止发布`);
+      }
+    }
+    if (cType === 'note') {
+      const firstImage = (Array.isArray(note?.images) && note.images.length > 0 ? note.images[0] : qItem.image) || '';
+      if (!firstImage) {
+        throw new Error(`队列条目「${qItem.title || qItem.id}」缺少首图，停止发布`);
+      }
+      if (!store.resolveMediaFile(firstImage)) {
+        throw new Error(`队列条目「${qItem.title || qItem.id}」首图文件不存在：${firstImage}`);
+      }
+      if (note?.hasLivePhoto && (!Array.isArray(note.liveMedia) || note.liveMedia.length === 0)) {
+        throw new Error(`队列条目「${qItem.title || qItem.id}」已标记实况图文但缺少实况媒体素材，停止发布`);
+      }
+    } else if (cType === 'video') {
+      if (!video || !video.videoFile) {
+        throw new Error(`队列条目「${qItem.title || qItem.id}」视频作品缺少视频文件，停止发布`);
+      }
+      if (!store.resolveVideoFile(video.videoFile)) {
+        throw new Error(`队列条目「${qItem.title || qItem.id}」视频文件不存在：${video.videoFile}`);
+      }
+    } else if (cType === 'card') {
+      const firstCardImage = qItem.image || (Array.isArray(profile?.mainImages) ? profile.mainImages[0] : '') || '';
+      if (!firstCardImage) {
+        throw new Error(`队列条目「${qItem.title || qItem.id}」商品卡缺少首图/主图，停止发布`);
+      }
+      if (!store.resolveMediaFile(firstCardImage)) {
+        throw new Error(`队列条目「${qItem.title || qItem.id}」商品卡首图文件不存在：${firstCardImage}`);
+      }
+    }
+    const pubPack = getPlatform(publishPlatform);
+    if (!pubPack) {
+      throw new Error(`未安装平台包：${publishPlatform}，禁止继续发布`);
+    }
+    if (!isPlatformEnabled(state, pubPack.id)) {
+      throw new Error(`${pubPack.label}平台包已停用，请先在 配置 → 规则 里启用`);
+    }
+    const pubCap = resolvePlatformCapability({ platform: pubPack.id, contentType: cType, action: 'publish' });
+    if (!pubCap) {
+      const label = cType === 'note' ? '图文' : (cType === 'video' ? '视频' : '商品卡');
+      throw new Error(`${pubPack.label}暂不支持发布${label}，已拒绝执行`);
+    }
+    const isXhsPub = pubPack.id === 'xhs';
+    const extraRedlines = Array.isArray(state.complianceRedlines) ? state.complianceRedlines : [];
+    getAdapter(cType).assertQueueItem({
+      queueItem: qItem,
+      profile,
+      note,
+      video,
+      requirePublishedProduct: !(cType === 'note' && isXhsPub),
+      requireMinImages: !(cType === 'note' && isXhsPub),
+      requireVideoFile: true,
+      resolveVideoFile: (f) => store.resolveVideoFile(f),
+      extraRedlines,
+    });
+    if (cType === 'card') {
+      assertFloorPrice({ price: qItem.price, minPrice: profile.minPrice, profileName: qItem.title });
+      if (Array.isArray(profile.specs) && profile.specs.length > 0) {
+        assertFloorPrice({ specs: profile.specs, minPrice: profile.minPrice, profileName: profile.shortTitle || qItem.title });
+      }
+    }
+    const effectiveTitle = cType === 'note'
+      ? String(note?.title || qItem.title || '')
+      : (cType === 'video' ? String(video?.title || qItem.title || '') : String(qItem.title || ''));
+    assertNoSevenDayDuplicate({
+      title: effectiveTitle,
+      contentType: cType,
+      queue: state.queue || [],
+      raceMetrics: state.raceMetrics || [],
+      excludeId: qItem.id,
+      excludeIds: [qItem.id, qItem.noteId, qItem.videoId, note?.id, video?.id].filter(Boolean),
+      publishedOnly: true,
+    });
+    runtimeQuotaCheck(state, 'publish_product');
+  }
+
+  // 可选的发布前视觉预检（宿主提供视觉模型时才调用，无 DSH 上下文时自动跳过）
+  async function runPublishVisualPreflight({ profile, note, video, cType }) {
+    const dshCtx = typeof getDshCtx === 'function' ? getDshCtx() : null;
+    if (!dshCtx) return { ok: true, skipped: true };
+    let coverName = '';
+    if (cType === 'note') {
+      if (!note?.hasLivePhoto) return { ok: true, skipped: true };
+      const liveList = Array.isArray(note.liveMedia) ? note.liveMedia : [];
+      const firstLive = liveList.find((m) => m && (m.image || m.video)) || null;
+      coverName = (firstLive && firstLive.image) || (Array.isArray(note.images) ? note.images[0] : '');
+    } else if (cType === 'video') {
+      coverName = video?.coverImage || '';
+    } else {
+      return { ok: true, skipped: true };
+    }
+    if (!coverName) return { ok: true, skipped: true };
+    const coverImagePath = store.resolveMediaFile(coverName);
+    if (!coverImagePath) return { ok: true, skipped: true };
+    const prodRef = (Array.isArray(profile?.mainImages) && profile.mainImages[0]) || '';
+    const productRefImagePath = prodRef ? (store.resolveMediaFile(prodRef) || '') : '';
+    const proseText = [
+      profile?.title,
+      profile?.shortTitle,
+      ...(Array.isArray(profile?.sellingPoints) ? profile.sellingPoints : []),
+      ...(Array.isArray(profile?.attributes) ? profile.attributes.map((a) => `${a?.name || ''}${a?.value || ''}`) : []),
+    ].filter(Boolean).join(' ');
+    const mc = (store.read().modelConfig || {});
+    const res = await inspectLiveCoverWithLlm({
+      dshCtx,
+      coverImagePath,
+      productRefImagePath,
+      isMagSafe: /磁吸|MagSafe/i.test(proseText),
+      productTitle: profile?.title || profile?.shortTitle || '',
+      caseSpec: profile ? extractCaseVisualSpec(profile) : null,
+      modelKey: mc.tagModelKey || '',
+      thinkingLevel: mc.tagThinkingLevel || 'auto',
+    });
+    if (!res || res.skipped || res.passed) return { ok: true, skipped: Boolean(res?.skipped), qa: res };
+    const issues = (res.issues || []).join('、') || res.summary || '外观偏差';
+    return { ok: false, reason: `发布前视觉预检未通过：${issues}`, qa: res };
+  }
+
+  function assertCleanupRuntimeGuard({ state, metric, cleanDays, skipCleanDays, priorCount = 0 }) {
+    const cType = runtimeContentType(metric);
+    const profile = findRuntimeProfile(state, metric.baseProfileId);
+    const note = cType === 'note' ? findRuntimeNote(state, metric.noteId || metric.douyinNoteId) : null;
+    const video = cType === 'video' ? findRuntimeVideo(state, metric.videoId || metric.douyinVideoId) : null;
+    getAdapter(cType).assertCleanup({
+      profile,
+      note,
+      video,
+      metric,
+      cleanDays,
+      skipCleanDays,
+      mainCardCodes: runtimeMainCardCodes(state),
+    });
+    runtimeQuotaCheck(state, 'delist_product', priorCount);
   }
 
   async function runEgoScript(scriptFilename, config, onLog, onItem = null) {
@@ -1707,7 +2006,6 @@ export function createTaskRunner({ store, service, selectorsStore, getDshCtx = (
         hashtags: Array.isArray(refs.customHashtags) && refs.customHashtags.filter(Boolean).length > 0
           ? refs.customHashtags.filter(Boolean).slice(0, 12)
           : (Array.isArray(repBaseSrc.hashtags) ? repBaseSrc.hashtags.filter(Boolean).slice(0, 12) : []),
-        afterSearchKeywords: [],
         styleTheme: '实拍复刻',
         backgroundScene: '',
         targetAudience: '',
@@ -1821,7 +2119,7 @@ export function createTaskRunner({ store, service, selectorsStore, getDshCtx = (
       const angleLabel = CONTENT_ANGLE_META[plan.contentAngle]?.label || plan.contentAngle || '';
       appendLog(
         task.taskId,
-        `图文策划完成（${plan.engine}，耗时 ${plan.elapsedMs}ms${angleLabel ? ` · 母题「${angleLabel}」` : ''}${plan.noteType === 'organic' ? ' · 非挂车互动' : ''}）：标题「${plan.title}」 · 话题 ${plan.hashtags.map((h) => `#${h}`).join(' ')}${(plan.afterSearchKeywords || []).length ? ` · 看后搜 ${(plan.afterSearchKeywords || []).join(' / ')}` : ''}`,
+        `图文策划完成（${plan.engine}，耗时 ${plan.elapsedMs}ms${angleLabel ? ` · 母题「${angleLabel}」` : ''}${plan.noteType === 'organic' ? ' · 非挂车互动' : ''}）：标题「${plan.title}」 · 话题 ${plan.hashtags.map((h) => `#${h}`).join(' ')}`,
         1,
       );
     }
@@ -2783,16 +3081,12 @@ export function createTaskRunner({ store, service, selectorsStore, getDshCtx = (
         douyinProductId: plan.noteType === 'organic' ? '' : (profile.douyinProductId || (profile.publishStatus === 'published' ? profile.code : '')),
         noteType: plan.noteType || noteType,
         contentAngle: plan.contentAngle || '',
-        afterSearchKeywords: Array.isArray(refs.customAfterSearch) && refs.customAfterSearch.filter(Boolean).length > 0
-          ? refs.customAfterSearch.filter(Boolean).slice(0, 3)
-          : (Array.isArray(plan.afterSearchKeywords) ? plan.afterSearchKeywords : []),
         viralRefId: viralRef?.id || refs.viralRefId || sourceNote?.viralRefId || '',
         paradigm: plan.paradigm,
         imageMode,
         aspectRatio: '3:4',
         title: String(refs.customTitle || '').trim() || ((isLiveCaseReplicate || refs.preserveCaseCopy) && (sourceNote?.title || viralRef?.title) ? (sourceNote?.title || viralRef?.title) : plan.title),
         body: String(refs.customBody || '').trim() || ((isLiveCaseReplicate || refs.preserveCaseCopy) && (sourceNote?.body || viralRef?.body) ? (sourceNote?.body || viralRef?.body) : plan.body),
-        pinnedComment: String(refs.customPinnedComment || selectedVariant?.graphicNote?.pinnedComment || '').trim(),
         funnelTier: String(refs.funnelTier || selectedScene?.funnelTier || '').trim(),
         hashtags: Array.isArray(refs.customHashtags) && refs.customHashtags.filter(Boolean).length > 0
           ? refs.customHashtags.filter(Boolean).slice(0, 12)
@@ -3434,7 +3728,6 @@ export function createTaskRunner({ store, service, selectorsStore, getDshCtx = (
         aspectRatio: '9:16',
         title: String(refs.customTitle || '').trim() || plan.title,
         body: String(refs.customBody || '').trim() || plan.body,
-        pinnedComment: String(refs.customPinnedComment || selectedVariant?.shortVideo?.pinnedComment || '').trim(),
         funnelTier: String(refs.funnelTier || selectedScene?.funnelTier || '').trim(),
         hashtags: Array.isArray(refs.customHashtags) && refs.customHashtags.filter(Boolean).length > 0
           ? refs.customHashtags.filter(Boolean).slice(0, 12)
@@ -4285,10 +4578,44 @@ export function createTaskRunner({ store, service, selectorsStore, getDshCtx = (
     appendLog(task.taskId, `准备在抖店后台重新上架 ${targets.length} 条已下架商品卡`, 0);
     for (let i = 0; i < targets.length; i += 1) {
       const m = targets[i];
-      appendLog(task.taskId, `[${i + 1}/${targets.length}] 正在上架「${m.title}」(${m.douyinProductId})`, 1);
+      const curState = store.read();
+      const curMetric = (curState.raceMetrics || []).find((r) => r.id === m.id);
+      if (!curMetric || !curMetric.douyinProductId) {
+        const msg = `重新上架前复核失败：赛马记录或真实商品 ID 不存在（${m.id}）`;
+        updateTaskState(task.taskId, { status: 'failed', runnerMode: 'script', error: msg, elapsedMs: Date.now() - started });
+        appendLog(task.taskId, msg, 2);
+        return;
+      }
+      try {
+        const curProfile = findRuntimeProfile(curState, curMetric.baseProfileId);
+        if (curProfile) {
+          assertFloorPrice({ price: curMetric.price, minPrice: curProfile.minPrice, profileName: curMetric.title });
+        }
+        runtimeQuotaCheck(curState, 'publish_product');
+      } catch (err) {
+        const msg = String(err && err.message ? err.message : err);
+        updateTaskState(task.taskId, { status: 'failed', runnerMode: 'script', error: msg, elapsedMs: Date.now() - started });
+        appendLog(task.taskId, `执行期硬锁拦截重新上架「${curMetric.title || curMetric.id}」：${msg}`, 2);
+        return;
+      }
+      const relistPlatform = raceMetricPlatform(curMetric, curState);
+      const relistExec = resolvePlatformCapability({ platform: relistPlatform, contentType: 'card', action: 'relist' });
+      const relistPack = getPlatform(relistPlatform);
+      if (!relistExec) {
+        const msg = `${relistPack ? relistPack.label : relistPlatform}暂不支持重新上架商品卡，已拒绝执行`;
+        updateTaskState(task.taskId, { status: 'failed', runnerMode: 'script', error: msg, elapsedMs: Date.now() - started });
+        appendLog(task.taskId, msg, 2);
+        return;
+      }
+      if (relistPack && !isPlatformEnabled(curState, relistPlatform)) {
+        const msg = `${relistPack.label}平台包已停用，请先在 配置 → 规则 里启用`;
+        updateTaskState(task.taskId, { status: 'failed', runnerMode: 'script', error: msg, elapsedMs: Date.now() - started });
+        appendLog(task.taskId, msg, 2);
+        return;
+      }
+      appendLog(task.taskId, `[${i + 1}/${targets.length}] 正在上架「${curMetric.title}」(${curMetric.douyinProductId})`, 1);
       const authShot = makeAuthScreenshotTarget(task.taskId);
       const proofShot = makeProofScreenshotTarget(task.taskId, 'relist');
-      const relistExec = resolveExec({ platform: DEFAULT_PLATFORM, contentType: 'card', action: 'relist' });
       const res = await runEgoScript(relistExec.script, {
         taskSpaceName: selectors.taskSpaceName || 'ecom-autopilot',
         selectors: selectors[relistExec.selectors] || {},
@@ -4328,10 +4655,17 @@ export function createTaskRunner({ store, service, selectorsStore, getDshCtx = (
         return;
       }
 
+      if (res.verified !== true || String(res.douyinProductId || '') !== String(curMetric.douyinProductId)) {
+        const msg = '重新上架脚本未完成真实状态核验（缺少 verified 回执或商品 ID 不一致），已拒绝标记为已上架';
+        updateTaskState(task.taskId, { status: 'failed', runnerMode: 'script', error: msg, elapsedMs: Date.now() - started });
+        appendLog(task.taskId, msg, 2);
+        return;
+      }
+
       service.markRelisted({
         taskId: task.taskId,
-        raceId: m.id,
-        douyinProductId: m.douyinProductId,
+        raceId: curMetric.id,
+        douyinProductId: curMetric.douyinProductId,
         proofImage: res.proofImage || '',
         statusText: res.statusText || '售卖中',
       });
@@ -4359,16 +4693,65 @@ export function createTaskRunner({ store, service, selectorsStore, getDshCtx = (
       const qItem = state.queue.find((q) => q.id === qid);
       if (!qItem) continue;
       const profile = state.baseProfiles.find((p) => p.id === qItem.baseProfileId);
-      const cType = qItem.contentType === 'video' || qItem.videoId
-        ? 'video'
-        : (qItem.contentType === 'note' || qItem.noteId ? 'note' : 'card');
+      const cType = runtimeContentType(qItem);
+      const publishPlatform = String(task.contextRefs?.publishPlatform || 'douyin').toLowerCase();
+
+      if (qItem.publishStatus === 'published') {
+        appendLog(task.taskId, `队列条目「${qItem.title || qid}」已是已发布状态，跳过重复发布`, 2);
+        store.mutate((cur) => {
+          const tk = (cur.tasks || []).find((t) => t.taskId === task.taskId);
+          if (tk) {
+            tk.checkpoints = { ...(tk.checkpoints || {}), [qid]: 'published' };
+            tk.updatedAt = nowIso();
+          }
+        });
+        continue;
+      }
+
+      const publishCap = resolvePlatformCapability({ platform: getPlatform(publishPlatform)?.id || publishPlatform, contentType: cType, action: 'publish' });
+      if (!publishCap) {
+        const packForLabel = getPlatform(publishPlatform);
+        const msg = `${packForLabel ? packForLabel.label : publishPlatform}暂不支持发布${cType === 'note' ? '图文' : (cType === 'video' ? '视频' : '商品卡')}，已拒绝执行`;
+        service.updatePublishStatus({ taskId: task.taskId, items: [{ queueId: qid, status: 'failed', error: msg }] });
+        updateTaskState(task.taskId, { status: 'failed', runnerMode: 'script', error: msg, elapsedMs: Date.now() - started });
+        appendLog(task.taskId, `执行期平台能力拦截「${qItem.title}」：${msg}`, 2);
+        return;
+      }
+
+      try {
+        assertPublishRuntimeGuards({ state, qItem, publishPlatform });
+      } catch (err) {
+        const msg = String(err && err.message ? err.message : err);
+        service.updatePublishStatus({
+          taskId: task.taskId,
+          items: [{ queueId: qid, status: 'failed', error: msg }],
+        });
+        updateTaskState(task.taskId, {
+          status: 'failed',
+          runnerMode: 'script',
+          error: msg,
+          elapsedMs: Date.now() - started,
+        });
+        appendLog(task.taskId, `执行期硬锁拦截「${qItem.title}」：${msg}`, 2);
+        return;
+      }
 
       if (cType === 'video') {
-        const videoPubExec = resolveExec({ platform: DEFAULT_PLATFORM, contentType: 'video', action: 'publish' });
+        const videoPubExec = resolvePlatformCapability({ platform: getPlatform(publishPlatform)?.id || publishPlatform, contentType: 'video', action: 'publish' });
         const video = (state.shortVideos || []).find((v) => v.id === qItem.videoId);
         const mountProductId = String(video?.douyinProductId || qItem.douyinProductId || profile?.douyinProductId || '').trim();
         const videoPath = store.resolveVideoFile(video?.videoFile || '');
         const coverPath = store.resolveMediaFile(video?.coverImage || qItem.image || '');
+        const visualPre = await runPublishVisualPreflight({ profile, note: null, video, cType: 'video' });
+        if (!visualPre.ok) {
+          service.updatePublishStatus({
+            taskId: task.taskId,
+            items: [{ queueId: qid, status: 'failed', error: visualPre.reason }],
+          });
+          updateTaskState(task.taskId, { status: 'failed', runnerMode: 'script', error: visualPre.reason, elapsedMs: Date.now() - started });
+          appendLog(task.taskId, `发布前视觉预检拦截「${qItem.title}」：${visualPre.reason}`, 2);
+          return;
+        }
         service.updatePublishStatus({ taskId: task.taskId, items: [{ queueId: qid, status: 'publishing' }] });
         appendLog(task.taskId, `[${i + 1}/${pendingIds.length}] 正在发布带货视频「${qItem.title}」（挂载商品 ${mountProductId}）`, 1);
 
@@ -4406,6 +4789,10 @@ export function createTaskRunner({ store, service, selectorsStore, getDshCtx = (
             appendLog(task.taskId, `已暂停（0 Token 断点保留）：${res.reason}`, 2);
             return;
           }
+          service.updatePublishStatus({
+            taskId: task.taskId,
+            items: [{ queueId: qid, status: 'failed', error: res.reason, proofImage: res.proofImage || '' }],
+          });
           updateTaskState(task.taskId, {
             status: 'needs_fallback',
             runnerMode: 'agent_fallback',
@@ -4434,17 +4821,28 @@ export function createTaskRunner({ store, service, selectorsStore, getDshCtx = (
           return;
         }
 
+        const publishedVideoId = isRealPublishedId(res.douyinVideoId) ? String(res.douyinVideoId).trim() : '';
+        if (!publishedVideoId) {
+          const msg = '视频发布脚本未返回真实抖店视频 ID，已拒绝标记为已发布';
+          service.updatePublishStatus({
+            taskId: task.taskId,
+            items: [{ queueId: qid, status: 'failed', error: msg, proofImage: res.proofImage || '' }],
+          });
+          updateTaskState(task.taskId, { status: 'failed', runnerMode: 'script', error: msg, elapsedMs: Date.now() - started });
+          appendLog(task.taskId, `发布结果核验失败「${qItem.title}」：${msg}`, 2);
+          return;
+        }
         service.updatePublishStatus({
           taskId: task.taskId,
           items: [{
             queueId: qid,
             status: 'published',
             douyinProductId: mountProductId,
-            douyinVideoId: res.douyinVideoId || `vid_dy_${Date.now().toString(36)}`,
+            douyinVideoId: publishedVideoId,
             proofImage: res.proofImage || '',
           }],
         });
-        appendLog(task.taskId, `已发布带货视频「${qItem.title}」${res.douyinVideoId ? `（视频ID: ${res.douyinVideoId}）` : ''}${res.proofImage ? ' · 已保存网页凭证' : ''}`, 3);
+        appendLog(task.taskId, `已发布带货视频「${qItem.title}」（视频ID: ${publishedVideoId}）${res.proofImage ? ' · 已保存网页凭证' : ''}`, 3);
         if (i < pendingIds.length - 1 && !egoExecutor) {
           const waitMs = randomJitterMs(task.jitterSec || [15, 45]);
           appendLog(task.taskId, `防风控随机节律等待 ${Math.round(waitMs / 1000)} 秒后发布下一条…`, 2);
@@ -4454,24 +4852,32 @@ export function createTaskRunner({ store, service, selectorsStore, getDshCtx = (
       }
 
       if (cType === 'note') {
-        const publishPlatform = String(task.contextRefs?.publishPlatform || 'douyin').toLowerCase();
         const notePubExec = resolveExec({ platform: publishPlatform, contentType: 'note', action: 'publish' });
         const isXhsPub = publishPlatform === 'xhs';
-        const note = (state.graphicNotes || []).find((n) => n.id === qItem.noteId);
+        const note = (state.graphicNotes || []).find((n) => n.id === (qItem.noteId || qItem.douyinNoteId || qItem.xhsNoteId));
         const noteType = normalizeNoteType(note?.noteType || qItem.noteType, 'cart');
         const mountProductId = (noteType === 'organic' || isXhsPub)
           ? ''
           : String(note?.douyinProductId || qItem.douyinProductId || profile?.douyinProductId || '').trim();
-        const afterSearchKeywords = Array.isArray(note?.afterSearchKeywords) ? note.afterSearchKeywords.slice(0, 3) : [];
         const noteImagePaths = ((note && Array.isArray(note.images) && note.images.length > 0 ? note.images : [qItem.image]).filter(Boolean))
           .map((f) => store.resolveMediaFile(f))
           .filter(Boolean);
+        const visualPre = await runPublishVisualPreflight({ profile, note, video: null, cType: 'note' });
+        if (!visualPre.ok) {
+          service.updatePublishStatus({
+            taskId: task.taskId,
+            items: [{ queueId: qid, status: 'failed', error: visualPre.reason }],
+          });
+          updateTaskState(task.taskId, { status: 'failed', runnerMode: 'script', error: visualPre.reason, elapsedMs: Date.now() - started });
+          appendLog(task.taskId, `发布前视觉预检拦截「${qItem.title}」：${visualPre.reason}`, 2);
+          return;
+        }
         service.updatePublishStatus({ taskId: task.taskId, items: [{ queueId: qid, status: 'publishing' }] });
         appendLog(
           task.taskId,
           isXhsPub
             ? `[${i + 1}/${pendingIds.length}] 正在发布小红书静态图文「${qItem.title}」（${noteImagePaths.length} 图 · 千帆网页端）`
-            : `[${i + 1}/${pendingIds.length}] 正在发布${noteType === 'organic' ? '非挂车图文' : '带货图文'}「${qItem.title}」（${noteImagePaths.length} 图${noteType === 'organic' ? ' · 非挂车拉流' : ` · 挂载商品 ${mountProductId}`}${afterSearchKeywords.length ? ` · 看后搜 ${afterSearchKeywords.join('/')}` : ''}）`,
+            : `[${i + 1}/${pendingIds.length}] 正在发布${noteType === 'organic' ? '非挂车图文' : '带货图文'}「${qItem.title}」（${noteImagePaths.length} 图${noteType === 'organic' ? ' · 非挂车拉流' : ` · 挂载商品 ${mountProductId}`}）`,
           1,
         );
 
@@ -4496,7 +4902,6 @@ export function createTaskRunner({ store, service, selectorsStore, getDshCtx = (
           productShortTitle: profile?.shortTitle || '',
           body: note?.body || '',
           hashtags: Array.isArray(note?.hashtags) ? note.hashtags : [],
-          afterSearchKeywords,
           imagePaths: noteImagePaths,
           ...authShot,
           ...proofShot,
@@ -4556,9 +4961,18 @@ export function createTaskRunner({ store, service, selectorsStore, getDshCtx = (
           return;
         }
 
-        const publishedNoteId = isXhsPub
-          ? (res.xhsNoteId || res.douyinNoteId || `xhs_ark_${Date.now().toString(36)}`)
-          : (res.douyinNoteId || `note_dy_${Date.now().toString(36)}`);
+        const rawPublishedNoteId = isXhsPub ? (res.xhsNoteId || res.douyinNoteId || '') : (res.douyinNoteId || '');
+        const publishedNoteId = isRealPublishedId(rawPublishedNoteId) ? String(rawPublishedNoteId).trim() : '';
+        if (!publishedNoteId) {
+          const msg = `${isXhsPub ? '小红书图文' : '带货图文'}发布脚本未返回真实作品 ID，已拒绝标记为已发布`;
+          service.updatePublishStatus({
+            taskId: task.taskId,
+            items: [{ queueId: qid, status: 'failed', error: msg, proofImage: res.proofImage || '' }],
+          });
+          updateTaskState(task.taskId, { status: 'failed', runnerMode: 'script', error: msg, elapsedMs: Date.now() - started });
+          appendLog(task.taskId, `发布结果核验失败「${qItem.title}」：${msg}`, 2);
+          return;
+        }
         service.updatePublishStatus({
           taskId: task.taskId,
           items: [{
@@ -4695,6 +5109,10 @@ export function createTaskRunner({ store, service, selectorsStore, getDshCtx = (
           appendLog(task.taskId, `已暂停（0 Token 断点保留）：${res.reason}`, 2);
           return;
         }
+        service.updatePublishStatus({
+          taskId: task.taskId,
+          items: [{ queueId: qid, status: 'failed', error: res.reason, proofImage: res.proofImage || '' }],
+        });
         updateTaskState(task.taskId, {
           status: 'needs_fallback',
           runnerMode: 'agent_fallback',
@@ -4722,7 +5140,18 @@ export function createTaskRunner({ store, service, selectorsStore, getDshCtx = (
         return;
       }
 
-      const listedProdId = isXhsCardPub ? (res.xhsProductId || res.douyinProductId || '') : (res.douyinProductId || '');
+      const rawListedProdId = isXhsCardPub ? (res.xhsProductId || res.douyinProductId || '') : (res.douyinProductId || '');
+      const listedProdId = isRealPublishedId(rawListedProdId) ? String(rawListedProdId).trim() : '';
+      if (!listedProdId) {
+        const msg = `${isXhsCardPub ? '小红书店铺上架' : '抖店发布'}脚本未返回真实商品 ID，已拒绝标记为已发布`;
+        service.updatePublishStatus({
+          taskId: task.taskId,
+          items: [{ queueId: qid, status: 'failed', error: msg, proofImage: res.proofImage || '' }],
+        });
+        updateTaskState(task.taskId, { status: 'failed', runnerMode: 'script', error: msg, elapsedMs: Date.now() - started });
+        appendLog(task.taskId, `发布结果核验失败「${qItem.title}」：${msg}`, 2);
+        return;
+      }
       service.updatePublishStatus({
         taskId: task.taskId,
         items: [{
@@ -4732,7 +5161,7 @@ export function createTaskRunner({ store, service, selectorsStore, getDshCtx = (
           proofImage: res.proofImage || '',
         }],
       });
-      if (isXhsCardPub && profile?.id && listedProdId) {
+      if (isXhsCardPub && profile?.id) {
         store.mutate((cur) => {
           const hitP = (cur.baseProfiles || []).find((p) => p && p.id === profile.id);
           if (hitP) {
@@ -4741,7 +5170,7 @@ export function createTaskRunner({ store, service, selectorsStore, getDshCtx = (
           }
         });
       }
-      appendLog(task.taskId, `已上架${isXhsCardPub ? '至小红书店铺' : '至抖店'}「${qItem.title}」${listedProdId ? `（ID: ${listedProdId}）` : ''}${res.proofImage ? ' · 已生成网页凭证截图' : ''}`, 3);
+      appendLog(task.taskId, `已上架${isXhsCardPub ? '至小红书店铺' : '至抖店'}「${qItem.title}」（ID: ${listedProdId}）${res.proofImage ? ' · 已生成网页凭证截图' : ''}`, 3);
 
       // Random anti-risk jitter between batch items (15~45s, skipped if testing with custom executor)
       if (i < pendingIds.length - 1 && !egoExecutor) {
@@ -4751,7 +5180,13 @@ export function createTaskRunner({ store, service, selectorsStore, getDshCtx = (
       }
     }
 
-    updateTaskState(task.taskId, { elapsedMs: Date.now() - started });
+    const latestTask = service.getTask(task.taskId);
+    const latestCk = latestTask?.checkpoints || {};
+    if (latestTask && latestTask.status === 'running' && queueIds.length > 0 && queueIds.every((id) => latestCk[id] === 'published')) {
+      updateTaskState(task.taskId, { status: 'done', stepIndex: 3, error: '', elapsedMs: Date.now() - started });
+    } else {
+      updateTaskState(task.taskId, { elapsedMs: Date.now() - started });
+    }
     appendLog(task.taskId, `批量发布全部完成（耗时 ${((Date.now() - started) / 1000).toFixed(1)}s）`, 3);
   }
 
@@ -4941,14 +5376,16 @@ export function createTaskRunner({ store, service, selectorsStore, getDshCtx = (
               title: alreadyBound.title || rec.title || '未命名小红书笔记',
               image: (Array.isArray(alreadyBound.images) && alreadyBound.images[0]) || '001.jpg',
               exposure: Number(rec.exposure) || 0,
+              browse: Number(rec.browse) || 0,
               clicks: Number(rec.clicks) || 0,
               likes: Number(rec.likes) || 0,
               saves: Number(rec.saves) || 0,
               comments: Number(rec.comments) || 0,
+              shares: Number(rec.shares) || 0,
               orders: Number(rec.orders) || 0,
               gmv: Number(rec.gmv) || 0,
               daysOnline: 1,
-              daysZeroExposure: (Number(rec.exposure) || 0) > 0 ? 0 : 1,
+              daysZeroExposure: ((Number(rec.exposure) || 0) + (Number(rec.browse) || 0)) > 0 ? 0 : 1,
               status: (Number(rec.orders) || 0) > 0 ? '优胜加推' : '观察中',
               publishedAt: rec.publishedAt || nowIso,
             });
@@ -4989,12 +5426,15 @@ export function createTaskRunner({ store, service, selectorsStore, getDshCtx = (
             existingRace.douyinNoteId = existingRace.douyinNoteId || xid;
           }
           existingRace.exposure = Math.max(Number(existingRace.exposure) || 0, Number(rec.exposure) || 0);
+          existingRace.browse = Math.max(Number(existingRace.browse) || 0, Number(rec.browse) || 0);
           existingRace.clicks = Math.max(Number(existingRace.clicks) || 0, Number(rec.clicks) || 0);
           existingRace.likes = Math.max(Number(existingRace.likes) || 0, Number(rec.likes) || 0);
           existingRace.saves = Math.max(Number(existingRace.saves) || 0, Number(rec.saves) || 0);
           existingRace.comments = Math.max(Number(existingRace.comments) || 0, Number(rec.comments) || 0);
+          existingRace.shares = Math.max(Number(existingRace.shares) || 0, Number(rec.shares) || 0);
           existingRace.orders = Math.max(Number(existingRace.orders) || 0, Number(rec.orders) || 0);
           existingRace.gmv = Math.max(Number(existingRace.gmv) || 0, Number(rec.gmv) || 0);
+          if ((Number(rec.exposure) || 0) > 0 || (Number(rec.browse) || 0) > 0) existingRace.daysZeroExposure = 0;
         } else {
           raceList.unshift({
             id: `race_xhs_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 5)}`,
@@ -5007,14 +5447,16 @@ export function createTaskRunner({ store, service, selectorsStore, getDshCtx = (
             title: bestNote.title || rec.title || '未命名小红书笔记',
             image: (Array.isArray(bestNote.images) && bestNote.images[0]) || '001.jpg',
             exposure: Number(rec.exposure) || 0,
+            browse: Number(rec.browse) || 0,
             clicks: Number(rec.clicks) || 0,
             likes: Number(rec.likes) || 0,
             saves: Number(rec.saves) || 0,
             comments: Number(rec.comments) || 0,
+            shares: Number(rec.shares) || 0,
             orders: Number(rec.orders) || 0,
             gmv: Number(rec.gmv) || 0,
             daysOnline: 1,
-            daysZeroExposure: (Number(rec.exposure) || 0) > 0 ? 0 : 1,
+            daysZeroExposure: ((Number(rec.exposure) || 0) + (Number(rec.browse) || 0)) > 0 ? 0 : 1,
             status: (Number(rec.orders) || 0) > 0 ? '优胜加推' : '观察中',
             publishedAt: rec.publishedAt || nowIso,
           });
@@ -5073,13 +5515,16 @@ export function createTaskRunner({ store, service, selectorsStore, getDshCtx = (
       // 空结果语义（S10）：区分「账号确实没笔记」与「接口全挂」，后者不得静默 ok。
       const noteCountHint = String(xhsRes.noteCountHint || '');
       if (noteCountHint === 'api_failed') {
-        updateTaskState(task.taskId, { error: '小红书笔记数据接口全部未命中，本次未覆盖历史数据' });
-        appendLog(
-          task.taskId,
-          `⚠ 小红书笔记数据接口未命中：${(xhsRes.noteErrors || []).join('；') || '无可用返回'}（历史数据保持原样）`,
-          2,
-        );
-      } else if (noteCountHint === 'account_empty') {
+        const errMsg = `小红书笔记数据接口未命中：${(xhsRes.noteErrors || []).join('；') || '无可用返回'}，本次未覆盖历史数据`;
+        updateTaskState(task.taskId, {
+          status: 'failed',
+          error: errMsg,
+          elapsedMs: Date.now() - started,
+        });
+        appendLog(task.taskId, `⚠ ${errMsg}`, 2);
+        return;
+      }
+      if (noteCountHint === 'account_empty') {
         appendLog(task.taskId, '创作者后台确认：该账号暂未发布笔记（健康空结果，非接口故障）', 3);
       }
       const claimed = claimPublishedXhsNotes(xhsRecords);
@@ -5103,13 +5548,15 @@ export function createTaskRunner({ store, service, selectorsStore, getDshCtx = (
     }
     const liveCards = (filterType === 'note' || filterType === 'video')
       ? []
-      : state.raceMetrics.filter((r) => r.status !== '已下架' && r.contentType !== 'note' && r.contentType !== 'video');
-    const liveNotes = (filterType === 'card' || filterType === 'video')
+      : state.raceMetrics.filter((r) => r.status !== '已下架' && runtimeContentType(r) === 'card' && raceMetricPlatform(r, state) !== 'xhs');
+    const allLiveNotes = (filterType === 'card' || filterType === 'video')
       ? []
-      : state.raceMetrics.filter((r) => r.status !== '已下架' && r.contentType === 'note');
+      : state.raceMetrics.filter((r) => r.status !== '已下架' && runtimeContentType(r) === 'note');
+    const xhsLiveNotes = allLiveNotes.filter((r) => raceMetricPlatform(r, state) === 'xhs');
+    const liveNotes = allLiveNotes.filter((r) => raceMetricPlatform(r, state) !== 'xhs');
     const liveVideos = (filterType === 'card' || filterType === 'note')
       ? []
-      : state.raceMetrics.filter((r) => r.status !== '已下架' && r.contentType === 'video');
+      : state.raceMetrics.filter((r) => r.status !== '已下架' && runtimeContentType(r) === 'video');
 
     const mergedRecords = [];
     const partialFailures = [];
@@ -5153,7 +5600,7 @@ export function createTaskRunner({ store, service, selectorsStore, getDshCtx = (
       }
     }
 
-    if (liveNotes.length > 0 || filterType === 'note') {
+    if (liveNotes.length > 0 || (filterType === 'note' && xhsLiveNotes.length === 0)) {
       const targetNoteIds = liveNotes.map((r) => r.douyinNoteId).filter(Boolean);
       const targetTitles = liveNotes.map((r) => r.title).filter(Boolean);
       appendLog(task.taskId, `正在通过罗盘 XHR/Fetch JSON 同步 ${liveNotes.length} 条带货图文曝光/点击/出单数据`, 2);
@@ -5194,6 +5641,64 @@ export function createTaskRunner({ store, service, selectorsStore, getDshCtx = (
       } else {
         succeededCarriers += 1;
         for (const rec of (noteRes.records || [])) mergedRecords.push({ contentType: 'note', ...rec });
+      }
+    }
+
+    if (xhsLiveNotes.length > 0) {
+      const xhsSyncExec = resolvePlatformCapability({ platform: 'xhs', contentType: 'note', action: 'sync' });
+      if (xhsSyncExec) {
+        appendLog(task.taskId, `正在通过小红书创作者后台 + 千帆同步 ${xhsLiveNotes.length} 条小红书图文数据`, 2);
+        const authShot = makeAuthScreenshotTarget(task.taskId);
+        const xhsRes = await runEgoScript(xhsSyncExec.script, {
+          taskSpaceName: selectors.taskSpaceName || 'ecom-autopilot',
+          enableArkEnrich: true,
+          ...authShot,
+        }, (step, msg) => appendLog(task.taskId, msg, step));
+
+        if (!xhsRes.ok) {
+          if (xhsRes.code === 'WAITING_AUTH') {
+            if (mergedRecords.length > 0) {
+              service.syncRaceMetrics({ records: mergedRecords, errors: [] });
+              appendLog(task.taskId, `已先保底落库已同步的 ${mergedRecords.length} 条数据`, 2);
+            }
+            try {
+              service.syncRaceMetrics({ taskId: task.taskId, records: [], errors: [xhsRes.reason] });
+            } catch { /* expected circuit breaker */ }
+            updateTaskState(task.taskId, {
+              status: 'waiting_auth',
+              authPrompt: buildAuthPrompt(xhsRes, 'https://creator.xiaohongshu.com/login'),
+              elapsedMs: Date.now() - started,
+            });
+            appendLog(task.taskId, `小红书取数已熔断并暂停（历史数据完好）：${xhsRes.reason}`, 2);
+            return;
+          }
+          partialFailures.push({
+            label: '小红书图文',
+            site: xhsSyncExec.site,
+            skillName: xhsSyncExec.skill,
+            res: xhsRes,
+          });
+          appendLog(task.taskId, `小红书取数异常（${xhsRes.stage}：${xhsRes.reason}），继续同步其余载体…`, 2);
+        } else {
+          const xhsRecords = Array.isArray(xhsRes.records) ? xhsRes.records : [];
+          if (String(xhsRes.noteCountHint || '') === 'api_failed') {
+            const reason = `小红书笔记数据接口未命中：${(xhsRes.noteErrors || []).join('；') || '无可用返回'}`;
+            appendLog(task.taskId, `⚠ ${reason}（历史数据保持原样）`, 2);
+            partialFailures.push({
+              label: '小红书图文',
+              site: xhsSyncExec.site,
+              skillName: xhsSyncExec.skill,
+              res: { ...xhsRes, ok: false, code: 'METRICS_API_FAILED', stage: 'xhs_metrics_api_failed', reason },
+            });
+          } else {
+            const claimed = claimPublishedXhsNotes(xhsRecords);
+            if (claimed.claimedCount > 0) {
+              appendLog(task.taskId, `已自动认领 ${claimed.claimedCount} 篇手机端已发小红书笔记`, 2);
+            }
+            succeededCarriers += 1;
+            for (const rec of xhsRecords) mergedRecords.push({ contentType: 'note', platform: 'xhs', ...rec });
+          }
+        }
       }
     }
 
@@ -5282,18 +5787,65 @@ export function createTaskRunner({ store, service, selectorsStore, getDshCtx = (
     appendLog(
       task.taskId,
       manualSingle
-        ? `已通过防误删硬锁核验（非主品锚点 + 0曝光 + 0出单），准备单独下架 ${targets.length} 条商品卡`
-        : `已通过防误删硬锁核验，准备下架 ${targets.length} 条连续零曝光零出单衍生商品卡`,
+        ? `准备逐条复检防误删硬锁（非主品锚点 + 0曝光 + 0出单）后单独下架 ${targets.length} 条商品卡`
+        : `准备逐条复检防误删硬锁后下架 ${targets.length} 条连续零曝光零出单衍生作品`,
       0,
     );
     const succeededRecords = [];
 
     for (let i = 0; i < targets.length; i += 1) {
-      const m = targets[i];
+      const m0 = targets[i];
+      const curState = store.read();
+      const curMetric = (curState.raceMetrics || []).find((r) => r.id === m0.id);
+      if (!curMetric) {
+        if (succeededRecords.length > 0) service.syncRaceMetrics({ records: succeededRecords, errors: [], manualSingle });
+        const msg = `下架前复核失败：赛马记录不存在（${m0.id}）`;
+        updateTaskState(task.taskId, { status: 'failed', runnerMode: 'script', error: msg, elapsedMs: Date.now() - started });
+        appendLog(task.taskId, msg, 2);
+        return;
+      }
+      if (curMetric.status === '已下架') {
+        appendLog(task.taskId, `[${i + 1}/${targets.length}] 「${curMetric.title}」已是已下架状态，跳过重复执行`, 2);
+        continue;
+      }
+      const cleanDays = Number(curState.quota?.cleanDays || 7);
+      const skipCleanDays = manualSingle || Boolean(task.contextRefs?.manualSingle);
+      try {
+        assertCleanupRuntimeGuard({
+          state: curState,
+          metric: curMetric,
+          cleanDays,
+          skipCleanDays,
+          priorCount: succeededRecords.length,
+        });
+      } catch (err) {
+        if (succeededRecords.length > 0) service.syncRaceMetrics({ records: succeededRecords, errors: [], manualSingle });
+        const msg = String(err && err.message ? err.message : err);
+        updateTaskState(task.taskId, { status: 'failed', runnerMode: 'script', error: msg, elapsedMs: Date.now() - started });
+        appendLog(task.taskId, `执行期防误删硬锁拦截「${curMetric.title || curMetric.id}」：${msg}`, 2);
+        return;
+      }
+      const m = curMetric;
       const isVideo = m.contentType === 'video' || Boolean(m.videoId);
-      const isNote = !isVideo && (m.contentType === 'note' || Boolean(m.noteId));
+      const isNote = !isVideo && (m.contentType === 'note' || Boolean(m.noteId) || Boolean(m.xhsNoteId) || Boolean(m.douyinNoteId));
       const cType = isVideo ? 'video' : (isNote ? 'note' : 'card');
-      const cleanupExec = resolveExec({ platform: DEFAULT_PLATFORM, contentType: cType, action: 'cleanup' });
+      const cleanupPlatform = raceMetricPlatform(m, curState);
+      const cleanupExec = resolvePlatformCapability({ platform: cleanupPlatform, contentType: cType, action: 'cleanup' });
+      const cleanupPack = getPlatform(cleanupPlatform);
+      if (!cleanupExec) {
+        if (succeededRecords.length > 0) service.syncRaceMetrics({ records: succeededRecords, errors: [], manualSingle });
+        const msg = `${cleanupPack ? cleanupPack.label : cleanupPlatform}暂不支持自动清理${isNote ? '图文' : (isVideo ? '视频' : '商品卡')}，已拒绝执行`;
+        updateTaskState(task.taskId, { status: 'failed', runnerMode: 'script', error: msg, elapsedMs: Date.now() - started });
+        appendLog(task.taskId, msg, 2);
+        return;
+      }
+      if (cleanupPack && !isPlatformEnabled(curState, cleanupPlatform)) {
+        if (succeededRecords.length > 0) service.syncRaceMetrics({ records: succeededRecords, errors: [], manualSingle });
+        const msg = `${cleanupPack.label}平台包已停用，请先在 配置 → 规则 里启用`;
+        updateTaskState(task.taskId, { status: 'failed', runnerMode: 'script', error: msg, elapsedMs: Date.now() - started });
+        appendLog(task.taskId, msg, 2);
+        return;
+      }
       appendLog(
         task.taskId,
         isVideo
@@ -5930,8 +6482,6 @@ export function createTaskRunner({ store, service, selectorsStore, getDshCtx = (
     body = '',
     script = '',
     hashtags = [],
-    afterSearchKeywords = [],
-    pinnedComment = '',
     fabeSlides = [],
     slideCopies = [],
     slidePlan = [],
@@ -6005,7 +6555,6 @@ export function createTaskRunner({ store, service, selectorsStore, getDshCtx = (
       String(title || '').trim()
       || String(body || '').trim()
       || String(script || '').trim()
-      || String(pinnedComment || '').trim()
       || (Array.isArray(coverLines) && coverLines.length > 0)
       || (Array.isArray(fabeSlides) && fabeSlides.length > 0),
     );
@@ -6015,8 +6564,8 @@ export function createTaskRunner({ store, service, selectorsStore, getDshCtx = (
           id: `var_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
           name: '变体 A',
           productCard: { title: '', fabeSlides: [] },
-          graphicNote: { title: '', coverLines: [], body: '', hashtags: [], afterSearchKeywords: [], pinnedComment: '' },
-          shortVideo: { title: '', coverLines: [], script: '', body: '', hashtags: [], pinnedComment: '' },
+          graphicNote: { title: '', coverLines: [], body: '', hashtags: [] },
+          shortVideo: { title: '', coverLines: [], script: '', body: '', hashtags: [] },
         };
         scObj.variants.push(targetVar);
       }
@@ -6024,8 +6573,6 @@ export function createTaskRunner({ store, service, selectorsStore, getDshCtx = (
       const safeCarrier = carrier === 'video' ? 'video' : (carrier === 'card' ? 'card' : 'note');
       const cleanCover = Array.isArray(coverLines) ? coverLines.map((x) => String(x || '').trim()).filter(Boolean).slice(0, 2) : [];
       const cleanTags = Array.isArray(hashtags) ? hashtags.map((x) => String(x || '').replace(/^#+/, '').trim()).filter(Boolean).slice(0, 12) : [];
-      const cleanSearch = Array.isArray(afterSearchKeywords) ? afterSearchKeywords.map((x) => String(x || '').trim()).filter(Boolean).slice(0, 3) : [];
-      const cleanPinned = String(pinnedComment || '').trim().slice(0, 200);
       if (safeCarrier === 'card') {
         targetVar.productCard = targetVar.productCard || { title: '', fabeSlides: [] };
         if (title) targetVar.productCard.title = String(title).trim();
@@ -6039,17 +6586,16 @@ export function createTaskRunner({ store, service, selectorsStore, getDshCtx = (
         if (Array.isArray(slidePlan) && slidePlan.length > 0) targetVar.productCard.slidePlan = slidePlan;
         if (scenePreference) targetVar.productCard.scenePreference = scenePreference;
       } else if (safeCarrier === 'video') {
-        targetVar.shortVideo = targetVar.shortVideo || { title: '', coverLines: [], script: '', body: '', hashtags: [], pinnedComment: '' };
+        targetVar.shortVideo = targetVar.shortVideo || { title: '', coverLines: [], script: '', body: '', hashtags: [] };
         if (title) targetVar.shortVideo.title = String(title).trim();
         if (cleanCover.length > 0) targetVar.shortVideo.coverLines = cleanCover;
         if (script) { targetVar.shortVideo.script = String(script).trim(); targetVar.shortVideo.body = String(body || script).trim(); }
         else if (body) targetVar.shortVideo.body = String(body).trim();
         if (cleanTags.length > 0) targetVar.shortVideo.hashtags = cleanTags;
-        if (cleanPinned) targetVar.shortVideo.pinnedComment = cleanPinned;
         if (Array.isArray(slidePlan) && slidePlan.length > 0) targetVar.shortVideo.slidePlan = slidePlan;
         if (scenePreference) targetVar.shortVideo.scenePreference = scenePreference;
       } else {
-        targetVar.graphicNote = targetVar.graphicNote || { title: '', coverStyle: '', coverLines: [], body: '', hashtags: [], afterSearchKeywords: [], pinnedComment: '' };
+        targetVar.graphicNote = targetVar.graphicNote || { title: '', coverStyle: '', coverLines: [], body: '', hashtags: [] };
         if (title) targetVar.graphicNote.title = String(title).trim();
         if (coverStyle) targetVar.graphicNote.coverStyle = String(coverStyle).trim();
         if (String(coverStyle || '').trim() === 'clean') {
@@ -6063,8 +6609,6 @@ export function createTaskRunner({ store, service, selectorsStore, getDshCtx = (
         if (scenePreference) targetVar.graphicNote.scenePreference = scenePreference;
         if (body) targetVar.graphicNote.body = String(body).trim();
         if (cleanTags.length > 0) targetVar.graphicNote.hashtags = cleanTags;
-        if (cleanSearch.length > 0) targetVar.graphicNote.afterSearchKeywords = cleanSearch;
-        if (cleanPinned) targetVar.graphicNote.pinnedComment = cleanPinned;
       }
     }
 
@@ -6196,8 +6740,6 @@ export function createTaskRunner({ store, service, selectorsStore, getDshCtx = (
         body: tp.body || '',
         script: tp.script || '',
         hashtags: tp.hashtags || [],
-        afterSearchKeywords: tp.afterSearchKeywords || [],
-        pinnedComment: tp.pinnedComment || '',
         slideCopies: tp.slideCopies || [],
         slidePlan: tp.slidePlan || [],
         scenePreference: tp.scenePreference || null,
@@ -6320,8 +6862,6 @@ export function createTaskRunner({ store, service, selectorsStore, getDshCtx = (
       body: out.copy.body,
       script: out.copy.script,
       hashtags: out.copy.hashtags,
-      afterSearchKeywords: out.copy.afterSearchKeywords,
-      pinnedComment: out.copy.pinnedComment,
       fabeSlides: out.copy.fabeSlides,
       slideCopies: out.copy.slideCopies,
       slidePlan: out.copy.slidePlan,
@@ -6490,19 +7030,14 @@ export function createTaskRunner({ store, service, selectorsStore, getDshCtx = (
     });
   }
 
-  async function importViralCaseByUrl({ rawInput = '' } = {}) {
-    const raw = String(rawInput || '').trim();
-    const urlMatch = raw.match(/https?:\/\/[^\s"'<>]+/i);
-    const extractedUrl = urlMatch ? urlMatch[0].replace(/[),.;!?，。；！？、】》」]+$/, '') : '';
-    if (!extractedUrl || !/douyin\.com|iesdouyin\.com|xiaohongshu\.com|xhslink\.com/i.test(extractedUrl)) {
-      throw new Error('请粘贴有效的抖音或小红书图文分享口令/链接');
-    }
+  // 共享：打开链接抓取单个案例详情（图片 + 实况 mp4 下载到 uploadsDir），手工添加与巡检复用同一套
+  async function fetchViralCaseDetail({ rawInput = '', extractedUrl = '' } = {}) {
     store.ensureDirs();
     const selectors = selectorsStore.read();
     const authShotFile = `auth_case_${Date.now().toString(36)}.png`;
     const authShotPath = path.join(store.uploadsDir, authShotFile);
     const res = await runEgoScript('fetch-viral-case.mjs', {
-      rawInput: raw,
+      rawInput,
       url: extractedUrl,
       uploadsDir: store.uploadsDir,
       taskSpaceName: selectors.taskSpaceName || 'ecom-autopilot',
@@ -6513,14 +7048,14 @@ export function createTaskRunner({ store, service, selectorsStore, getDshCtx = (
     if (res && res.status === 'waiting_auth') {
       return {
         ok: false,
-        status: 'waiting_auth',
+        waitingAuth: true,
         platform: res.platform || (/douyin|iesdouyin/i.test(extractedUrl) ? 'douyin' : 'xiaohongshu'),
         message: res.authMessage || '未登录或登录超时，请在弹出的 Ego Lite 浏览器完成登录后重试',
         authScreenshot: res.authScreenshot || (fs.existsSync(authShotPath) ? authShotFile : ''),
       };
     }
     if (!res || !res.ok) {
-      throw new Error(res?.reason || '抓取案例失败，请确认链接有效并已在 Ego Lite 完成登录');
+      return { ok: false, waitingAuth: false, reason: res?.reason || '抓取案例失败，请确认链接有效并已在 Ego Lite 完成登录' };
     }
 
     const platform = res.platform || (/douyin|iesdouyin/i.test(extractedUrl) ? 'douyin' : 'xiaohongshu');
@@ -6537,8 +7072,6 @@ export function createTaskRunner({ store, service, selectorsStore, getDshCtx = (
       comments.length ? `评论热问：${comments.slice(0, 4).join(' / ')}` : '',
     ].filter(Boolean).join('\n');
 
-    const stateNow = store.read();
-    const existing = (stateNow.viralRefs || []).find((v) => v && v.sourceUrl && v.sourceUrl === sourceUrl);
     const payload = {
       contentType: 'note',
       platform,
@@ -6557,7 +7090,32 @@ export function createTaskRunner({ store, service, selectorsStore, getDshCtx = (
       sourceText,
       deconstructedPrompt: `复刻${platform === 'douyin' ? '抖音' : '小红书'}爆款图文「${title}」（${body ? `正文节奏：${body.slice(0, 40)}；` : ''}${hashtags.length ? `标签参考：${hashtags.slice(0, 6).map((h) => `#${h}`).join(' ')}` : '纯图高质感实拍'}），替换为本品真实卖点与 4 层 8~12 个精准标签`,
     };
+    return { ok: true, waitingAuth: false, payload };
+  }
 
+  async function importViralCaseByUrl({ rawInput = '' } = {}) {
+    const raw = String(rawInput || '').trim();
+    const urlMatch = raw.match(/https?:\/\/[^\s"'<>]+/i);
+    const extractedUrl = urlMatch ? urlMatch[0].replace(/[),.;!?，。；！？、】》」]+$/, '') : '';
+    if (!extractedUrl || !/douyin\.com|iesdouyin\.com|xiaohongshu\.com|xhslink\.com/i.test(extractedUrl)) {
+      throw new Error('请粘贴有效的抖音或小红书图文分享口令/链接');
+    }
+    const fetched = await fetchViralCaseDetail({ rawInput: raw, extractedUrl });
+    if (fetched.waitingAuth) {
+      return {
+        ok: false,
+        status: 'waiting_auth',
+        platform: fetched.platform,
+        message: fetched.message,
+        authScreenshot: fetched.authScreenshot,
+      };
+    }
+    if (!fetched.ok) {
+      throw new Error(fetched.reason || '抓取案例失败，请确认链接有效并已在 Ego Lite 完成登录');
+    }
+    const payload = fetched.payload;
+    const stateNow = store.read();
+    const existing = (stateNow.viralRefs || []).find((v) => v && v.sourceUrl && v.sourceUrl === payload.sourceUrl);
     const saved = existing
       ? service.updateViralRef(existing.id, payload)
       : service.createViralRef(payload);
@@ -7389,66 +7947,321 @@ export function createTaskRunner({ store, service, selectorsStore, getDshCtx = (
     };
   }
 
-  async function patrolXhsCases({ keyword = '', minLikes = 50, limit = 6 } = {}) {
+  async function patrolXhsCases({ keyword = '', minLikes = 100, limit = 18, finalLimit = 3, maxKeywords = 6, notesPerKeyword = 3, maxDetail = 16, profileId = '' } = {}) {
     const st = store.read();
     const selectors = selectorsStore.read();
-    const firstProf = (st.baseProfiles || [])[0] || null;
-    const inferredKw = String(keyword || '').trim()
-      || (firstProf ? `${String(firstProf.shortTitle || firstProf.title || '').slice(0, 12)} 实况` : '苹果18手机壳 实况');
+    const kwOpt = String(keyword || '').trim();
+    // 当前商品（默认第一个档案）及其已配置卖点：关键词与案例围绕卖点筛，宁精勿多
+    const profiles = st.baseProfiles || [];
+    const targetProfile = (profileId && profiles.find((p) => p && p.id === profileId)) || profiles[0] || null;
+    const sellingPoints = Array.isArray(targetProfile?.sellingPoints)
+      ? targetProfile.sellingPoints.map((x) => String(x || '').trim()).filter(Boolean)
+      : [];
     const existingUrls = (st.viralRefs || []).map((v) => String(v?.sourceUrl || '').trim()).filter(Boolean);
+    const existingNoteIds = (st.viralRefs || []).map((v) => String(v?.noteId || '').trim()).filter(Boolean);
     const authShot = makeAuthScreenshotTarget(`patrol_${Date.now().toString(36)}`);
     const patrolExec = resolveExec({ platform: 'xhs', action: 'case.patrol' });
+    const pickedLimit = Math.max(1, Math.min(40, Number(limit) || 18));
+    const finalCap = Math.max(1, Math.min(20, Number(finalLimit) || 3));
     const res = await runEgoScript(patrolExec.script, {
       taskSpaceName: selectors.taskSpaceName || 'ecom-autopilot',
-      keyword: inferredKw,
+      keyword: kwOpt,
+      sellingPoints,
+      productTitle: String(targetProfile?.title || ''),
+      shortTitle: String(targetProfile?.shortTitle || ''),
       minLikes: Math.max(0, Number(minLikes) || 0),
-      limit: Math.max(1, Math.min(20, Number(limit) || 6)),
+      limit: pickedLimit,
+      maxKeywords: Math.max(1, Math.min(10, Number(maxKeywords) || 6)),
+      notesPerKeyword: Math.max(1, Math.min(5, Number(notesPerKeyword) || 3)),
       existingUrls,
+      existingNoteIds,
       ...authShot,
     });
     if (!res || !res.ok) {
       return {
         ok: false,
         code: res?.code || 'PATROL_FAILED',
-        authUrl: res?.url || 'https://www.xiaohongshu.com',
+        authUrl: res?.url || 'https://ark.xiaohongshu.com/app-note/hot-word/v2',
         reason: res?.reason || '小红书巡检失败',
       };
     }
-    const candidates = Array.isArray(res.candidates) ? res.candidates : [];
-    const added = [];
+
+    const rawCandidates = Array.isArray(res.candidates) ? res.candidates : [];
     const nowIso = new Date().toISOString();
-    store.mutate((cur) => {
-      const refs = Array.isArray(cur.viralRefs) ? cur.viralRefs : [];
-      const seen = new Set(refs.map((v) => String(v?.sourceUrl || '').trim()).filter(Boolean));
-      for (const c of candidates) {
-        if (!c || !c.url || seen.has(c.url)) continue;
-        seen.add(c.url);
-        const item = {
-          id: `viral_patrol_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 5)}`,
-          contentType: 'note',
-          platform: 'xiaohongshu',
-          patrolStatus: 'candidate',
-          title: String(c.title || '小红书巡检案例').slice(0, 48),
-          sourceUrl: c.url,
-          author: String(c.author || ''),
-          likes: Number(c.likes) || 0,
-          isLive: Boolean(c.isLive),
-          coverImage: '',
-          images: [],
-          tags: [inferredKw.split(/\s+/)[0] || '实况案例', c.isLive ? '实况图' : '高互动'].filter(Boolean),
-          createdAt: nowIso,
-          updatedAt: nowIso,
-        };
-        refs.unshift(item);
-        added.push(item);
+    const storeRefs = Array.isArray(st.viralRefs) ? st.viralRefs : [];
+    const seenUrls = new Set(storeRefs.map((v) => String(v?.sourceUrl || '').trim()).filter(Boolean));
+    const seenIds = new Set();
+    for (const v of storeRefs) {
+      const nid = String(v?.noteId || '').trim();
+      if (nid) seenIds.add(nid);
+      const m = String(v?.sourceUrl || '').match(/(?:explore|discovery\/item)\/([a-zA-Z0-9]+)/);
+      if (m) seenIds.add(m[1]);
+    }
+    const spTerms = Array.isArray(res.sellingTerms)
+      ? res.sellingTerms.map((t) => String(t || '').trim().toLowerCase()).filter(Boolean)
+      : (sellingPoints.length > 0 ? sellingPoints.map((t) => String(t).toLowerCase()) : []);
+
+    const skipped = { video: 0, detailFailed: 0, notLiveFirst: 0, visualMismatch: 0, promo: 0 };
+    const picked = [];
+    for (const c of rawCandidates) {
+      if (!c) continue;
+      // 只做「实况图文」：视频笔记在卡片阶段直接排除
+      if (c.noteType === 'video' || c.type === '视频' || Number(c.type) === 2) { skipped.video += 1; continue; }
+      const noteId = String(c.noteId || '').trim();
+      const canonicalUrl = String(c.sourceUrl || c.url || '').trim()
+        || (noteId ? `https://www.xiaohongshu.com/explore/${noteId}` : '');
+      if (!canonicalUrl) continue;
+      if (seenUrls.has(canonicalUrl) || (noteId && seenIds.has(noteId))) continue;
+      seenUrls.add(canonicalUrl);
+      if (noteId) seenIds.add(noteId);
+      picked.push({ ...c, noteId, canonicalUrl });
+      if (picked.length >= pickedLimit) break;
+    }
+
+    const scored = [];
+    const detailErrors = [];
+    let detailFetchedCount = 0;
+    let detailAuthBlocked = false;
+    const detailCap = Math.max(0, Math.min(24, Number(maxDetail) || 16));
+    const promoRe = /(清仓|秒杀|超低|折扣|特价|低价|9\.9|9块9|买一送一|买二送一|领券|优惠券|大额券|立减|满减|白菜价|羊毛|白嫖|抽奖|付邮试用|赔本|亏本)/;
+
+    // 与复刻窗口文案生成一致的 DSH 模型调用口径：默认跟随宿主当前大模型（配置了文案模型则沿用）
+    const patrolModelCfg = (() => {
+      const st = store.read();
+      const mc = (st && st.modelConfig && typeof st.modelConfig === 'object') ? st.modelConfig : {};
+      return {
+        modelKey: String(mc.copyModelKey || '').trim(),
+        thinkingLevel: String(mc.copyThinkingLevel || 'auto').trim() || 'auto',
+      };
+    })();
+
+    for (let i = 0; i < picked.length; i += 1) {
+      if (detailAuthBlocked) break;
+      const c = picked[i];
+      const kwName = String(c.keyword || '').trim() || kwOpt || '千帆搜索热词';
+      const typeLabel = '图文';
+
+      // 与手工添加完全同一套：调 fetch-viral-case.mjs 打开详情、下载全部图片与实况 mp4 到 uploadsDir
+      let detail = null;
+      const shouldDetail = i < detailCap && !detailAuthBlocked;
+      if (shouldDetail) {
+        const detailUrl = c.xsecToken
+          ? `${c.canonicalUrl}?xsec_token=${encodeURIComponent(c.xsecToken)}&xsec_source=pc_ark`
+          : c.canonicalUrl;
+        try {
+          const fetched = await fetchViralCaseDetail({ rawInput: detailUrl, extractedUrl: detailUrl });
+          if (fetched.waitingAuth) {
+            detailAuthBlocked = true;
+            detailErrors.push(`详情抓取需登录：${String(fetched.message || '').slice(0, 80)}`);
+          } else if (fetched.ok && fetched.payload) {
+            detail = fetched.payload;
+          } else {
+            detailErrors.push(`${c.noteId}: ${String(fetched.reason || '详情抓取失败').slice(0, 80)}`);
+          }
+        } catch (e) {
+          detailErrors.push(`${c.noteId}: ${String((e && e.message) || e).slice(0, 80)}`);
+        }
       }
-      cur.viralRefs = refs;
-    });
+
+      // 硬门槛：必须有详情、首图实况且实况视频已落盘
+      if (!detail) {
+        skipped.detailFailed += 1;
+        continue;
+      }
+      detailFetchedCount += 1;
+      const detailLiveMedia = Array.isArray(detail.liveMedia) ? detail.liveMedia : [];
+      const firstMedia = detailLiveMedia[0] || null;
+      if (!firstMedia || !firstMedia.isLive) {
+        skipped.notLiveFirst += 1;
+        continue;
+      }
+      if (!firstMedia.video) {
+        skipped.detailFailed += 1;
+        detailErrors.push(`${c.noteId}: 首图为实况但实况视频未下载成功，已跳过`);
+        continue;
+      }
+      const promoText = `${detail.title || ''} ${detail.body || ''} ${(detail.hashtags || []).join(' ')}`;
+      if (promoRe.test(promoText)) {
+        skipped.promo += 1;
+        continue;
+      }
+
+      const detailText = `${promoText} ${detail.sourceText || ''}`.toLowerCase();
+      const textSellingPoint = spTerms.length === 0 ? true : spTerms.some((t) => detailText.includes(t));
+      const kwLower = kwName.toLowerCase();
+      const sellingKeywordMatch = Boolean(c.sellingKeyword) || (spTerms.length > 0 && spTerms.some((t) => kwLower.includes(t)));
+
+      // 首图视觉核验：优先现有视觉模型，不可用时降级本地主色分析
+      let visual = null;
+      let visualLlmSkip = '';
+      const imgPath = detail.imageUrl ? store.resolveMediaFile(detail.imageUrl) : null;
+      const dshCtx = typeof getDshCtx === 'function' ? getDshCtx() : null;
+      if (spTerms.length > 0) {
+        if (!dshCtx) visualLlmSkip = 'no_dshCtx';
+        else if (!imgPath) visualLlmSkip = 'no_image_path';
+        if (dshCtx && imgPath) {
+          try {
+            const v = await evaluateCaseCoverWithLlm({
+              dshCtx,
+              coverImagePath: imgPath,
+              sellingPoints,
+              productTitle: String(targetProfile?.title || ''),
+              modelKey: patrolModelCfg.modelKey,
+              thinkingLevel: patrolModelCfg.thinkingLevel,
+            });
+            if (v && v.ok && !v.skipped) visual = v;
+            else visualLlmSkip = String((v && (v.skipReason || v.reason)) || 'llm_skipped').slice(0, 120);
+          } catch (e) {
+            visualLlmSkip = 'llm_exception:' + String((e && e.message) || e).slice(0, 80);
+          }
+        }
+        if (!visual && imgPath) {
+          const localV = analyzeCaseCoverLocal(imgPath, sellingPoints);
+          if (localV && localV.ok && !localV.skipped) visual = localV;
+        }
+        if (!visual) {
+          visual = {
+            ok: true,
+            source: 'text',
+            colorMatch: textSellingPoint ? 70 : (sellingKeywordMatch ? 45 : 30),
+            clarity: 60,
+            styleScore: 60,
+            promoBadge: false,
+            hasOtherColor: false,
+            reason: '无视觉能力，降级按文本匹配',
+          };
+        }
+        if (visual.promoBadge) { skipped.promo += 1; continue; }
+        if (visual.colorMatch < 55) { skipped.visualMismatch += 1; continue; }
+      } else {
+        visual = { ok: true, source: 'none', colorMatch: 60, clarity: 60, styleScore: 60, promoBadge: false, hasOtherColor: false, reason: '未配置卖点' };
+      }
+
+      // 综合评分（视觉 40% + 互动质量 20% + 复刻适配 25% + 相关性 15%）
+      const likesNum = Number(detail.stats?.likes ?? c.likes ?? 0) || 0;
+      const collectsNum = Number(detail.stats?.collects ?? 0) || 0;
+      const commentsNum = Number(detail.stats?.comments ?? 0) || 0;
+      const sharesNum = Number(detail.stats?.shares ?? 0) || 0;
+      const likeScore = Math.min(1, Math.log10(likesNum + 1) / 4);
+      const engRate = likesNum > 0 ? (collectsNum + commentsNum + sharesNum) / likesNum : 0;
+      const engScore = Math.min(1, engRate / 0.5);
+      const interactionScore = likeScore * 0.6 + engScore * 0.4;
+      const liveCount = detailLiveMedia.filter((m) => m && m.video).length;
+      const imgCount = Array.isArray(detail.images) ? detail.images.length : 0;
+      const liveRatio = imgCount > 0 ? Math.min(1, liveCount / imgCount) : 0;
+      const bodyLen = String(detail.body || '').trim().length;
+      const tagCount = Array.isArray(detail.hashtags) ? detail.hashtags.length : 0;
+      const replicationScore = 0.40 + liveRatio * 0.30 + (bodyLen >= 30 ? 0.15 : 0) + (tagCount >= 5 ? 0.15 : 0);
+      const relevanceScore = Math.min(1, (textSellingPoint ? 0.6 : 0) + (sellingKeywordMatch ? 0.4 : 0.15));
+      const visualScore = Math.max(0, Math.min(1, (visual.colorMatch * 0.6 + (visual.clarity ?? 60) * 0.3 + (visual.styleScore ?? 60) * 0.1) / 100));
+      const qualityScore = 0.40 * visualScore + 0.20 * interactionScore + 0.25 * replicationScore + 0.15 * relevanceScore;
+      const hasLive = Boolean(detail.hasLivePhoto || detailLiveMedia.some((m) => m && (m.isLive || m.video)));
+
+      const item = {
+        id: `viral_patrol_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 5)}`,
+        contentType: 'note',
+        platform: 'xiaohongshu',
+        patrolStatus: 'candidate',
+        noteId: c.noteId,
+        sourceUrl: c.canonicalUrl,
+        keyword: kwName,
+        keywordId: String(c.keywordId || ''),
+        keywordMetrics: c.keywordMetrics && typeof c.keywordMetrics === 'object' ? c.keywordMetrics : null,
+        noteType: 'image',
+        relatedItem: c.relatedItem && typeof c.relatedItem === 'object' ? c.relatedItem : null,
+        author: String(detail.author || c.author || ''),
+        title: String(detail.title || c.title || '小红书巡检案例').slice(0, 48),
+        body: String(detail.body || ''),
+        hashtags: Array.isArray(detail.hashtags) ? detail.hashtags : [],
+        images: Array.isArray(detail.images) ? detail.images : [],
+        liveMedia: detailLiveMedia,
+        hasLivePhoto: hasLive,
+        imageUrl: String(detail.imageUrl || (detail.images && detail.images[0]) || firstMedia.image || ''),
+        comments: Array.isArray(detail.comments) ? detail.comments : [],
+        stats: detail.stats && typeof detail.stats === 'object' ? detail.stats : {},
+        refStats: String(detail.refStats || '').trim(),
+        sourceText: String(detail.sourceText || '').trim(),
+        deconstructedPrompt: String(detail.deconstructedPrompt || '').trim(),
+        isLive: true,
+        firstImageLive: true,
+        likes: likesNum,
+        detailFetched: true,
+        qualityScore: Math.round(qualityScore * 1000) / 1000,
+        visualColorMatch: visual.colorMatch,
+        visualSource: visual.source || 'none',
+        visualReason: String(visual.reason || '').slice(0, 80),
+        visualLlmSkip: visualLlmSkip || '',
+        textSellingPoint,
+        sellingKeywordMatch,
+        tags: [kwName, typeLabel, hasLive ? '实况图' : '', '高赞商品笔记'].filter(Boolean),
+        createdAt: nowIso,
+        updatedAt: nowIso,
+      };
+      scored.push({ item, score: qualityScore });
+      if (shouldDetail && i < picked.length - 1) {
+        await new Promise((r) => setTimeout(r, 500 + Math.round(Math.random() * 400)));
+      }
+    }
+
+    scored.sort((a, b) => b.score - a.score);
+    const finalScored = scored.slice(0, finalCap);
+    const added = finalScored.map((x) => x.item);
+
+    if (added.length > 0) {
+      store.mutate((cur) => {
+        const refs = Array.isArray(cur.viralRefs) ? cur.viralRefs : [];
+        const seenU = new Set(refs.map((v) => String(v?.sourceUrl || '').trim()).filter(Boolean));
+        const seenI = new Set(refs.map((v) => String(v?.noteId || '').trim()).filter(Boolean));
+        for (const v of refs) {
+          const m = String(v?.sourceUrl || '').match(/(?:explore|discovery\/item)\/([a-zA-Z0-9]+)/);
+          if (m) seenI.add(m[1]);
+        }
+        const toAdd = [];
+        for (const it of added) {
+          const itId = String(it.noteId || '').trim();
+          const m = String(it.sourceUrl || '').match(/(?:explore|discovery\/item)\/([a-zA-Z0-9]+)/);
+          const eid = itId || (m ? m[1] : '');
+          if (seenU.has(it.sourceUrl) || (eid && seenI.has(eid))) continue;
+          seenU.add(it.sourceUrl);
+          if (eid) seenI.add(eid);
+          toAdd.push(it);
+        }
+        cur.viralRefs = [...toAdd, ...refs];
+      });
+    }
+
+    const topNames = Array.isArray(res.keywords) && res.keywords.length > 0
+      ? res.keywords
+      : [String(res.keyword || kwOpt || '千帆搜索热词')];
+    // 把脚本在卡片阶段已剔除的视频笔记数并入 skipped.video，口径统一
+    skipped.video += (Array.isArray(res.keywordStats) ? res.keywordStats : [])
+      .reduce((acc, x) => acc + (Number(x && x.videoSkipped) || 0), 0);
+    // 写入首页动态（autopilot.feed），让「巡检」也留痕，不再只有 toast
+    try {
+      if (service && typeof service.appendAutopilotFeed === 'function') {
+        const kwLabel = String(res.keyword || topNames[0] || kwOpt || '千帆热词');
+        const llmCnt = added.filter((x) => x.visualSource === 'llm').length;
+        const localCnt = added.filter((x) => x.visualSource === 'local').length;
+        const textCnt = added.filter((x) => x.visualSource === 'text').length;
+        const visTxt = `视觉核验 模型${llmCnt}/本地${localCnt}${textCnt ? `/文本${textCnt}` : ''}`;
+        const msg = `巡检「${kwLabel}」新增 ${added.length} 条待选案例（${visTxt}；跳过 视频${skipped.video}/非首图实况${skipped.notLiveFirst}/视觉不符${skipped.visualMismatch}/促销${skipped.promo}）`;
+        service.appendAutopilotFeed({ stage: 'patrol', status: added.length > 0 ? 'ok' : 'info', msg });
+      }
+    } catch {}
     return {
       ok: true,
-      keyword: inferredKw,
-      scannedCount: Number(res.scannedCount) || candidates.length,
+      keyword: String(res.keyword || topNames[0] || kwOpt || '千帆搜索热词'),
+      keywords: topNames,
+      profileId: String(targetProfile?.id || ''),
+      sellingPoints,
+      keywordStats: Array.isArray(res.keywordStats) ? res.keywordStats : [],
+      scannedCount: Number(res.scannedCount) || rawCandidates.length,
       addedCount: added.length,
+      finalLimit: finalCap,
+      detailFetchedCount,
+      visualMatchedCount: scored.length,
+      skipped,
+      detailErrors,
       candidates: added,
     };
   }

@@ -28,6 +28,7 @@ function makeEnv(egoExecutor, opts = {}) {
     selectorsStore,
     egoExecutor,
     defaultTextRenderEngine: opts.defaultTextRenderEngine || 'jimeng',
+    ...(opts.getDshCtx ? { getDshCtx: opts.getDshCtx } : {}),
   });
   return { dir, store, selectorsStore, service, runner };
 }
@@ -1509,6 +1510,7 @@ test('自愈隔离与预设防回归：预设支持三载体、自愈上下文�
   assert.equal(fbRes.fallbackContext.body, '真实开箱实测手感轻薄');
   assert.deepEqual(fbRes.fallbackContext.hashtags, ['开箱实测', '手机壳推荐']);
   assert.ok(fbRes.fallbackContext.videoPath.endsWith('.mp4'));
+  assert.equal(store.read().queue.find((q) => q.id === saved.queueId).publishStatus, 'failed', '视频发布失败转自愈时队列项须标为 failed 而非滞留 publishing');
 
   // 6. 今日发车列表支持取消执行中的发布任务（重置条目为 ready、标记任务取消并返回 sessionId）
   service.attachTaskSession(fbTask.taskId, 'session-mock-cancel-01');
@@ -3451,11 +3453,11 @@ test('带货图文发布防误报（Aurora挂车强校验 + 标题/小黄车≤1
   assert.ok(notePubSrc.includes('buildSafeCartTitle') && notePubSrc.includes('Math.min(12'), '小黄车标题必须严格控制在 12 字以内');
   assert.ok(notePubSrc.includes('MOUNT_PRODUCT_FAILED') && notePubSrc.includes('请选择关联商品'), '未成功挂车时必须硬拦截并中止发布');
   assert.ok(notePubSrc.includes('PUBLISH_VALIDATION_FAILED') && notePubSrc.includes('PUBLISH_NOT_CONFIRMED'), '表单仍有报错或弹窗未关闭时严禁误报发布成功');
-  // 1.5) 0-Token 稳定性防回归：按钮优先级防点歪外层 div + 配图上传完成轮询 + 语义弹窗定位 + Lexical 键盘清空 + 不误填看后搜词框
+  // 1.5) 0-Token 稳定性防回归：按钮优先级防点歪外层 div + 配图上传完成轮询 + 语义弹窗定位 + Lexical 键盘清空 + 已全局移除看后搜填词
   assert.ok(notePubSrc.includes('isInnermostLeafDiv') && notePubSrc.includes("root.querySelectorAll('button, a, [role=\"button\"]')"), 'smartClickByTexts 须优先命中真实交互按钮且排除外层宽表单 div');
   assert.ok(notePubSrc.includes('waitForImagesUploaded') && notePubSrc.includes("hasOverlay(page, 'product_picker')"), '须等配图上传完成再挂载商品并校验选品弹窗确实已打开');
   assert.ok(notePubSrc.includes("hasOverlay(page, 'music_picker')") && notePubSrc.includes("press('ControlOrMeta+A')"), '须校验选音乐弹窗打开并用真实键盘清空 Lexical 正文编辑器');
-  assert.ok(notePubSrc.includes('fillAfterSearchKeywords') && notePubSrc.includes('3 - existingTags.length'), '看后搜词须单独定向写入「看后搜配置」且严格封顶 3/3，严禁灌入正文话题');
+  assert.equal(notePubSrc.includes('fillAfterSearchKeywords') || notePubSrc.includes('看后搜'), false, '看后搜词功能已全局移除，发布脚本不得再填写看后搜配置');
 
   // 2) runner 透传 <=10 字 cartTitle，且脚本返回挂车失败时队列严禁标为 published 并保留 proofImage
   const seenNotePubCfgs = [];
@@ -4109,7 +4111,7 @@ test('内容破流三合一：5大高流母题反重复轮换 + 爆款骨架拆�
     assert.ok(note.body.length >= 100, `第 ${i + 1} 篇正文须 >=100 字高信息量（当前 ${note.body.length} 字）`);
     assert.ok(/劝退|绕道|跳过|边界/.test(note.body), '正文须包含主动交代的适用边界/劝退点以建立信任');
     assert.ok(/[？?]|评论区/.test(note.body), '正文须包含低门槛评论区互动引导');
-    assert.ok(Array.isArray(note.afterSearchKeywords) && note.afterSearchKeywords.length >= 1 && note.afterSearchKeywords.length <= 3, '须自动产出 1~3 个精准看后搜长尾词');
+    assert.equal('afterSearchKeywords' in note, false, '看后搜词已全局移除，不再产出');
   }
   assert.equal(new Set(angles).size, 5, `连续 5 篇必须轮换命中全部 5 大母题，实际：${angles.join(',')}`);
   assert.equal(new Set(openings).size, 5, `连续 5 篇标题前 10 字绝不得碰撞，实际：${openings.join(' | ')}`);
@@ -4127,7 +4129,7 @@ test('内容破流三合一：5大高流母题反重复轮换 + 爆款骨架拆�
   assert.ok(decon.blueprint.hookFormula.length >= 8, '须提取钩子公式');
   assert.ok(decon.blueprint.slideStructure.length >= 3, '须提取分页叙事骨架');
   assert.ok(decon.blueprint.commentPainPoints.some((p) => /发黄|磁吸/.test(p)), '须提取评论区高频疑问痛点');
-  assert.ok(decon.blueprint.searchKeywords.includes('18pm透明壳'), '须提取高热看后搜词');
+  assert.equal(decon.blueprint.searchKeywords, undefined, '爆款拆解不再产出看后搜词');
 
   const tRep = env.service.dispatchTask({
     command: 'generate_image',
@@ -4143,7 +4145,7 @@ test('内容破流三合一：5大高流母题反重复轮换 + 爆款骨架拆�
   const repNote = env.store.read().graphicNotes.find((n) => n.id === doneRep.resultIds[0]);
   assert.equal(repNote.viralRefId, decon.id, '复刻图文须记录关联 viralRefId');
   assert.equal(repNote.contentAngle, 'pitfall_list', '复刻图文须承接爆款母题');
-  assert.ok(repNote.afterSearchKeywords.includes('18pm透明壳'), '复刻图文看后搜词须优先复用爆款高热搜索词');
+  assert.equal('afterSearchKeywords' in repNote, false, '复刻图文不再携带看后搜词');
 
   // 3) 未上架商品的「非挂车图文」vs「挂车图文」质检硬锁 & 透传发车验证
   const unpubProf = env.service.upsertProfile({
@@ -4174,7 +4176,6 @@ test('内容破流三合一：5大高流母题反重复轮换 + 爆款骨架拆�
       title: '换新机到底裸奔还是套壳？算完账老实了',
       body: '真实讨论贴，不挂车纯拉互动，你们都在用啥壳？',
       hashtags: ['18pm手机壳', '新机避坑'],
-      afterSearchKeywords: ['18pm配壳', '透明壳发黄', '手机壳避坑', '多余第4词应被截断'],
       images: ['001.jpg', '002.jpg', '003.jpg'],
     },
   });
@@ -4190,7 +4191,7 @@ test('内容破流三合一：5大高流母题反重复轮换 + 爆款骨架拆�
   assert.equal(pubCalls.length, 1);
   assert.equal(pubCalls[0].noteType, 'organic', '须向发布脚本透传 noteType=organic');
   assert.equal(pubCalls[0].mountProductId, '', '非挂车图文不得传挂车商品 ID');
-  assert.deepEqual(pubCalls[0].afterSearchKeywords, ['18pm配壳', '透明壳发黄', '手机壳避坑'], '看后搜词须严格截断为 3 词透传');
+  assert.equal(pubCalls[0].afterSearchKeywords, undefined, '看后搜词已全局移除，发布脚本不再接收该参数');
 
   // 4) 同品开头 10 字反模板重复硬锁 + 前端极简 UI 静态校验
   const savedOpeningDup = env.service.saveGeneratedNote({
@@ -4210,8 +4211,10 @@ test('内容破流三合一：5大高流母题反重复轮换 + 爆款骨架拆�
   const clientSrc = fs.readFileSync('/Users/cz/.dsh/ecom-autopilot/plugin/client.js', 'utf8');
   const notePubSrc = readScriptSource('douyin-note-publish.mjs');
   assert.equal(clientSrc.includes('function renderViralDetail('), false, 'v5.1 已清理不可达旧爆款详情死视图（由案例详情弹窗接管）');
-  assert.ok(clientSrc.includes('id="eaNoteTypeSelect"') && clientSrc.includes('id="eaNeAfterSearch"'), '生成弹窗须支持挂车/非挂车切换，图文详情页须支持就地编辑看后搜词');
-  assert.ok(notePubSrc.includes('非挂车图文') && notePubSrc.includes('fillAfterSearchKeywords'), '图文发布脚本须支持非挂车分支与看后搜配置写入');
+  assert.ok(clientSrc.includes('id="eaNoteTypeSelect"'), '生成弹窗须支持挂车/非挂车切换');
+  assert.equal(clientSrc.includes('id="eaNeAfterSearch"'), false, '看后搜词已全局移除，图文详情页不再有看后搜编辑框');
+  assert.ok(notePubSrc.includes('非挂车图文'), '图文发布脚本须支持非挂车分支');
+  assert.equal(notePubSrc.includes('fillAfterSearchKeywords'), false, '图文发布脚本不得再写入看后搜配置');
 });
 
 test('E2E 审计闭环加固：即梦去 CDP 读 Cookie + 发布防蓝底提示误拦 + 赛马多载体故障隔离 + 文案防叠字与劝退句保真', async () => {
@@ -4668,7 +4671,7 @@ test('4步递进生成流 + DSH当前默认大模型直连（失败转Agent兜�
   assert.equal(tpRes.topics.length, 2);
   assert.equal(tpRes.topics[0].funnelTier, '大盘破圈');
   assert.ok(tpRes.topics[0].painTrigger.includes('拍照键'), '选题须输出筛选精准人群的大盘痛点槽点');
-  assert.ok(tpRes.topics[0].conversionHook.includes('置顶神评'), '选题须输出痛点到转化的收口路径');
+  assert.ok(tpRes.topics[0].conversionHook.includes('全包拍照键'), '选题须输出痛点到转化的收口路径');
   assert.ok(tpRes.topics[0].sceneId, 'AI 选题必须自动落库产品库→选题');
 
   // Step 2: 基于选定的大盘破圈选题，DSH 默认模型定向写克制正文 + 置顶神评软转化话术
@@ -4686,7 +4689,8 @@ test('4步递进生成流 + DSH当前默认大模型直连（失败转Agent兜�
   assert.equal(cpRes.copy.title, '好像..又要换手机壳了..?');
   assert.deepEqual(cpRes.copy.coverLines, ['吃个饭相机按键丢了？', '差点心疼死']);
   assert.ok(cpRes.copy.hashtags.includes('苹果手机') && cpRes.copy.hashtags.includes('拍照按键'), '话题须兼顾大盘基础机型词与精准痛点词');
-  assert.ok(cpRes.copy.pinnedComment.includes('全包拍照键'), '必须产出发布后评论区收割用的置顶神评话术');
+  assert.equal(cpRes.copy.pinnedComment, undefined, '置顶评论已全局移除，文案不再产出置顶神评');
+  assert.equal(cpRes.copy.afterSearchKeywords, undefined, '看后搜词已全局移除，文案不再产出看后搜词');
 
   // Step 3 -> Step 4: 显式勾选商品底图（002.jpg 做封面 + 003.jpg + 001.jpg）并透传 Step 2 文案与置顶神评生图
   const tNote = service.dispatchTask({
@@ -4704,9 +4708,7 @@ test('4步递进生成流 + DSH当前默认大模型直连（失败转Agent兜�
       customTitle: cpRes.copy.title,
       customBody: cpRes.copy.body,
       customHashtags: cpRes.copy.hashtags,
-      customAfterSearch: cpRes.copy.afterSearchKeywords,
       customCoverLines: cpRes.copy.coverLines,
-      customPinnedComment: cpRes.copy.pinnedComment,
     },
   });
   const done = await runner.executeTask(tNote.taskId);
@@ -4717,8 +4719,8 @@ test('4步递进生成流 + DSH当前默认大模型直连（失败转Agent兜�
   assert.equal(savedNote.title, '好像..又要换手机壳了..?');
   assert.equal(savedNote.funnelTier, '大盘破圈');
   assert.ok(savedNote.body.includes('拍照键'), 'Step 2 创作的正文必须完整落库');
-  assert.ok(savedNote.pinnedComment.includes('全包拍照键'), '置顶神评转化话术必须完整落库图文作品');
-  assert.deepEqual(savedNote.afterSearchKeywords, ['18pm全包手机壳', '苹果18拍照键壳']);
+  assert.equal(savedNote.pinnedComment, undefined, '置顶评论已全局移除，图文作品不再落库置顶神评');
+  assert.equal(savedNote.afterSearchKeywords, undefined, '看后搜词已全局移除，图文作品不再落库看后搜词');
 
   // 3) 回归防线：推理模型首次仅输出 reasoning-delta 导致正文为空时，须自动提额重试一次并直接成功（避免误转 Agent 兜底）
   let retryAttempt = 0;
@@ -5109,7 +5111,7 @@ test('人货场第一性原理闭环：档案底图角色打标 + 全店共享�
   const persistedTopic = env.store.read().baseProfiles.find((p) => p.id === 'bp1').sceneImages.find((s) => s.id === tpRes.topics[0].sceneId);
   assert.equal(persistedTopic.coverImage, tpRes.topics[0].coverImage, 'AI 选取的封面底图须持久落库作为选题预览图');
   assert.equal(persistedTopic.variants[0].graphicNote.title, '卖二手手机就因一条小划痕少卖600..', '策划选题时须同步落库可审核产物文案');
-  assert.ok(persistedTopic.variants[0].graphicNote.pinnedComment.includes('全包软边'), '策划选题时须同步落库置顶神评');
+  assert.equal(persistedTopic.variants[0].graphicNote.pinnedComment, undefined, '置顶评论已全局移除，策划选题不再落库置顶神评');
 
   // 6.5) 校验「灾祸分级」母公式在 Step 2 文案创作时自动注入专属指令与视觉锤
   let capturedCopyUserMsg = '';
@@ -5581,9 +5583,9 @@ test('带货五步闭环升级：价格锚点注入 + 禁复读痛点与看图�
   const auditRunner = createTaskRunner({ store: env.store, service: env.service, selectorsStore: env.selectorsStore, getDshCtx: () => auditCtx });
   const tp = await auditRunner.generateAiTopics({ profileId: 'bp1', count: 1, carrier: 'note' });
   assert.equal(tp.ok, true);
-  assert.ok(seenSys.includes('五步带货闭环') && seenSys.includes('一抛一接') && seenSys.includes('18pm首摔！！！') && seenSys.includes('禁止看图说话腔') && seenSys.includes('香菇难受') && seenSys.includes('置顶神评严禁复读痛点'), 'System Prompt 须包含五步带货闭环、封面抛情绪×标题接壳呼应、禁复读痛点与看图说话/过时老梗');
+  assert.ok(seenSys.includes('五步带货闭环') && seenSys.includes('一抛一接') && seenSys.includes('18pm首摔！！！') && seenSys.includes('禁止看图说话腔') && seenSys.includes('香菇难受') && seenSys.includes('「一抛一接」绝不复读'), 'System Prompt 须包含五步带货闭环、封面抛情绪×标题接壳呼应、禁复读与看图说话/过时老梗');
   assert.ok(seenUsr.includes('价格价值锚点') && seenUsr.includes('¥32.6') && seenUsr.includes('必须至少包含 2 张 M/S'), 'User Prompt 须自动注入售价价格锚点与必露 ≥2 张本品实拍约束');
-  assert.ok(!tp.topics[0].pinnedComment.includes('左下角/搜同款'), '本地 0-Token 清洗须自动剥离「左下角/搜同款」机器人斜杠话术');
+  assert.equal(tp.topics[0].pinnedComment, undefined, '置顶评论已全局移除，选题不再产出置顶神评');
   const genProdImgs = tp.topics[0].matchedImages.filter((fn) => !painFiles.has(fn));
   assert.ok(genProdImgs.length >= 2, `即便模型 innerAssetIds 只给痛点图，落库图文仍须硬锁包含 ≥2 张本品实拍，实际：${JSON.stringify(tp.topics[0].matchedImages)}`);
 });
@@ -8215,22 +8217,41 @@ test('P1-P2 闭环：视觉 AI 自动质检防穿帮 + 全自动 RSI 单变量�
       return null;
     },
   };
-  const { store, runner } = makeEnv(async (scriptName) => {
+  const { store, runner } = makeEnv(async (scriptName, cfg) => {
     if (scriptName === 'xhs-patrol.mjs') {
       return {
         ok: true,
         keyword: '透明壳 实况',
         scannedCount: 12,
+        sellingTerms: [],
         candidates: [
           {
             noteId: '6ac99900000000001a000001',
             title: '苹果18酒红壳咖啡厅实况图太绝了',
             url: 'https://www.xiaohongshu.com/explore/6ac99900000000001a000001',
             likes: 860,
+            type: '图文',
+            noteType: 'image',
             isLive: true,
             author: '实拍博主',
           },
         ],
+      };
+    }
+    if (scriptName === 'fetch-viral-case.mjs') {
+      return {
+        ok: true,
+        platform: 'xiaohongshu',
+        url: cfg.url,
+        title: '苹果18酒红壳咖啡厅实况图太绝了',
+        body: '实拍体验正文',
+        hashtags: ['苹果18手机壳', '实况图'],
+        author: '实拍博主',
+        stats: { likes: '860', collects: '120', comments: '30', shares: '15' },
+        images: ['case_xhs_patrol_1.jpg'],
+        liveMedia: [{ image: 'case_xhs_patrol_1.jpg', video: 'case_xhs_patrol_1_live.mp4', isLive: true }],
+        hasLivePhoto: true,
+        imageUrl: 'case_xhs_patrol_1.jpg',
       };
     }
     throw new Error(`unexpected script ${scriptName}`);
@@ -8909,4 +8930,1000 @@ test('v5.2 生图0积分畅用与幂等去重 + 自动驾驶确认预览与勾�
   const clientSrc = fs.readFileSync(new URL('../client.js', import.meta.url), 'utf8');
   assert.ok(clientSrc.includes('id="eaApConfirmBackdrop"') && clientSrc.includes('id="eaApConfirmSubmitBtn"') && clientSrc.includes('/autopilot/preview'), '前端须具备自动驾驶确认弹窗与预览拉取');
   assert.ok(clientSrc.includes("'/resume'") && clientSrc.includes("m.task.status === 'failed'"), '前端失败任务重试须原地走 /resume 而非新建重复任务');
+});
+
+test('小红书巡检只收录首图实况的图文（排除视频与静态），并复用 fetch-viral-case 下载实况视频', async () => {
+  const calls = [];
+  let patrolRound = 0;
+  const { store, runner } = makeEnv(async (scriptName, cfg) => {
+    calls.push({ scriptName, cfg });
+    if (scriptName === 'xhs-patrol.mjs') {
+      patrolRound += 1;
+      if (patrolRound === 1) {
+        return {
+          ok: true,
+          keyword: '勃艮第红手机壳',
+          keywords: ['勃艮第红手机壳', '18pro手机壳勃艮第红'],
+          keywordStats: [{ keyword: '勃艮第红手机壳', total: 26, eligible: 23, maxLikes: 1870, picked: 2 }],
+          sellingTerms: ['勃艮第红', '勃艮第酒红', '酒红'],
+          scannedCount: 26,
+          candidates: [
+            {
+              noteId: '6adcb36100000000330207ae',
+              title: '卡片标题',
+              url: 'https://www.xiaohongshu.com/explore/6adcb36100000000330207ae',
+              coverUrl: 'http://ci.xiaohongshu.com/a.jpg',
+              likes: 5422,
+              type: '图文',
+              noteType: 'image',
+              author: 'Cherry壳作社',
+              keyword: '手机壳18promax',
+              xsecToken: 'TOKEN_A',
+              keywordMetrics: { searchQv7d: 15903 },
+            },
+            {
+              noteId: '6acbbba4000000001500c78a',
+              title: '视频卡片',
+              url: 'https://www.xiaohongshu.com/explore/6acbbba4000000001500c78a',
+              coverUrl: 'http://ci.xiaohongshu.com/b.jpg',
+              likes: 3271,
+              type: '视频',
+              noteType: 'video',
+              author: '阿妮儿',
+              keyword: '18promax手机壳',
+            },
+            {
+              noteId: '6aa7783c00000000110351e0',
+              title: '静态首图卡片',
+              url: 'https://www.xiaohongshu.com/explore/6aa7783c00000000110351e0',
+              coverUrl: 'http://ci.xiaohongshu.com/c.jpg',
+              likes: 4125,
+              type: '图文',
+              noteType: 'image',
+              author: '希希小柚子',
+              keyword: '苹果18pro手机壳',
+            },
+            {
+              noteId: '6bb111111111111111111111',
+              title: '粉紫搭配高级住了～',
+              url: 'https://www.xiaohongshu.com/explore/6bb111111111111111111111',
+              coverUrl: 'http://ci.xiaohongshu.com/d.jpg',
+              likes: 1187,
+              type: '图文',
+              noteType: 'image',
+              author: '猫壳儿Moker',
+              keyword: '勃艮第红手机壳',
+            },
+            {
+              noteId: '6bb222222222222222222222',
+              title: '勃艮第红手机壳9.9清仓',
+              url: 'https://www.xiaohongshu.com/explore/6bb222222222222222222222',
+              coverUrl: 'http://ci.xiaohongshu.com/e.jpg',
+              likes: 999,
+              type: '图文',
+              noteType: 'image',
+              author: '清仓店',
+              keyword: '勃艮第红手机壳',
+            },
+          ],
+        };
+      }
+      return {
+        ok: true,
+        keyword: '手机壳18promax',
+        keywords: ['手机壳18promax'],
+        scannedCount: 53,
+        candidates: [{ noteId: '6adcb36100000000330207ae', title: '重复', url: 'https://www.xiaohongshu.com/explore/6adcb36100000000330207ae', likes: 5422, type: '图文', noteType: 'image' }],
+      };
+    }
+    if (scriptName === 'fetch-viral-case.mjs') {
+      assert.ok(cfg.uploadsDir, '须传入 uploadsDir 下载本地素材');
+      if (/6adcb361/.test(cfg.url)) {
+        assert.ok(String(cfg.url).includes('xsec_token=TOKEN_A'), '应带上千帆卡片的 xsec_token 打开详情');
+        return {
+          ok: true,
+          platform: 'xiaohongshu',
+          url: 'https://www.xiaohongshu.com/explore/6adcb36100000000330207ae?xsec_token=TOKEN_A',
+          title: '是的‼️买波漾壳还送防尘收纳袋哦～',
+          body: '完整正文内容 勃艮第红',
+          hashtags: ['话题A', '话题B'],
+          author: 'Cherry壳作社',
+          stats: { likes: '5425', collects: '1746', comments: '633', shares: '765' },
+          refStats: '小红书 · 赞 5425 / 藏 1746 / 评 633 / 转 765',
+          comments: ['评论1', '评论2'],
+          images: ['case_xhs_1_1.jpg', 'case_xhs_1_2.jpg'],
+          liveMedia: [
+            { image: 'case_xhs_1_1.jpg', video: 'case_xhs_1_1_live.mp4', isLive: true },
+            { image: 'case_xhs_1_2.jpg', video: 'case_xhs_1_2_live.mp4', isLive: true },
+          ],
+          hasLivePhoto: true,
+          imageUrl: 'case_xhs_1_1.jpg',
+        };
+      }
+      if (/6aa7783c/.test(cfg.url)) {
+        // 静态图文（首图不是实况）
+        return {
+          ok: true,
+          platform: 'xiaohongshu',
+          url: cfg.url,
+          title: '静态首图图文',
+          body: '静态正文',
+          hashtags: ['话题D'],
+          author: '希希小柚子',
+          stats: { likes: '4125', collects: '900', comments: '120', shares: '66' },
+          images: ['case_xhs_3_1.jpg'],
+          liveMedia: [{ image: 'case_xhs_3_1.jpg', video: '', isLive: false }],
+          hasLivePhoto: false,
+          imageUrl: 'case_xhs_3_1.jpg',
+        };
+      }
+      if (/6bb111111111111111111111/.test(cfg.url)) {
+        // 首图实况，但内容不是当前卖点颜色（粉紫）
+        return {
+          ok: true,
+          platform: 'xiaohongshu',
+          url: cfg.url,
+          title: '粉紫搭配高级住了～',
+          body: '粉紫色也好看',
+          hashtags: ['粉紫'],
+          author: '猫壳儿Moker',
+          stats: { likes: '1187', collects: '500', comments: '80', shares: '40' },
+          images: ['case_xhs_4_1.jpg'],
+          liveMedia: [{ image: 'case_xhs_4_1.jpg', video: 'case_xhs_4_1_live.mp4', isLive: true }],
+          hasLivePhoto: true,
+          imageUrl: 'case_xhs_4_1.jpg',
+        };
+      }
+      if (/6bb222222222222222222222/.test(cfg.url)) {
+        // 卖点匹配但属于清仓/9.9 促销爆款
+        return {
+          ok: true,
+          platform: 'xiaohongshu',
+          url: cfg.url,
+          title: '勃艮第红手机壳9.9清仓',
+          body: '勃艮第红清仓价',
+          hashtags: ['勃艮第红'],
+          author: '清仓店',
+          stats: { likes: '999', collects: '300', comments: '60', shares: '20' },
+          images: ['case_xhs_5_1.jpg'],
+          liveMedia: [{ image: 'case_xhs_5_1.jpg', video: 'case_xhs_5_1_live.mp4', isLive: true }],
+          hasLivePhoto: true,
+          imageUrl: 'case_xhs_5_1.jpg',
+        };
+      }
+      throw new Error('unexpected detail url ' + cfg.url);
+    }
+    throw new Error(`unexpected script ${scriptName}`);
+  });
+
+  store.mutate((st) => { if (st.baseProfiles[0]) st.baseProfiles[0].sellingPoints = ['勃艮第红']; });
+  const res = await runner.patrolXhsCases({ minLikes: 100 });
+  assert.equal(res.ok, true);
+  assert.equal(res.addedCount, 1, '只有首图为实况且匹配卖点的图文应被收录');
+  assert.equal(res.visualMatchedCount, 1);
+  assert.equal(res.detailFetchedCount, 4, '视频卡片不进详情，其余四条都调了 fetch-viral-case');
+  assert.deepEqual(res.skipped, { video: 1, detailFailed: 0, notLiveFirst: 1, visualMismatch: 1, promo: 1 });
+  assert.equal(calls.filter((c) => c.scriptName === 'fetch-viral-case.mjs').length, 4, '视频卡片不进详情，其余四条调 fetch-viral-case');
+  const patrolCall = calls.find((c) => c.scriptName === 'xhs-patrol.mjs');
+  assert.deepEqual(patrolCall.cfg.sellingPoints, ['勃艮第红'], '应把当前商品卖点传给巡检脚本');
+  assert.equal(patrolCall.cfg.maxKeywords, 6, '双路宽召回默认 6 个热词');
+  assert.equal(patrolCall.cfg.notesPerKeyword, 3, '每词默认取 3 条');
+  assert.equal(patrolCall.cfg.limit, 18, '卡片候选上限默认 18');
+  assert.equal(patrolCall.cfg.minLikes, 100);
+
+  const refs = store.read().viralRefs.filter((v) => v.patrolStatus === 'candidate');
+  assert.equal(refs.length, 1);
+  const first = refs.find((v) => v.noteId === '6adcb36100000000330207ae');
+  assert.ok(first, '巡检候选应按 noteId 落库');
+  assert.equal(first.detailFetched, true);
+  assert.equal(first.title, '是的‼️买波漾壳还送防尘收纳袋哦～');
+  assert.ok(first.body.includes('完整正文'));
+  assert.deepEqual(first.hashtags, ['话题A', '话题B']);
+  assert.deepEqual(first.images, ['case_xhs_1_1.jpg', 'case_xhs_1_2.jpg']);
+  assert.equal(first.liveMedia[0].video, 'case_xhs_1_1_live.mp4');
+  assert.equal(first.hasLivePhoto, true);
+  assert.equal(first.firstImageLive, true);
+  assert.equal(first.noteType, 'image');
+  assert.ok(first.visualColorMatch >= 55, '通过视觉/文本卖点核验');
+  assert.ok(first.qualityScore > 0, '应带综合质量分');
+  assert.equal(first.imageUrl, 'case_xhs_1_1.jpg');
+  assert.equal(first.stats.collects, '1746');
+  assert.equal(first.stats.comments, '633');
+  assert.equal(first.stats.shares, '765');
+  assert.deepEqual(first.comments, ['评论1', '评论2']);
+  assert.equal(first.keyword, '手机壳18promax');
+  assert.ok(first.tags.includes('实况图') && first.tags.includes('高赞商品笔记'));
+  assert.ok(!refs.some((v) => v.noteId === '6acbbba4000000001500c78a'), '视频笔记不得收录');
+  assert.ok(!refs.some((v) => v.noteId === '6aa7783c00000000110351e0'), '首图非实况图文不得收录');
+  assert.ok(!refs.some((v) => v.noteId === '6bb111111111111111111111'), '视觉/卖点核验不匹配图文不得收录');
+  assert.ok(!refs.some((v) => v.noteId === '6bb222222222222222222222'), '清仓/9.9 促销爆款不得收录');
+
+  const feed = store.read().autopilot.feed || [];
+  assert.ok(feed.some((f) => String(f.msg || '').includes('巡检') && String(f.msg || '').includes('新增 1 条')), '巡检结果应写入首页动态 feed');
+
+  const res2 = await runner.patrolXhsCases({ minLikes: 100 });
+  assert.equal(res2.addedCount, 0, '同一 noteId 重复巡检应去重');
+});
+
+test('巡检首图视觉核验对齐复刻窗口 DSH 调用方式（WebP 真实字节嗅探 + 推理模型 maxTokens 在 prepareCall 内定稿）', async () => {
+  const seen = [];
+  const strictDshCtx = {
+    get(key) {
+      if (key === 'agentDefaultModel') {
+        return { currentSelection: () => ({ provider: 'xdpool', model: 'deepseek-v4.1-flash' }) };
+      }
+      if (key === 'attachments') {
+        return {
+          // 模拟 DSH LocalAttachmentStore.saveImage：声明类型必须与真实字节一致
+          saveImage: async ({ data, mediaType }) => {
+            const isWebp = data.length >= 12 && data.toString('ascii', 0, 4) === 'RIFF' && data.toString('ascii', 8, 12) === 'WEBP';
+            const isJpeg = data.length >= 3 && data[0] === 0xff && data[1] === 0xd8 && data[2] === 0xff;
+            if ((mediaType === 'image/jpeg' && isWebp) || (mediaType === 'image/webp' && isJpeg)) {
+              throw new Error('Declared image type does not match its bytes.');
+            }
+            return { attachmentId: 'att_cover_webp_1', mediaType, bytes: data.length, width: 800, height: 1000 };
+          },
+        };
+      }
+      if (key === 'llm') {
+        return {
+          prepareCall: async (reqCfg, _signal, configure) => {
+            const controls = configure({ maxTokens: reqCfg.maxTokens }, {
+              id: 'deepseek-v4.1-flash',
+              maxTokens: 128000,
+              inputModalities: ['text', 'image'],
+              reasoning: { supports: true, efforts: [{ id: 'low' }, { id: 'high' }, { id: 'max' }] },
+            });
+            const resolved = { ...reqCfg, ...controls };
+            seen.push({ prepared: resolved });
+            return {
+              config: resolved,
+              async *stream(options) {
+                // 模拟 DSH prepareCall().stream：配置与 resolvedConfig 不一致即抛 INVALID_PREPARED_CALL
+                if (
+                  options.provider !== resolved.provider
+                  || options.model !== resolved.model
+                  || options.maxTokens !== resolved.maxTokens
+                  || options.reasoningEffort !== resolved.reasoningEffort
+                ) {
+                  throw new Error('prepared LLM call config changed before adapter dispatch');
+                }
+                seen.push({ streamed: { ...options } });
+                yield { type: 'text-delta', text: JSON.stringify({ colorMatch: 86, clarity: 82, styleScore: 78, promoBadge: false, hasOtherColor: false, reason: '酒红主色清晰' }) };
+                yield { type: 'finish', reason: { kind: 'stop' } };
+              },
+            };
+          },
+        };
+      }
+      return null;
+    },
+  };
+
+  const env = makeEnv(async (scriptName, cfg) => {
+    if (scriptName === 'xhs-patrol.mjs') {
+      return {
+        ok: true,
+        keyword: '勃艮第红手机壳',
+        keywords: ['勃艮第红手机壳'],
+        scannedCount: 1,
+        sellingTerms: ['勃艮第红'],
+        candidates: [{
+          noteId: '6adcb36100000000330207ae',
+          title: '勃艮第红手机壳首图实况',
+          url: 'https://www.xiaohongshu.com/explore/6adcb36100000000330207ae',
+          likes: 1200,
+          type: '图文',
+          noteType: 'image',
+          keyword: '勃艮第红手机壳',
+        }],
+      };
+    }
+    if (scriptName === 'fetch-viral-case.mjs') {
+      return {
+        ok: true,
+        platform: 'xiaohongshu',
+        url: cfg.url,
+        title: '勃艮第红手机壳首图实况',
+        body: '勃艮第红实拍正文',
+        hashtags: ['勃艮第红'],
+        author: '实拍博主',
+        stats: { likes: '1200', collects: '400', comments: '60', shares: '30' },
+        images: ['case_webp_cover_1.jpg'],
+        liveMedia: [{ image: 'case_webp_cover_1.jpg', video: 'case_webp_cover_1_live.mp4', isLive: true }],
+        hasLivePhoto: true,
+        imageUrl: 'case_webp_cover_1.jpg',
+      };
+    }
+    throw new Error(`unexpected script ${scriptName}`);
+  }, { getDshCtx: () => strictDshCtx });
+
+  env.store.ensureDirs();
+  // 小红书 CDN 实际返回 WebP 字节，但下载落盘文件名是 .jpg
+  const webpBuf = Buffer.concat([Buffer.from('RIFF'), Buffer.from([0x24, 0, 0, 0]), Buffer.from('WEBP'), Buffer.from('VP8 '), Buffer.alloc(20)]);
+  fs.writeFileSync(path.join(env.store.uploadsDir, 'case_webp_cover_1.jpg'), webpBuf);
+  env.store.mutate((st) => { if (st.baseProfiles[0]) st.baseProfiles[0].sellingPoints = ['勃艮第红']; });
+
+  const patrol = await env.runner.patrolXhsCases({ minLikes: 100, finalLimit: 1 });
+  assert.equal(patrol.ok, true);
+  assert.equal(patrol.addedCount, 1);
+  const added = env.store.read().viralRefs.find((v) => v.noteId === '6adcb36100000000330207ae');
+  assert.ok(added, '巡检候选应落库');
+  assert.equal(added.visualSource, 'llm', '有 DSH 宿主时必须真实走视觉大模型，不得静默降级本地');
+  assert.equal(added.visualLlmSkip, '', '视觉大模型不得因附件格式或调用配置被跳过');
+  assert.equal(added.visualColorMatch, 86);
+  assert.ok(String(added.visualReason || '').includes('酒红'));
+
+  const prep = seen.find((x) => x.prepared);
+  const streamed = seen.find((x) => x.streamed);
+  assert.ok(prep && streamed, '应真实调用 prepareCall 与 stream');
+  assert.equal(prep.prepared.maxTokens, 12288, '低 maxTokens 视觉请求须在 prepareCall 内自动提额至推理思考预算');
+  assert.equal(prep.prepared.reasoningEffort, 'low', 'auto + 轻量档应沿用模型最低思考档（与复刻窗口文案生成一致）');
+  assert.equal(streamed.streamed.maxTokens, prep.prepared.maxTokens, 'stream 传入配置必须与 prepareCall 解析结果逐字段一致');
+  const parts = streamed.streamed.messages[0].content;
+  assert.equal(parts[0].type, 'image');
+  assert.equal(parts[0].attachment.mediaType, 'image/webp', '.jpg 扩展名 + WebP 字节必须按真实字节声明 image/webp');
+});
+
+test('runner 执行期硬锁复检：派发后改价/改标题/注入7天重复标题均拒绝外呼', async () => {
+  const scriptCalls = [];
+  const env = makeEnv(async (scriptName) => {
+    scriptCalls.push(scriptName);
+    return { ok: true, douyinProductId: '3899999999999999999' };
+  });
+
+  // 1) 派发后改价低于底价
+  const t1 = env.service.dispatchTask({ command: 'publish_product', contextRefs: { queueIds: ['q_001'] } });
+  env.store.mutate((st) => { st.queue.find((q) => q.id === 'q_001').price = 9.9; });
+  const r1 = await env.runner.executeTask(t1.taskId);
+  assert.equal(r1.status, 'failed');
+  assert.ok(r1.error.includes('底价') || r1.error.includes('价格底线'), `应提示底价拦截，实际：${r1.error}`);
+  assert.equal(scriptCalls.length, 0, '价格底线拦截后严禁调用发布脚本');
+  assert.equal(env.store.read().queue.find((q) => q.id === 'q_001').publishStatus, 'failed');
+  assert.equal(env.store.read().raceMetrics.some((r) => r.itemId === 'q_001'), false, '执行期硬锁拦截后严禁写入赛马榜');
+
+  // 2) 派发后注入违禁词（发布队列门槛复检）
+  const t2 = env.service.dispatchTask({ command: 'publish_product', contextRefs: { queueIds: ['q_002'] } });
+  env.store.mutate((st) => { st.queue.find((q) => q.id === 'q_002').title = '全网第一磁吸透明壳 MagSafe强磁超薄裸机手感'; });
+  const r2 = await env.runner.executeTask(t2.taskId);
+  assert.equal(r2.status, 'failed');
+  assert.ok(/违禁|红线|BANNED/i.test(r2.error), `应提示违禁词拦截，实际：${r2.error}`);
+  assert.equal(scriptCalls.length, 0, '违禁词拦截后严禁调用发布脚本');
+
+  // 3) 派发后赛马榜出现 7 天内同标题已发布作品
+  const t3 = env.service.dispatchTask({ command: 'publish_product', contextRefs: { queueIds: ['q_003'] } });
+  const q3 = env.store.read().queue.find((q) => q.id === 'q_003');
+  env.store.mutate((st) => {
+    st.raceMetrics.push({
+      id: 'race_dup_runtime',
+      contentType: 'card',
+      itemId: 'q_seed_dup_runtime',
+      baseProfileId: 'bp1',
+      douyinProductId: '3899888777666555444',
+      title: q3.title,
+      status: '观察中',
+      exposure: 200,
+      orders: 0,
+      daysZeroExposure: 0,
+      updatedAt: new Date().toISOString(),
+    });
+  });
+  const r3 = await env.runner.executeTask(t3.taskId);
+  assert.equal(r3.status, 'failed');
+  assert.ok(r3.error.includes('7 天发布查重拦截'), `应提示 7 天查重拦截，实际：${r3.error}`);
+  assert.equal(scriptCalls.length, 0, '7 天查重拦截后严禁调用发布脚本');
+});
+
+test('runner 执行期防误删硬锁复检：派发后赛马数据变为有曝光时拒绝调用下架脚本', async () => {
+  const calls = [];
+  const env = makeEnv(async (scriptName) => {
+    calls.push(scriptName);
+    return { ok: true, verified: true, statusText: '已下架', proofImage: 'proof_should_not_exist.png' };
+  });
+  const saved = env.service.saveGeneratedCard({
+    profile: { parentId: 'bp1', mainImages: ['002.jpg'] },
+    queueItem: {
+      title: '适用iPhone18ProMax高透测试壳 执行期防误删复检款',
+      skuBind: '高透经典版',
+      price: 19.9,
+      image: '002.jpg',
+    },
+  });
+  env.service.updatePublishStatus({
+    items: [{ queueId: saved.queueId, status: 'published', douyinProductId: '3899112233445566779' }],
+  });
+  const race = env.store.read().raceMetrics.find((r) => r.itemId === saved.queueId);
+  assert.ok(race);
+  const task = env.service.dispatchTask({
+    command: 'delist_product',
+    contextRefs: { raceIds: [race.id], manualSingle: true },
+  });
+  env.store.mutate((st) => {
+    const row = st.raceMetrics.find((r) => r.id === race.id);
+    row.exposure = 180;
+  });
+  const done = await env.runner.executeTask(task.taskId);
+  assert.equal(done.status, 'failed');
+  assert.ok(done.error.includes('防误删硬锁拦截'), `应提示防误删硬锁拦截，实际：${done.error}`);
+  assert.equal(calls.length, 0, '防误删硬锁拦截后严禁调用清理脚本');
+  assert.notEqual(env.store.read().raceMetrics.find((r) => r.id === race.id).status, '已下架');
+});
+
+test('runner 发布/上架结果必须带回真实外部 ID：脚本未返回 ID 或仅占位 ID 时拒绝标记已发布', async () => {
+  // 商品卡：空 ID
+  {
+    const env = makeEnv(async () => ({ ok: true }));
+    const task = env.service.dispatchTask({ command: 'publish_product', contextRefs: { queueIds: ['q_001'] } });
+    const done = await env.runner.executeTask(task.taskId);
+    assert.equal(done.status, 'failed');
+    assert.ok(done.error.includes('真实商品 ID'), done.error);
+    assert.equal(env.store.read().queue.find((q) => q.id === 'q_001').publishStatus, 'failed');
+    assert.equal(env.store.read().raceMetrics.some((r) => r.itemId === 'q_001'), false, '缺真实 ID 时严禁写入赛马榜');
+  }
+  // 带货视频：占位 ID
+  {
+    const FAKE_MP4 = Buffer.concat([Buffer.from('00000018667479706d703432', 'hex'), Buffer.alloc(64, 0x71)]);
+    const env = makeEnv(async () => ({ ok: true, douyinVideoId: 'dy_vid_placeholder' }));
+    const savedVid = env.store.saveUploadedVideo('no_id_vid.mp4', FAKE_MP4);
+    const bp1 = env.store.read().baseProfiles.find((p) => p.id === 'bp1');
+    env.service.upsertProfile({ ...bp1, publishStatus: 'published', douyinProductId: '379012776055131379' });
+    const saved = env.service.saveGeneratedVideo({
+      video: {
+        baseProfileId: 'bp1',
+        douyinProductId: '379012776055131379',
+        title: '无真实ID视频拦截测试开箱款',
+        body: '真实开箱实测',
+        hashtags: ['开箱实测'],
+        videoFile: savedVid,
+        coverImage: '001.jpg',
+      },
+    });
+    const task = env.service.dispatchTask({ command: 'publish_product', contextRefs: { queueIds: [saved.queueId] } });
+    const done = await env.runner.executeTask(task.taskId);
+    assert.equal(done.status, 'failed');
+    assert.ok(done.error.includes('真实抖店视频 ID'), done.error);
+    assert.equal(env.store.read().queue.find((q) => q.id === saved.queueId).publishStatus, 'failed');
+    assert.equal(env.store.read().raceMetrics.some((r) => r.videoId === saved.video.id), false);
+  }
+  // 带货图文：占位 ID
+  {
+    const env = makeEnv(async () => ({ ok: true, douyinNoteId: 'dy_note_placeholder' }));
+    const bp1 = env.store.read().baseProfiles.find((p) => p.id === 'bp1');
+    env.service.upsertProfile({ ...bp1, publishStatus: 'published', douyinProductId: '379012776055131379' });
+    const saved = env.service.saveGeneratedNote({
+      note: {
+        baseProfileId: 'bp1',
+        douyinProductId: '379012776055131379',
+        paradigm: '开箱实测',
+        title: '无真实ID图文拦截测试开箱分享款',
+        body: '真实开箱体验分享正文内容',
+        hashtags: ['手机壳', '防摔手机壳'],
+        images: ['001.jpg', '002.jpg', '003.jpg'],
+      },
+    });
+    const task = env.service.dispatchTask({ command: 'publish_product', contextRefs: { queueIds: [saved.queueId] } });
+    const done = await env.runner.executeTask(task.taskId);
+    assert.equal(done.status, 'failed');
+    assert.ok(done.error.includes('真实作品 ID'), done.error);
+    assert.equal(env.store.read().queue.find((q) => q.id === saved.queueId).publishStatus, 'failed');
+    const noteAfter = env.store.read().graphicNotes.find((n) => n.id === saved.note.id);
+    assert.notEqual(noteAfter.publishStatus, 'published');
+    assert.equal(env.store.read().raceMetrics.some((r) => r.noteId === saved.note.id), false);
+  }
+  // MCP 回写同样拒绝空 ID / 占位 ID 标记已发布
+  {
+    const env = makeEnv();
+    assert.throws(
+      () => env.service.updatePublishStatus({ items: [{ queueId: 'q_001', status: 'published' }] }),
+      (err) => err.code === 'PUBLISH_UNVERIFIED',
+    );
+    assert.throws(
+      () => env.service.updatePublishStatus({ items: [{ queueId: 'q_001', status: 'published', douyinProductId: 'xhs_prod_fake' }] }),
+      (err) => err.code === 'PUBLISH_UNVERIFIED',
+    );
+  }
+});
+
+test('发布脚本防占位与假成功回归：缺真实 ID/成功回执必须 ok:false 且无占位符兜底', () => {
+  const vid = readScriptSource('douyin-video-publish.mjs');
+  const note = readScriptSource('douyin-note-publish.mjs');
+  const xhsProd = readScriptSource('xhs-product-publish.mjs');
+  const dyProd = readScriptSource('douyin-publish.mjs');
+  for (const src of [vid, note, xhsProd, dyProd]) {
+    assert.equal(/`dy_vid_|`dy_note_|`xhs_prod_|`xhs_ark_/.test(src), false, '发布脚本严禁生成占位 ID 兜底');
+  }
+  assert.ok(
+    vid.includes('PUBLISH_NOT_CONFIRMED') && vid.includes('PUBLISH_VALIDATION_FAILED') && vid.includes('if (!capturedVideoId || !(apiSucceeded || sawSuccessToast))'),
+    '抖店视频发布须同时校验真实视频 ID 与成功回执',
+  );
+  assert.ok(
+    note.includes('PUBLISH_NOT_CONFIRMED') && note.includes('if (!capturedNoteId || !(apiSucceeded || sawSuccessToast))'),
+    '抖店图文发布须同时校验真实图文 ID 与成功回执，弹窗关闭不得视为成功',
+  );
+  assert.ok(
+    xhsProd.includes('PUBLISH_NOT_CONFIRMED') && xhsProd.includes('PUBLISH_UNVERIFIED') && !xhsProd.includes("!url.includes('/good/create')"),
+    '小红书商品上架须校验成功回执与真实商品 ID，跳离创建页不得直接视为成功',
+  );
+  assert.ok(dyProd.includes('PUBLISH_UNVERIFIED'), '抖店商品上架未捕获到真实新商品 ID 时必须返回 ok:false');
+});
+
+test('全渠道数据同步按平台分流：小红书图文走 xhs-metrics.mjs，不再把 xhsNoteId 误送抖店罗盘脚本', async () => {
+  const called = [];
+  const env = makeEnv(async (scriptName) => {
+    called.push(scriptName);
+    if (scriptName === 'douyin-note-metrics.mjs') {
+      return {
+        ok: true,
+        records: [{ contentType: 'note', douyinNoteId: '7719988776655449999', exposure: 320, clicks: 12, orders: 1 }],
+      };
+    }
+    if (scriptName === 'xhs-metrics.mjs') {
+      return {
+        ok: true,
+        platform: 'xhs',
+        records: [{
+          contentType: 'note',
+          platform: 'xhs',
+          xhsNoteId: '6ac88800000000001b009999',
+          douyinNoteId: '6ac88800000000001b009999',
+          title: '小红书测试图文',
+          exposure: 880,
+          clicks: 46,
+          likes: 18,
+          orders: 2,
+        }],
+      };
+    }
+    throw new Error(`unexpected script ${scriptName}`);
+  });
+  env.store.mutate((s) => {
+    s.raceMetrics = [
+      {
+        id: 'r_dy_note_sync',
+        contentType: 'note',
+        baseProfileId: 'bp1',
+        douyinNoteId: '7719988776655449999',
+        title: '抖音测试图文',
+        status: '观察中',
+        exposure: 0,
+        clicks: 0,
+        orders: 0,
+        gmv: 0,
+      },
+      {
+        id: 'r_xhs_note_sync',
+        contentType: 'note',
+        platform: 'xhs',
+        baseProfileId: 'bp1',
+        xhsNoteId: '6ac88800000000001b009999',
+        douyinNoteId: '6ac88800000000001b009999',
+        title: '小红书测试图文',
+        status: '观察中',
+        exposure: 0,
+        clicks: 0,
+        orders: 0,
+        gmv: 0,
+      },
+    ];
+  });
+  const task = env.service.dispatchTask({ command: 'fetch_metrics', contextRefs: { contentType: 'note' } });
+  const done = await env.runner.executeTask(task.taskId);
+  assert.equal(done.status, 'done');
+  assert.ok(called.includes('douyin-note-metrics.mjs'));
+  assert.ok(called.includes('xhs-metrics.mjs'), '含小红书在投图文时必须路由 xhs-metrics.mjs');
+  const st = env.store.read();
+  const dyRow = st.raceMetrics.find((r) => r.id === 'r_dy_note_sync');
+  const xhsRow = st.raceMetrics.find((r) => r.id === 'r_xhs_note_sync');
+  assert.equal(dyRow.exposure, 320);
+  assert.equal(xhsRow.exposure, 880, '小红书图文曝光须由 xhs-metrics.mjs 回写');
+  assert.equal(xhsRow.platform, 'xhs');
+  const dySyncCfg = called.filter(Boolean);
+  assert.ok(dySyncCfg.includes('douyin-note-metrics.mjs'));
+});
+
+test('小红书取数接口全部未命中（api_failed）不得静默 done；发布脚本补齐 XHR 监听与双回执等待', async () => {
+  const env = makeEnv(async (scriptName) => {
+    if (scriptName === 'xhs-metrics.mjs') {
+      return { ok: true, platform: 'xhs', noteCountHint: 'api_failed', noteErrors: ['列表接口 HTTP 500'], records: [] };
+    }
+    throw new Error(`unexpected script ${scriptName}`);
+  });
+  const task = env.service.dispatchTask({
+    command: 'fetch_metrics',
+    contextRefs: { contentType: 'note', platform: 'xhs' },
+  });
+  const done = await env.runner.executeTask(task.taskId);
+  assert.equal(done.status, 'failed', '接口全挂不得静默标记完成');
+  assert.ok(done.error.includes('接口未命中'), done.error);
+
+  const noteSrc = readScriptSource('douyin-note-publish.mjs');
+  const vidSrc = readScriptSource('douyin-video-publish.mjs');
+  assert.ok(noteSrc.includes('XMLHttpRequest.prototype.open') && vidSrc.includes('XMLHttpRequest.prototype.open'), '图文/视频发布脚本须同时监听 XHR 与 fetch 响应');
+  assert.ok(noteSrc.includes('if (capturedNoteId && (apiSucceeded || sawSuccessToast))'), '图文发布需同时拿到真实ID与成功回执才结束轮询，防止只有 toast 提前中断');
+});
+
+test('手机端发布回执「我已发布，下一篇」：队列转 pending_claim 并自动触发小红书增量取数', async () => {
+  const { ensureMobilePublishServer, renderMobilePublishPage } = await import('../core/mobile-publish.mjs');
+  const env = makeEnv(async () => ({ ok: true }));
+  const noteObj = {
+    id: 'note_mobile_done_1',
+    contentType: 'note',
+    noteType: 'organic',
+    baseProfileId: 'bp1',
+    title: '手机回执测试待认领图文',
+    body: '测试正文内容',
+    hashtags: ['手机壳'],
+    images: ['001.jpg', '002.jpg', '003.jpg'],
+    publishStatus: 'ready',
+  };
+  env.store.mutate((st) => {
+    st.graphicNotes.push(noteObj);
+    st.queue.push({
+      id: 'q_mobile_done_1',
+      contentType: 'note',
+      noteId: noteObj.id,
+      baseProfileId: 'bp1',
+      title: noteObj.title,
+      image: '001.jpg',
+      publishStatus: 'ready',
+      qcPassed: true,
+      checked: true,
+    });
+  });
+  const pageHtml = renderMobilePublishPage(noteObj, 'xhs', { baseOrigin: 'http://192.168.3.10:18932' });
+  assert.ok(pageHtml.includes('id="doneBtn"') && pageHtml.includes('/published?platform='), '手机发布页须提供「我已发布，下一篇」回执按钮与回执接口');
+
+  const syncStarted = [];
+  const fakeRunner = { startTaskAsync: (taskId) => { syncStarted.push(taskId); } };
+  const { port } = await ensureMobilePublishServer(env.store, { service: env.service, runner: fakeRunner });
+  const postDone = () => fetch(`http://127.0.0.1:${port}/p/${encodeURIComponent(noteObj.id)}/published?platform=xhs`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ platform: 'xhs' }),
+  }).then(async (res) => ({ status: res.status, json: await res.json() }));
+
+  const first = await postDone();
+  assert.equal(first.status, 200);
+  assert.equal(first.json.ok, true);
+  assert.equal(first.json.data.triggeredSync, true, '小红书回执后须自动触发一次增量取数');
+  assert.equal(syncStarted.length, 1);
+  const stAfter = env.store.read();
+  const noteAfter = stAfter.graphicNotes.find((n) => n.id === noteObj.id);
+  assert.ok(noteAfter.mobilePublishedAt && noteAfter.mobilePublishedPlatform === 'xhs');
+  const qAfter = stAfter.queue.find((q) => q.id === 'q_mobile_done_1');
+  assert.equal(qAfter.publishStatus, 'pending_claim', '回执仅标待认领，不得伪造已发布 ID');
+  assert.equal(qAfter.platform, 'xhs');
+  const syncTask = stAfter.tasks.find((t) => t.taskId === syncStarted[0]);
+  assert.ok(syncTask && syncTask.command === 'fetch_metrics');
+  assert.equal(syncTask.contextRefs.platform, 'xhs');
+  assert.equal(syncTask.contextRefs.contentType, 'note');
+
+  const dailyRes = await fetch(`http://127.0.0.1:${port}/daily`);
+  const dailyHtml = await dailyRes.text();
+  assert.equal(dailyHtml.includes('手机回执测试待认领图文'), false, '待认领条目不得再出现在今日待发清单重复发布');
+
+  const second = await postDone();
+  assert.equal(second.status, 200);
+  assert.equal(second.json.data.triggeredSync, false, '已有活跃小红书取数任务时不得重复派发');
+  assert.equal(syncStarted.length, 1);
+});
+
+test('发布前质量与商品承接预检：队列 QC 与执行期双重拦截缺图/缺实况/已下架/底价异常', async () => {
+  const calls = [];
+  const env = makeEnv(async (scriptName) => {
+    calls.push(scriptName);
+    return { ok: true, douyinNoteId: '7799000000000008888' };
+  });
+  env.store.mutate((st) => {
+    const bp = st.baseProfiles.find((p) => p.id === 'bp1');
+    bp.publishStatus = 'published';
+    bp.douyinProductId = '3857000000000000001';
+    bp.minPrice = 15;
+    const mkNote = (suffix, overrides = {}) => ({
+      id: `note_pf_${suffix}`,
+      contentType: 'note',
+      noteType: 'organic',
+      baseProfileId: 'bp1',
+      title: `预检样例${suffix}标题文字`,
+      body: '测试正文内容',
+      hashtags: ['手机壳'],
+      images: ['001.jpg', '002.jpg', '003.jpg'],
+      publishStatus: 'unpublished',
+      ...overrides,
+    });
+    st.graphicNotes.push(
+      mkNote('img'),
+      mkNote('live'),
+      mkNote('delisted'),
+      mkNote('minprice'),
+      mkNote('ok'),
+    );
+    for (const s of ['img', 'live', 'delisted', 'minprice', 'ok']) {
+      st.queue.push({
+        id: `q_pf_${s}`,
+        contentType: 'note',
+        noteType: 'organic',
+        noteId: `note_pf_${s}`,
+        baseProfileId: 'bp1',
+        title: `预检样例${s}标题文字`,
+        image: '001.jpg',
+        publishStatus: 'ready',
+        qcPassed: true,
+        checked: true,
+      });
+    }
+    st.queue.push({
+      id: 'q_pf_claim',
+      contentType: 'note',
+      noteType: 'organic',
+      noteId: 'note_pf_ok',
+      baseProfileId: 'bp1',
+      title: '预检待认领样例标题',
+      image: '001.jpg',
+      publishStatus: 'pending_claim',
+      qcPassed: true,
+      checked: false,
+    });
+  });
+
+  // 1) 队列 QC 轻量预检：缺首图 / 缺实况媒体拦截；pending_claim 保留不误判
+  env.store.mutate((st) => {
+    const nImg = st.graphicNotes.find((n) => n.id === 'note_pf_img');
+    nImg.images = ['missing_pf_001.jpg'];
+    st.queue.find((q) => q.id === 'q_pf_img').image = 'missing_pf_001.jpg';
+    const nLive = st.graphicNotes.find((n) => n.id === 'note_pf_live');
+    nLive.hasLivePhoto = true;
+    nLive.liveMedia = [];
+  });
+  let full = env.service.getFullState();
+  assert.equal(full.queue.find((q) => q.id === 'q_pf_img').qcPassed, false);
+  assert.ok(full.queue.find((q) => q.id === 'q_pf_img').qcError.includes('首图文件不存在'));
+  assert.equal(full.queue.find((q) => q.id === 'q_pf_live').qcPassed, false);
+  assert.ok(full.queue.find((q) => q.id === 'q_pf_live').qcError.includes('实况媒体素材'));
+  assert.equal(full.queue.find((q) => q.id === 'q_pf_claim').publishStatus, 'pending_claim');
+  assert.equal(full.queue.find((q) => q.id === 'q_pf_ok').qcPassed, true);
+
+  // 2) 关联商品已下架 / 底价异常均被队列 QC 拦截
+  env.store.mutate((st) => { st.baseProfiles.find((p) => p.id === 'bp1').publishStatus = 'delisted'; });
+  full = env.service.getFullState();
+  assert.equal(full.queue.find((q) => q.id === 'q_pf_ok').qcPassed, false);
+  assert.ok(full.queue.find((q) => q.id === 'q_pf_ok').qcError.includes('已下架'));
+  env.store.mutate((st) => {
+    const bp = st.baseProfiles.find((p) => p.id === 'bp1');
+    bp.publishStatus = 'published';
+    bp.minPrice = 0;
+  });
+  full = env.service.getFullState();
+  assert.equal(full.queue.find((q) => q.id === 'q_pf_ok').qcPassed, false);
+  assert.ok(full.queue.find((q) => q.id === 'q_pf_ok').qcError.includes('底价配置异常'));
+
+  // 恢复正常后派发任务，再在派发后篡改状态验证执行期复检
+  env.store.mutate((st) => {
+    const bp = st.baseProfiles.find((p) => p.id === 'bp1');
+    bp.publishStatus = 'published';
+    bp.minPrice = 15;
+    const nImg = st.graphicNotes.find((n) => n.id === 'note_pf_img');
+    nImg.images = ['001.jpg', '002.jpg', '003.jpg'];
+    st.queue.find((q) => q.id === 'q_pf_img').image = '001.jpg';
+    const nLive = st.graphicNotes.find((n) => n.id === 'note_pf_live');
+    nLive.hasLivePhoto = false;
+    nLive.liveMedia = [];
+  });
+  env.service.getFullState();
+  const mkPublishTask = (qid) => env.service.dispatchTask({
+    command: 'publish_product',
+    prompt: `预检测试 ${qid}`,
+    contextRefs: { queueIds: [qid] },
+  });
+  const tImg = mkPublishTask('q_pf_img');
+  const tLive = mkPublishTask('q_pf_live');
+  const tDelisted = mkPublishTask('q_pf_delisted');
+  const tMinPrice = mkPublishTask('q_pf_minprice');
+
+  env.store.mutate((st) => {
+    const nImg = st.graphicNotes.find((n) => n.id === 'note_pf_img');
+    nImg.images = ['missing_after_dispatch.jpg'];
+    st.queue.find((q) => q.id === 'q_pf_img').image = 'missing_after_dispatch.jpg';
+    const nLive = st.graphicNotes.find((n) => n.id === 'note_pf_live');
+    nLive.hasLivePhoto = true;
+    nLive.liveMedia = [];
+  });
+  const rImg = await env.runner.executeTask(tImg.taskId);
+  assert.equal(rImg.status, 'failed');
+  assert.ok(rImg.error.includes('首图文件不存在'), rImg.error);
+  const rLive = await env.runner.executeTask(tLive.taskId);
+  assert.equal(rLive.status, 'failed');
+  assert.ok(rLive.error.includes('实况媒体素材'), rLive.error);
+
+  env.store.mutate((st) => { st.baseProfiles.find((p) => p.id === 'bp1').publishStatus = 'delisted'; });
+  const rDelisted = await env.runner.executeTask(tDelisted.taskId);
+  assert.equal(rDelisted.status, 'failed');
+  assert.ok(rDelisted.error.includes('已下架'), rDelisted.error);
+
+  env.store.mutate((st) => {
+    const bp = st.baseProfiles.find((p) => p.id === 'bp1');
+    bp.publishStatus = 'published';
+    bp.minPrice = 0;
+  });
+  const rMinPrice = await env.runner.executeTask(tMinPrice.taskId);
+  assert.equal(rMinPrice.status, 'failed');
+  assert.ok(rMinPrice.error.includes('底价配置异常'), rMinPrice.error);
+  assert.equal(calls.length, 0, '预检拦截后严禁调用任何发布脚本');
+});
+
+test('发布前视觉预检：DSH 视觉模型判穿帮时阻断发布且不调用发布脚本', async () => {
+  const scriptCalls = [];
+  const qaCtx = {
+    get(key) {
+      if (key === 'agentDefaultModel') {
+        return { currentSelection: () => ({ provider: 'deepseek', model: 'vision-default' }) };
+      }
+      if (key === 'attachments') {
+        return { saveImage: async () => ({ id: 'att_qa_1' }) };
+      }
+      if (key === 'llm') {
+        return {
+          prepareCall: async (reqCfg) => ({
+            config: { ...reqCfg, model: 'vision-test' },
+            stream: async function* () {
+              yield { type: 'text-delta', text: JSON.stringify({ passed: false, score: 30, issues: ['镜头孔位不一致'], summary: '外观明显穿帮' }) };
+              yield { type: 'finish', reason: { kind: 'stop' } };
+            },
+          }),
+        };
+      }
+      return null;
+    },
+  };
+  const env = makeEnv(async (scriptName) => {
+    scriptCalls.push(scriptName);
+    return { ok: true, douyinNoteId: '7799000000000007777' };
+  }, { getDshCtx: () => qaCtx });
+  env.store.mutate((st) => {
+    const bp = st.baseProfiles.find((p) => p.id === 'bp1');
+    bp.publishStatus = 'published';
+    bp.douyinProductId = '3857000000000000002';
+    st.graphicNotes.push({
+      id: 'note_pf_visual',
+      contentType: 'note',
+      noteType: 'organic',
+      baseProfileId: 'bp1',
+      title: '视觉预检实况穿帮拦截测试篇',
+      body: '测试正文内容',
+      hashtags: ['手机壳'],
+      images: ['001.jpg', '002.jpg', '003.jpg'],
+      hasLivePhoto: true,
+      liveMedia: [{ image: '001.jpg', video: '', isLive: true }],
+      publishStatus: 'unpublished',
+    });
+    st.queue.push({
+      id: 'q_pf_visual',
+      contentType: 'note',
+      noteType: 'organic',
+      noteId: 'note_pf_visual',
+      baseProfileId: 'bp1',
+      title: '视觉预检实况穿帮拦截测试篇',
+      image: '001.jpg',
+      publishStatus: 'ready',
+      qcPassed: true,
+      checked: true,
+    });
+  });
+  env.service.getFullState();
+  const task = env.service.dispatchTask({
+    command: 'publish_product',
+    prompt: '视觉预检测试',
+    contextRefs: { queueIds: ['q_pf_visual'] },
+  });
+  const res = await env.runner.executeTask(task.taskId);
+  assert.equal(res.status, 'failed');
+  assert.ok(res.error.includes('视觉预检未通过') && res.error.includes('镜头孔位不一致'), res.error);
+  assert.equal(scriptCalls.length, 0, '视觉预检未通过后严禁调用发布脚本');
+  assert.equal(env.store.read().queue.find((q) => q.id === 'q_pf_visual').publishStatus, 'failed');
+});
+
+test('自动驾驶登录态：陈旧 waiting_auth 不误报，真实失效返回扫码/直达登录页并可确认已登录恢复', async () => {
+  const { createHttpHandler } = await import('../core/http-handler.mjs');
+  const env = makeEnv(async () => ({ ok: true }));
+  const handler = createHttpHandler({ store: env.store, service: env.service, runner: env.runner });
+  const callApi = async (method, route, bodyObj = null) => {
+    let statusCode = 200;
+    let body = '';
+    const rawBody = bodyObj ? Buffer.from(JSON.stringify(bodyObj)) : null;
+    const req = {
+      method,
+      url: `/ecom-autopilot${route}`,
+      headers: rawBody ? { 'content-type': 'application/json' } : {},
+      async *[Symbol.asyncIterator]() { if (rawBody) yield rawBody; },
+    };
+    const res = {
+      writeHead(code) { statusCode = code; },
+      end(chunk) { body += String(chunk || ''); },
+    };
+    await handler(req, res);
+    return { statusCode, json: JSON.parse(body) };
+  };
+  const now = Date.now();
+  const isoAgo = (ms) => new Date(now - ms).toISOString();
+
+  // 1) 陈旧 waiting_auth（超过 30 分钟且之后有成功任务）不得误报登录失效
+  env.store.mutate((st) => {
+    st.tasks.unshift(
+      {
+        taskId: 't_stale_auth',
+        command: 'generate_image',
+        status: 'waiting_auth',
+        updatedAt: isoAgo(3 * 86400000),
+        authPrompt: { reason: '旧登录提示', authUrl: 'https://jimeng.jianying.com/ai-tool/generate/', authImage: 'auth_old.png' },
+      },
+      { taskId: 't_done_after', command: 'fetch_metrics', status: 'done', updatedAt: isoAgo(86400000) },
+    );
+  });
+  const prevStale = await callApi('GET', '/autopilot/preview');
+  assert.equal(prevStale.statusCode, 200);
+  assert.equal(prevStale.json.data.actions.some((a) => a.type === 'wait_auth'), false, '陈旧 waiting_auth 不得让确认弹窗误报登录失效');
+  const fullStale = env.service.getFullState();
+  assert.equal(fullStale.tasks.find((t) => t.taskId === 't_stale_auth').status, 'failed', '陈旧等待任务在读模型里不得继续显示为待登录');
+  assert.equal(fullStale.tasks.find((t) => t.taskId === 't_stale_auth').authPrompt, null);
+
+  // 2) 真实新鲜 waiting_auth：预览须返回二维码/直达登录页/已登录刷新入口
+  const freshAt = isoAgo(60 * 1000);
+  env.store.mutate((st) => {
+    st.tasks.unshift({
+      taskId: 't_fresh_auth',
+      command: 'publish_product',
+      status: 'waiting_auth',
+      updatedAt: freshAt,
+      contextRefs: { publishPlatform: 'douyin' },
+      authPrompt: {
+        reason: '抖店需要扫码登录',
+        authUrl: 'https://fxg.jinritemai.com/login/common',
+        authImage: 'auth_qr_fresh.png',
+        qrDetected: true,
+        capturedAt: freshAt,
+      },
+    });
+    st.queue.push({
+      id: 'q_wait_auth_fresh',
+      contentType: 'note',
+      title: '等待登录的发布条目',
+      image: '001.jpg',
+      publishStatus: 'waiting_auth',
+      qcPassed: true,
+      checked: true,
+    });
+  });
+  const prevFresh = await callApi('GET', '/autopilot/preview');
+  const waitAct = prevFresh.json.data.actions.find((a) => a.type === 'wait_auth');
+  assert.ok(waitAct && waitAct.auth, '真实登录失效时预览须返回 auth 登录信息');
+  assert.equal(waitAct.auth.authUrl, 'https://fxg.jinritemai.com/login/common');
+  assert.equal(waitAct.auth.authImage, 'auth_qr_fresh.png');
+  assert.equal(waitAct.auth.qrDetected, true);
+  assert.ok(
+    Array.isArray(waitAct.auth.loginPages) && waitAct.auth.loginPages.some((p) => p.loginUrl),
+    '须附带已启用平台的直达登录页链接',
+  );
+
+  // 3) 点击「已登录」：归档等待任务、释放等待中的队列项并恢复正常巡航预览
+  const cleared = await callApi('POST', '/autopilot/auth-resolved', {});
+  assert.equal(cleared.statusCode, 200);
+  assert.ok(cleared.json.data.clearedTasks >= 1);
+  const stAfter = env.store.read();
+  assert.equal(stAfter.tasks.find((t) => t.taskId === 't_fresh_auth').status, 'failed');
+  assert.equal(stAfter.queue.find((q) => q.id === 'q_wait_auth_fresh').publishStatus, 'ready');
+  const prevRecovered = await callApi('GET', '/autopilot/preview');
+  assert.equal(prevRecovered.json.data.actions.some((a) => a.type === 'wait_auth'), false, '确认已登录后预览不得再提示登录失效');
+
+  // 4) 前端防回归：确认弹窗内嵌登录二维码/登录页链接/已登录按钮；首页登录待办直达扫码页
+  const clientSrc = fs.readFileSync(new URL('../client.js', import.meta.url), 'utf8');
+  assert.ok(
+    clientSrc.includes('id="eaApAuthResolvedBtn"')
+      && clientSrc.includes('/autopilot/auth-resolved')
+      && clientSrc.includes('去登录 ↗')
+      && clientSrc.includes('au.loginPages')
+      && clientSrc.includes('登录二维码截图')
+      && clientSrc.includes('id="eaDashAuthLoginBtn"')
+      && clientSrc.includes('data-open-task-session="\' + esc(authTask0.taskId) + \'"'),
+    '登录失效交互须提供直达扫码登录页/平台登录链接与「已登录」一键刷新恢复',
+  );
 });

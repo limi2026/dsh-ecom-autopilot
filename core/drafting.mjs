@@ -7,7 +7,6 @@ import {
   FABE_SLIDE_SPECS,
   computeSellingPointsHash,
   extractSellingPointsFromAttributes,
-  normalizeAfterSearchKeywords,
   normalizeAudienceProfile,
   normalizeAudienceTags,
   normalizeContentAngle,
@@ -607,6 +606,7 @@ async function callFastDshModel(dshCtx, {
   let detectedReasoning = false;
   let detectedOnlyReasoning = false;
   let detectedModelMaxTokens = 0;
+  let effectiveMaxTokens = maxTokens;
   let text = '';
   let reasoningChars = 0;
   try {
@@ -652,16 +652,21 @@ async function callFastDshModel(dshCtx, {
         detectedOnlyReasoning = Boolean(rInfo && (rInfo.onlyReasoning || (rInfo.supports && rInfo.canDisableThinking === false)));
         detectedModelMaxTokens = Number(mInfo?.maxTokens) || 0;
         const effort = pickEffort(rInfo, thinkingLevel);
-        return { ...controls, ...(effort === undefined ? {} : { reasoningEffort: effort }) };
+        // 推理型默认模型（如 DeepSeek-V4.1-Flash / hy4flash-free）的 maxTokens 包含思考过程，必须留足配额防止思考耗尽正文；
+        // 必须在 prepareCall 内一次算定：DSH 的 call.stream 会校验 config 与 resolvedConfig 逐字段一致，事后改写会抛 INVALID_PREPARED_CALL
+        const modelCap = detectedModelMaxTokens > 0 ? detectedModelMaxTokens : 64000;
+        const minReasoningBudget = detectedOnlyReasoning
+          ? (_retried ? 32768 : 24576)
+          : (detectedReasoning ? (_retried ? 16384 : 12288) : (Number(controls.maxTokens) || maxTokens));
+        effectiveMaxTokens = Math.min(modelCap, Math.max(Number(controls.maxTokens) || maxTokens, minReasoningBudget));
+        return {
+          ...controls,
+          maxTokens: effectiveMaxTokens,
+          ...(effort === undefined ? {} : { reasoningEffort: effort }),
+        };
       },
     );
-
-    // 推理型默认模型（如 hy4flash-free / DeepSeek Reasoner）的 maxTokens 包含思考过程，必须留足配额防止思考耗尽正文
-    const modelCap = detectedModelMaxTokens > 0 ? detectedModelMaxTokens : 64000;
-    const minReasoningBudget = detectedOnlyReasoning
-      ? (_retried ? 32768 : 24576)
-      : (detectedReasoning ? (_retried ? 16384 : 12288) : maxTokens);
-    const effectiveMaxTokens = Math.min(modelCap, Math.max(Number(call?.config?.maxTokens) || maxTokens, minReasoningBudget));
+    effectiveMaxTokens = Number(call?.config?.maxTokens) || effectiveMaxTokens;
 
     // 双重超时保护：流式有数据返回时不中途误杀，无响应超过 idleMs 或总时长超硬上限才中止
     const effectiveHardMs = detectedOnlyReasoning
@@ -686,7 +691,6 @@ async function callFastDshModel(dshCtx, {
       : [{ type: 'text', text: user }];
     for await (const chunk of call.stream({
       ...call.config,
-      maxTokens: effectiveMaxTokens,
       system,
       messages: [{ role: 'user', content: msgContent, source: { kind: 'dsh-ecom-autopilot' } }],
       sessionId: DRAFT_SESSION_ID,
@@ -1744,47 +1748,6 @@ export function pickNextContentAngle({ preferredAngle = '', viralBlueprint = nul
   return bestKey;
 }
 
-export function buildAfterSearchKeywords({
-  profile = null,
-  sellingPoints = [],
-  audience = null,
-  viralBlueprint = null,
-  negativeKeywords = [],
-} = {}) {
-  const spList = (Array.isArray(sellingPoints) && sellingPoints.length > 0 ? sellingPoints : resolveSellingPoints(profile))
-    .map((s) => sanitizeText(s, negativeKeywords).replace(/\s+/g, ''))
-    .filter((s) => s.length >= 2);
-  const isMagSafe = /(磁吸|MagSafe)/i.test(`${profile?.title || ''} ${spList.join(' ')}`);
-  const audTags = normalizeAudienceTags(audience?.audienceTags || profile?.audienceProfile?.audienceTags, []);
-  const modelRaw = audTags.find((t) => /iPhone|苹果|18|17|16|promax|pm/i.test(t))
-    || (String(profile?.title || '').match(/(?:iPhone|苹果)\s*\d+\s*(?:Pro\s*Max|Pro|PM)?/i)?.[0] || '');
-  const modelCompact = modelRaw.replace(/\s+/g, '').replace(/iPhone/i, '').replace(/苹果/, '').replace(/promax/i, 'pm').slice(0, 6) || '新机';
-  const colorMatch = String(profile?.title || profile?.shortTitle || '').match(/(勃艮第红|酒红|透明|磨砂|透黑|沙漠金|钛色|冰透)/);
-  const colorWord = colorMatch ? colorMatch[1] : '';
-  const isCase = /壳|保护套/.test(`${profile?.title || ''} ${profile?.category || ''}`);
-  const genericFiller = /^(好物分享|实拍测评|好物推荐|日常分享|实用好物|手机壳推荐|好物开箱|开箱实测)$/;
-
-  const rawCandidates = [
-    ...(Array.isArray(viralBlueprint?.searchKeywords) ? viralBlueprint.searchKeywords : []),
-    colorWord && isCase ? `${colorWord}配壳` : '',
-    isCase && spList[0] ? `${modelCompact}${formatShellPhrase(spList[0])}` : '',
-    isCase ? `${modelCompact}手机壳怎么选` : '',
-    isCase && spList[1] ? `${spList[1]}手机壳` : '',
-    ...audTags.filter((t) => /壳|配色|防摔|镜头|透明|磨砂|手滑|新机/.test(t)),
-    isCase ? `${modelCompact}透明壳` : `${(profile?.shortTitle || '').replace(/\s+/g, '').slice(0, 8)}实测`,
-  ];
-
-  const out = [];
-  for (const raw of rawCandidates) {
-    const clean = stripFalseMagText(String(raw || '').replace(/^#+|\s+/g, ''), isMagSafe, negativeKeywords).slice(0, 12);
-    if (clean.length < 3 || genericFiller.test(clean)) continue;
-    if (!checkBannedWords(clean).ok) continue;
-    if (!out.includes(clean)) out.push(clean);
-    if (out.length >= 3) break;
-  }
-  return out;
-}
-
 function normalizeOpeningKey(title = '') {
   return String(title || '').toLowerCase().replace(/[\s\p{P}\p{S}]+/gu, '').slice(0, 10);
 }
@@ -1974,17 +1937,8 @@ function buildStoryArcNoteDraft({
     bpSlides[4] || 'P5 互动氛围：真实上手实拍并抛出评论区讨论话题',
   ];
 
-  const afterSearchKeywords = buildAfterSearchKeywords({
-    profile,
-    sellingPoints,
-    audience,
-    viralBlueprint,
-    negativeKeywords,
-  });
-
   const hashtags = [
     ...audTags.slice(0, 6),
-    ...afterSearchKeywords,
     ...(audience?.interestTopics || []).slice(0, 3),
     ...sellingPoints.slice(0, 2),
     /壳|保护套/.test(`${profile?.title || ''} ${profile?.category || ''}`) ? '手机壳避坑' : '真实实测',
@@ -2001,7 +1955,6 @@ function buildStoryArcNoteDraft({
     slideHints,
     body: clean(built.body).slice(0, 420),
     hashtags,
-    afterSearchKeywords,
   };
 }
 
@@ -2047,11 +2000,6 @@ export async function deconstructViralBlueprint({
     commentPainPoints.push(...(painPool.length > 0 ? painPool : ['日常防摔与手感能否兼顾', '真实上机透度与色差如何']).slice(0, 3));
   }
 
-  const hashWords = (combined.match(/#([^\s#]{2,12})/g) || []).map((m) => m.slice(1));
-  const topicWords = (combined.match(/(?:iPhone\s*\d+(?:\s*Pro\s*Max|\s*Pro|PM)?|苹果\d+|勃艮第红|透明壳|磨砂壳|防摔壳|手机壳避坑|镜头防护|新机配壳|手机壳)/gi) || [])
-    .map((s) => s.replace(/\s+/g, ''));
-  const fallbackSearchKeywords = normalizeAfterSearchKeywords([...hashWords, ...topicWords], []);
-
   const fallbackHookFormula = title
     ? `「${angleMeta.label}」钩子：仿写「${title.slice(0, 22)}」的反差/悬念句式，替换本品核心卖点`
     : `「${angleMeta.label}」反差结论 + 具体数字/痛点钩子`;
@@ -2071,15 +2019,14 @@ export async function deconstructViralBlueprint({
     angleType: fallbackAngle,
     slideStructure: fallbackSlideStructure,
     commentPainPoints,
-    searchKeywords: fallbackSearchKeywords,
   });
   let engine = 'viral-blueprint-rules';
 
   if (dshCtx && (title || sourceText)) {
     const sys = [
-      '你是抖音/小红书爆款内容结构拆解专家。请把用户导入的爆款参考拆解为可直接复刻的「内容骨架 JSON」（不要照抄原品牌，只提炼结构、钩子公式、分页逻辑、评论区高频痛点与高搜索长尾词）。',
+      '你是抖音/小红书爆款内容结构拆解专家。请把用户导入的爆款参考拆解为可直接复刻的「内容骨架 JSON」（不要照抄原品牌，只提炼结构、钩子公式、分页逻辑与评论区高频痛点）。',
       '只输出一个合法 JSON 对象，字段：',
-      '{"hookFormula":"一句话标题/封面钩子公式(<=60字)","angleType":"color_compare|pitfall_list|real_test|honest_dissuade|poll_help","slideStructure":["P1...","P2...","P3...","P4...","P5..."],"commentPainPoints":["评论区高频疑问/痛点(<=5条)"],"searchKeywords":["最多3个适合抖音看后搜的长尾短词(每词3~10字)"],"deconstructedPrompt":"60~120字可直接指导复刻的结构与画面指令"}',
+      '{"hookFormula":"一句话标题/封面钩子公式(<=60字)","angleType":"color_compare|pitfall_list|real_test|honest_dissuade|poll_help","slideStructure":["P1...","P2...","P3...","P4...","P5..."],"commentPainPoints":["评论区高频疑问/痛点(<=5条)"],"deconstructedPrompt":"60~120字可直接指导复刻的结构与画面指令"}',
     ].join('\n');
     const usr = [
       `内容载体：${contentType}`,
@@ -2399,18 +2346,10 @@ export async function planGraphicNoteSet({
     const finalLockedBody = varGuide.axis === 'structure' && varGuide.structureBody
       ? varGuide.structureBody
       : lockedBody;
-    const lockedAfterSearch = buildAfterSearchKeywords({
-      profile,
-      sellingPoints,
-      audience,
-      viralBlueprint,
-      negativeKeywords,
-    });
     return {
       paradigm: safeParadigm,
       noteType: resolvedNoteType,
       contentAngle: activeAngle,
-      afterSearchKeywords: lockedAfterSearch,
       imageMode: imageMode === 'reuse_set' ? 'reuse_set' : (imageMode === 'cover_only' ? 'cover_only' : 'ai_ugc'),
       imageEditMode: safeEditMode,
       aspectRatio: '3:4',
@@ -2438,7 +2377,7 @@ export async function planGraphicNoteSet({
     '- 正文 140~260 字（分 3 小段自然大白话）：第 1 段给真实对比/踩坑/实测钩子；第 2 段给可验证的具体细节感受；第 3 段主动交代 1 条适用边界或劝退点（如无磁吸则劝退重度无线充党），并以 1 句低门槛评论提问收尾撬动互动。',
   ].join('\n');
 
-  // Step 4: 5 大高流母题 + 滑屏叙事基线（含反模板开头重复、坦诚劝退边界、评论钩子与看后搜词）
+  // Step 4: 5 大高流母题 + 滑屏叙事基线（含反模板开头重复、坦诚劝退边界与评论钩子）
   const storyDraft = buildStoryArcNoteDraft({
     angleKey: activeAngle,
     profile,
@@ -2455,7 +2394,6 @@ export async function planGraphicNoteSet({
   const defaultTitle = storyDraft.title;
   const defaultBody = storyDraft.body;
   const defaultHashtags = storyDraft.hashtags;
-  let afterSearchKeywords = storyDraft.afterSearchKeywords;
 
   const fallbackItems = entries.map((entry, idx) => {
     const slotNum = Number.isInteger(entry.index) ? entry.index : idx;
@@ -2513,9 +2451,9 @@ export async function planGraphicNoteSet({
     '你是抖音/小红书高完读高互动内容电商策划总监。必须严格遵循「产品卖点 → 目标人群标签 → 高流内容母题 → 滑屏叙事图文 + 真实信任正文」链路，彻底杜绝干瘪模板填空。',
     COLLOQUIAL_DOUYIN_STYLE_GUIDE,
     '只输出一个合法 JSON 对象，不要额外解释。',
-    'JSON 结构：{"alignedAudience":"确认锁定的核心目标人群(须与输入一致)","usedScene":"本次重点切入的人群使用场景","title":"高停滑真实口语标题(14~26字，严禁与已用开头雷同)","body":"140~260字分段真实正文（含具体对比/实测细节 + 1条坦诚劝退边界 + 1句低门槛评论区提问）","hashtags":["5~6个高频精准人群与长尾搜索话题标签，不带#"],"afterSearchKeywords":["最多3个适合抖音看后搜配置的高意图长尾短词，每词3~10字，禁止填好物分享等泛词"],"styleTheme":"整组3:4真实手机实拍质感描述(20~40字)","items":[{"index":0,"imageType":"封面图|痛点对比图|细节验证图|坦诚结论图|互动氛围图","overlayCopy":"按滑屏叙事每页放4~14字不同信息短标（禁止多页重复卖点）","imagePrompt":"70~130字3:4真人手机实拍保真扩图提示词"}]}',
+    'JSON 结构：{"alignedAudience":"确认锁定的核心目标人群(须与输入一致)","usedScene":"本次重点切入的人群使用场景","title":"高停滑真实口语标题(14~26字，严禁与已用开头雷同)","body":"140~260字分段真实正文（含具体对比/实测细节 + 1条坦诚劝退边界 + 1句低门槛评论区提问）","hashtags":["5~6个高频精准人群与长尾搜索话题标签，不带#"],"styleTheme":"整组3:4真实手机实拍质感描述(20~40字)","items":[{"index":0,"imageType":"封面图|痛点对比图|细节验证图|坦诚结论图|互动氛围图","overlayCopy":"按滑屏叙事每页放4~14字不同信息短标（禁止多页重复卖点）","imagePrompt":"70~130字3:4真人手机实拍保真扩图提示词"}]}',
     '最高红线（人群一致 + 反模板重复 + 真实克制）：',
-    `1) 目标人群已由卖点锁定为「${audience.coreAudience}」（${audience.audienceSummary}）。标题、配图文案、正文、话题与看后搜词必须严格服务该人群，严禁偏离；`,
+    `1) 目标人群已由卖点锁定为「${audience.coreAudience}」（${audience.audienceSummary}）。标题、配图文案、正文与话题必须严格服务该人群，严禁偏离；`,
     `2) 本篇内容母题强制锁定为「${activeAngleMeta.label}（${activeAngle}）」：${activeAngleMeta.directive}；图文类型：${resolvedNoteType === 'organic' ? '非挂车养号互动图文（正文自然聊干货与互动，严禁提左下角/小黄车/买链接）' : '挂车带货图文（正文先给干货与坦诚边界，结尾再轻带左下角同款）'}；`,
     '3) 爆款骨架参考若存在，必须复刻其钩子公式、分页叙事节奏并正面回答评论区高频痛点，但严禁照抄原品牌或偏离本品目标人群；',
     '4) 严禁杜撰商品未标注的材质或磁吸参数，严禁广告法违禁词（第一、绝对、最便宜、顶级、永久不发黄、100%、摔不坏等）；',
@@ -2530,7 +2468,7 @@ export async function planGraphicNoteSet({
     .slice(0, 10);
   const viralClause = viralRef
     ? (viralBlueprint
-      ? `【爆款结构骨架复刻（仅复刻结构与痛点，替换本品卖点）】原爆款：${viralRef.title}\n- 钩子公式：${viralBlueprint.hookFormula}\n- 分页骨架：${viralBlueprint.slideStructure.join(' → ')}\n- 评论高频痛点：${viralBlueprint.commentPainPoints.join(' / ')}\n- 高热搜索词：${viralBlueprint.searchKeywords.join('、')}`
+      ? `【爆款结构骨架复刻（仅复刻结构与痛点，替换本品卖点）】原爆款：${viralRef.title}\n- 钩子公式：${viralBlueprint.hookFormula}\n- 分页骨架：${viralBlueprint.slideStructure.join(' → ')}\n- 评论高频痛点：${viralBlueprint.commentPainPoints.join(' / ')}`
       : `爆款结构参考（仅借鉴节奏与构图，严禁改变目标人群）：${viralRef.title} / ${viralRef.deconstructedPrompt}`)
     : '';
   const user = [
@@ -2543,7 +2481,7 @@ export async function planGraphicNoteSet({
     cleanOpenings.length > 0 ? `【严禁复用的近期已用标题开头】${cleanOpenings.join(' / ')}` : '',
     `商品名称：${profile?.title || profile?.shortTitle || ''}`,
     viralClause,
-    `配图模式：${imageMode === 'reuse_set' ? '复用商品套图（重点写好高信息量标题、分段正文、看后搜词与话题）' : imageMode === 'cover_only' ? '仅生成 1 张 3:4 封面（其余沿用旧图）' : `生成 ${entries.length} 张 3:4 滑屏叙事组图`}`,
+    `配图模式：${imageMode === 'reuse_set' ? '复用商品套图（重点写好高信息量标题、分段正文与话题）' : imageMode === 'cover_only' ? '仅生成 1 张 3:4 封面（其余沿用旧图）' : `生成 ${entries.length} 张 3:4 滑屏叙事组图`}`,
     `用户补充要求：${userPrompt || `围绕目标人群，以「${activeAngleMeta.label}」母题创作高信息量${resolvedNoteType === 'organic' ? '非挂车互动' : '挂车带货'}图文`}`,
   ].filter(Boolean).join('\n');
 
@@ -2566,8 +2504,6 @@ export async function planGraphicNoteSet({
             .filter((h, i, arr) => h && checkBannedWords(h).ok && arr.indexOf(h) === i)
             .slice(0, 6)
           : [];
-        const candAfterSearch = normalizeAfterSearchKeywords(parsed.afterSearchKeywords, [])
-          .filter((k) => checkBannedWords(k).ok);
         const candCoverCopy = Array.isArray(parsed.items) && parsed.items[0]
           ? sanitizeText(parsed.items[0].overlayCopy || '', negativeKeywords).slice(0, 18)
           : '';
@@ -2589,7 +2525,6 @@ export async function planGraphicNoteSet({
           if (candTitle.length >= 6 && checkBannedWords(candTitle).ok && !openingDup) title = candTitle;
           if (candBody.length >= 40 && checkBannedWords(candBody).ok) body = candBody;
           if (candTags.length > 0) hashtags = candTags;
-          if (candAfterSearch.length > 0) afterSearchKeywords = candAfterSearch;
           if (parsed.usedScene) {
             const cleanSc = sanitizeText(parsed.usedScene, negativeKeywords).slice(0, 40);
             if (cleanSc.length >= 3) usedScene = cleanSc;
@@ -2657,7 +2592,6 @@ export async function planGraphicNoteSet({
     paradigm: safeParadigm,
     noteType: resolvedNoteType,
     contentAngle: activeAngle,
-    afterSearchKeywords,
     imageMode: imageMode === 'reuse_set' ? 'reuse_set' : (imageMode === 'cover_only' ? 'cover_only' : 'ai_ugc'),
     imageEditMode: safeEditMode,
     aspectRatio: '3:4',
@@ -4469,7 +4403,7 @@ export const VALUE_FORMULA_META = {
     defaultCoverStyle: 'clean',
     lever: '小红书 2k~4k 赞验证的零广告感「极简配色晒单 + 留白一句话补工艺」：用极致干净的真机配色实拍+一句大白话卖点留白，逼评论区主动追问厚不厚/防摔吗/留指纹吗/求链接',
     visualHammer: '全套 100% 纯图无字（coverStyle="clean", coverLines=[]），同场景多角度手持连拍（图1~2背面手持配色质感 → 侧边全包按键/拍照键特写 → 拆壳高透背板细节），严禁混入任何痛点丑图或花字贴纸',
-    copyDirective: '必须使用 coverStyle="clean" 且 coverLines=[]、slidePlan 全部 overlayCopy=""！标题极简 6~18 字（如「极简主义 冰川蓝」「苹果18勃艮第红搭透黑壳无敌了」「勃艮第酒红色百看不腻诶，太高级了～」），零营销套话；正文极致克制 6~38 字、仅用 1 句大白话随口补 1 个核心结构/质感卖点（如「还是全包拍照键滴」「还是全包软壳！」「软边透明背板的适配度太高了，高透背板完全不泛白」），绝不写长文不推销，把厚薄/指纹/防摔留给评论区自然追问，置顶神评再温和接答与补款',
+    copyDirective: '必须使用 coverStyle="clean" 且 coverLines=[]、slidePlan 全部 overlayCopy=""！标题极简 6~18 字（如「极简主义 冰川蓝」「苹果18勃艮第红搭透黑壳无敌了」「勃艮第酒红色百看不腻诶，太高级了～」），零营销套话；正文极致克制 6~38 字、仅用 1 句大白话随口补 1 个核心结构/质感卖点（如「还是全包拍照键滴」「还是全包软壳！」「软边透明背板的适配度太高了，高透背板完全不泛白」），绝不写长文不推销，把厚薄/指纹/防摔留给评论区自然追问',
   },
   颜值氛围: {
     key: '颜值氛围',
@@ -4477,7 +4411,7 @@ export const VALUE_FORMULA_META = {
     defaultCoverStyle: 'clean',
     lever: '纯图氛围直击（零文字遮挡 + 美甲/车内阳光/对镜拍/原色质感）+ 极短金句吃满搜索与推荐流',
     visualHammer: '本品高颜值上机/手持/美甲/车内/对镜实拍图（严禁在封面上乱糊文字！）',
-    copyDirective: '封面纯图无字（coverStyle="clean", coverLines=[]）；标题+正文极致简短真人口语（5~25字，如「美晕」「再说一万次也是勃艮第红颜值的神」「这非常符合我的年少轻狂」），搭配 4~5 个抖音高频搜索大词（#iphone18promax #勃艮第红 #手机壳 #美甲），绝不写导购长文，置顶神评自然承接同款',
+    copyDirective: '封面纯图无字（coverStyle="clean", coverLines=[]）；标题+正文极致简短真人口语（5~25字，如「美晕」「再说一万次也是勃艮第红颜值的神」「这非常符合我的年少轻狂」），搭配 4~5 个抖音高频搜索大词（#iphone18promax #勃艮第红 #手机壳 #美甲），绝不写导购长文',
   },
   反差吐槽: {
     key: '反差吐槽',
@@ -4485,7 +4419,7 @@ export const VALUE_FORMULA_META = {
     defaultCoverStyle: 'douyin_punch',
     lever: '连环翻车反转（原机貌美 vs 劣质壳发灰显丑 → 换回透亮真色救回颜值）+ 高共鸣暴躁吐槽拉满评论',
     visualHammer: '3~4 幕连环翻页对比：图1原机/痛点 → 图2翻车吐槽 → 图3~4本品高清透亮实拍反转，逐图配 4~8 字抖音原生居中白字黑边短字',
-    copyDirective: '使用 coverStyle="douyin_punch"（抖音原生居中白字粗黑边短字，如「貌美原皮」→「这是什么东西啊！」→「换回真酒红才顺眼」），标题与正文用真实暴躁活人口语吐槽买错发灰丑壳/厚重硬壳（15~45字），严禁科普说明书腔，置顶神评自然引出不发灰同款',
+    copyDirective: '使用 coverStyle="douyin_punch"（抖音原生居中白字粗黑边短字，如「貌美原皮」→「这是什么东西啊！」→「换回真酒红才顺眼」），标题与正文用真实暴躁活人口语吐槽买错发灰丑壳/厚重硬壳（15~45字），严禁科普说明书腔',
   },
   多色PK: {
     key: '多色PK',
@@ -4493,7 +4427,7 @@ export const VALUE_FORMULA_META = {
     defaultCoverStyle: 'clean',
     lever: '选择互动投票（二选一 / 全颜色同框你选哪一个）零门槛撬动评论区站队与收藏',
     visualHammer: '干净多图/多角度/多配色上机实拍（严禁糊满广告大字，让原机与壳色本身当主角）',
-    copyDirective: '封面优先纯图无字（coverStyle="clean", coverLines=[]）；标题直接抛互动投票（如「二选一！勃艮第红配透壳还是裸奔」「18PM勃艮第红配壳实拍，你选哪一个？」），正文 ≤35 字轻描 1~2 个手感/透度细节并催评论投票，置顶神评接下单',
+    copyDirective: '封面优先纯图无字（coverStyle="clean", coverLines=[]）；标题直接抛互动投票（如「二选一！勃艮第红配透壳还是裸奔」「18PM勃艮第红配壳实拍，你选哪一个？」），正文 ≤35 字轻描 1~2 个手感/透度细节并催评论投票',
   },
   凡尔赛反转: {
     key: '凡尔赛反转',
@@ -4501,7 +4435,7 @@ export const VALUE_FORMULA_META = {
     defaultCoverStyle: 'clean',
     lever: '一本正经反差幽默 / 晒新机身份热梗（“讨厌炫耀→对了这是新壳”“刚买还不会用”“生日礼物”）零硬广骗点击与玩梗评论',
     visualHammer: '对镜拍/苹果手提袋开箱/日常手持实拍（纯图无字 clean 或 1 行抖音原生红条 douyin_pill）',
-    copyDirective: '用自嘲反转或轻身份梗开场（如「真的很讨厌买了手机就到处炫耀的人，我觉得能打电话就行了，对了这是我刚买的18pm壳」「这18pm怎么用啊」），正文 10~42 字零推销感，封面纯图或 1 行短红条，让画面自然露出本品实拍、置顶神评接同款',
+    copyDirective: '用自嘲反转或轻身份梗开场（如「真的很讨厌买了手机就到处炫耀的人，我觉得能打电话就行了，对了这是我刚买的18pm壳」「这18pm怎么用啊」），正文 10~42 字零推销感，封面纯图或 1 行短红条，让画面自然露出本品实拍',
   },
   贬值账单: {
     key: '贬值账单',
@@ -4517,7 +4451,7 @@ export const VALUE_FORMULA_META = {
     defaultCoverStyle: 'douyin_punch',
     lever: '借大盘新机流量 + 共同硬件焦虑',
     visualHammer: '新机脆皮部位特写（中框漆面 / 拍照键 / 凸起大镜头）或损失实拍',
-    copyDirective: '从全体新机主共鸣的硬件脆皮槽点切入（边框易掉漆、拍照键裸露磕坏、大镜头平放磨花），正文 0 推销克制吐槽，用置顶神评软收割',
+    copyDirective: '从全体新机主共鸣的硬件脆皮槽点切入（边框易掉漆、拍照键裸露磕坏、大镜头平放磨花），正文 0 推销克制吐槽',
   },
   血泪惨状: {
     key: '血泪惨状',
@@ -4578,9 +4512,6 @@ const VIRAL_TOPIC_SYSTEM_PROMPT = `你是抖音搜索 + 小红书 10W+ 真实爆
    - **第 2 层 · 颜色关键词（2~3 个）**：紧扣真机/壳色真实配色，如 \`勃艮第酒红色\` \`冰川蓝\` \`透黑\` \`苹果18颜色\`；
    - **第 3 层 · 品类/工艺精准搜索词（2~3 个）**：直击高意图买单搜索，如 \`iphone18透明手机壳\` \`全包按键手机壳\` \`苹果18手机壳推荐\` \`软边硬背手机壳\`；
    - **第 4 层 · 风格/人群引流泛词（1~2 个）**：如 \`极简手机壳\` \`高级感手机壳\` \`从夯到拉\`（严禁 \`#好物分享\` \`#数码配件\` \`#实用好物\` 等低质泛词）。
-5. **真人置顶神评（12~34字，置顶神评严禁复读痛点，严禁机器人斜杠！）**：
-   - 正文负责吃自然流量，置顶评论像活人随手补一句真话承接转化（如「夯位那个酒红全软壳好多人问，不发灰还软边不刮框🥹」），**绝对禁止出现「左下角/搜同款」斜杠套话！**
-
 【二、三引擎 14 大母公式（无指定方向时 4 条必须跨引擎混搭，至少 2 条来自「借势破权引擎」！）】
 ▶ 引擎 S · 借势榜单 & 跨品合集破权（冷启动最强引擎，优先占 2 条！）：
   1. 「从夯到拉」[大盘破圈]：\`coverStyle: "tier_list"\`，5 档锐评排行榜（透明手机壳从夯到拉 / 勃艮第红配壳从夯到拉），输出 5 行 \`tierRows\` + 逐页短字，强争议拉爆评论收藏；
@@ -4621,15 +4552,10 @@ const VIRAL_COPY_SYSTEM_PROMPT = `你是抖音搜索 + 小红书 10W+ 真人感�
    - 反差吐槽/痛点损失类：**25~65 字**活人短句（仅贬值/回收类自然算账，其余让后 2~3 张本品实拍图自己证明质感）；
    - 禁止看图说话腔（严禁“这个估价对比图…”“上面这张图…”）与廉价过时梗（严禁“香菇难受”“绝绝子”）。
 4. **图文必须露出本品实拍**：整组图文必须包含 ≥2 张本品 M/S 实拍（结构细节 + 上机颜值），眼见为实建信任。
-5. **置顶神评（12~34字，置顶神评严禁复读痛点，严禁斜杠套话！）**：
-   - 像作者自己在评论区随手补一句真话（例：「夯位那个透亮酒红软壳不发灰还护中框，问的人太多了🥹」）；
-   - **绝对禁止出现「左下角/搜同款」这种机器人斜杠！**
-
 【通用硬约束】
 1. 话题标签（hashtags）：严格 **8~12 个 4 层精准标签矩阵**——第1层机型全系列(3~5个，如 苹果18/苹果18p/苹果18pm/苹果18promax) + 第2层颜色词(2~3个，如 勃艮第酒红色/冰川蓝/苹果18颜色) + 第3层品类工艺精准搜索词(2~3个，如 iphone18透明手机壳/全包按键手机壳/苹果18手机壳推荐/软边硬背手机壳) + 第4层风格引流泛词(1~2个，如 极简手机壳/高级感手机壳)，严禁 #好物分享 #数码配件 #实用好物。
-2. 看后搜词（afterSearchKeywords）：2~3 个 ≤12 字真实搜索长尾词（至少含 1 个带机型+颜色/卖点的词，如「18pm勃艮第红软壳」）。
-3. 严禁货架词、广告法违禁词（第一/最/万能等）、违反磁吸事实约束，严禁与近 7 天已有标题雷同。
-4. 只输出严格合法的 JSON，不要任何解释、不要 Markdown 代码块。`;
+2. 严禁货架词、广告法违禁词（第一/最/万能等）、违反磁吸事实约束，严禁与近 7 天已有标题雷同。
+3. 只输出严格合法的 JSON，不要任何解释、不要 Markdown 代码块。`;
 
 export function buildDefaultTierRows({ topic = '', angleTag = '', sellingPoint = '', colorHint = '' } = {}) {
   const colorLabel = String(colorHint || '勃艮第红').slice(0, 8);
@@ -5436,7 +5362,7 @@ export async function generateViralTopicsWithLlm({
   const funnelInstruction = focusedAsset
     ? `【点图定题 · 强锁定封面】：用户已指定这张实拍图作为封面——${focusedAsset.assetId ? `[${focusedAsset.assetId}] ` : ''}名称:${focusedAsset.name}｜角色:${focusedAsset.role || '实拍'}${focusedAsset.visualDesc ? `｜画面:${focusedAsset.visualDesc}` : ''}${focusedAsset.visualHook ? `｜钩子:${focusedAsset.visualHook}` : ''}。全部 ${safeCount} 条选题必须 100% 围绕这张封面真实可见的画面展开，走通「损失钩子→场景桥梁→本品卖点解法与保值算账→自然引流购买」闭环，严禁看图说话腔与只吐槽不带货，并把 coverAssetId 固定设为 "${focusedAsset.assetId || ''}"！`
     : (funnelFocus === 'wide_pain'
-      ? `本次聚焦【大盘破圈带货】：全部 ${safeCount} 条从「贬值账单 / 脆皮槽点 / 血泪惨状 / 生活微剧场」展开，前半段场景痛点抓人，后半段自然过渡到本品对症解法 + 价格锚点，置顶神评必须承接转化（严禁复读痛点）！`
+      ? `本次聚焦【大盘破圈带货】：全部 ${safeCount} 条从「贬值账单 / 脆皮槽点 / 血泪惨状 / 生活微剧场」展开，前半段场景痛点抓人，后半段自然过渡到本品对症解法 + 价格锚点！`
       : (funnelFocus === 'precision'
         ? `本次聚焦【精准种草带货】：全部 ${safeCount} 条从「灾祸分级 / 左右对照 / 配色反转 / 帮选投票」展开，用直观落差 + 本品实拍证据 + 保值账直接促成下单与收藏。`
         : `要求 ${safeCount} 条选题跨母公式分布（每条选用不同公式）：至少 2 条「大盘破圈」+ 其余「精准种草」，但**每条都必须走通「吸睛钩子→场景桥梁→本品卖点解法与实拍信任→自然引导购买」完整带货闭环**！`));
@@ -5469,14 +5395,14 @@ export async function generateViralTopicsWithLlm({
     direction && direction !== benchmarkTitle ? `用户指定选题方向/补充想法：${direction}` : '',
     recentTitleOpenings.length ? `全店近7天已有标题（严禁重复或前10字雷同）：${recentTitleOpenings.slice(0, 12).join(' | ')}` : '',
     mergedNeg.length ? `绝对禁词与合规红线：${mergedNeg.join('、')}` : '',
-    `请直接输出紧凑合法 JSON（不要冗长思考，无指定方向时 4 条必须跨引擎混搭：1~2 条走「从夯到拉/配色怎么搭/跨品好物合集/配件红黑榜」借势破权重，至少 1 条走「素颜晒单」纯图零文字高赞晒单流，其余走「颜值氛围/反差吐槽/多色PK/凡尔赛反转」；有指定方向时 100% 围绕方向展开；innerAssetIds 必含 ≥2 张 M/S 本品实拍，严禁出现“左下角/搜同款”斜杠）：{"topics":[{"topic":"≤22字高互动活人标题(如:苹果18勃艮第红搭透黑壳无敌了 / 极简主义 冰川蓝 / 透明手机壳从夯到拉！)","funnelTier":"大盘破圈|精准种草","angleTag":"素颜晒单|从夯到拉|配色怎么搭|跨品好物合集|配件红黑榜|颜值氛围|反差吐槽|多色PK|凡尔赛反转|贬值账单|脆皮槽点|血泪惨状|灾祸分级|左右对照|生活微剧场","coverStyle":"clean|tier_list|douyin_punch|douyin_pill|xhs_note","coverAssetId":"从清单选1个最贴题封面编号(严禁选空壳当封面！素颜晒单/颜值/榜单/合集优先M/S真机上机实拍;痛点吐槽可用P痛点图)","innerAssetIds":["素颜晒单/颜值氛围禁止选P痛点图! 痛点吐槽最多1张P图","必须选1张M/S对症结构或侧边按键细节图","必须选1张M/S上机或配色信任图"],"coverMatchReason":"≤20字说明封面与选题如何呼应","painTrigger":"≤32字用户视角具体情绪/选壳纠结/损失落差","sellingPoint":"从商品真实卖点中取1个核心词≤10字","title":"活人感图文标题(有封面字时与封面一抛一接绝不复读;素颜晒单6~18字极简高级)","coverLines":["coverStyle=clean时必须返回[]; tier_list写排行榜主标6~12字(如:透明手机壳从夯到拉)+副标(如:实测6款不服来辩); douyin_pill写合集红条; douyin_punch写居中短字"],"tierRows":[{"rank":"夯","label":"本品核心卖点≤10字","sub":"≤12字锐评","highlight":true},{"rank":"顶级","label":"同品类参照款","sub":"锐评"},{"rank":"人上人","label":"大牌溢价款","sub":"锐评"},{"rank":"NPC","label":"鸡肋款","sub":"锐评"},{"rank":"拉完了","label":"踩坑避雷款","sub":"锐评"}],"body":"素颜晒单写6~38字一句随口补核心工艺(如:还是全包拍照键滴/还是全包软壳!/高透背板完全不泛白); 榜单/搭配/跨品合集写35~95字高信息密度清单+争议问句; 吐槽流写25~65字","script":"视频写4~10s脚本,否则留空","hashtags":["8~12个4层精准标签:第1层机型3~5个(苹果18/苹果18p/苹果18pm/苹果18promax)+第2层颜色2~3个(勃艮第酒红色/冰川蓝)+第3层品类工艺2~3个(iphone18透明手机壳/全包按键手机壳/苹果18手机壳推荐)+第4层风格1~2个(极简手机壳/高级感手机壳)"],"afterSearchKeywords":["2~3个≤12字看后搜词(含1个带机型+卖点/颜色词)"],"pinnedComment":"12~34字活人评论区随手安利(自然承接或补充同款款式,严禁复读痛点与出现左下角/搜同款斜杠)","slidePlan":[{"slotIndex":0,"wantRole":"上机实拍|配色展示|痛点损失|手持场景","wantTags":["画面词"],"overlayCopy":"图1封面短字(clean留空)"},{"slotIndex":1,"wantRole":"配色展示|上机实拍|对比实拍|结构防护","wantTags":["高透","原色"],"overlayCopy":"clean留空;榜单/搭配/合集/反差吐槽写4~10字短字"},{"slotIndex":2,"wantRole":"细节特写|结构防护|上机实拍","wantTags":["全包","按键","拍照键","透亮"],"overlayCopy":"clean留空;其他按需短字"},{"slotIndex":3,"wantRole":"手持场景|上机实拍|配色展示","wantTags":["酒红","实拍"],"overlayCopy":""}]}]}`,
+    `请直接输出紧凑合法 JSON（不要冗长思考，无指定方向时 4 条必须跨引擎混搭：1~2 条走「从夯到拉/配色怎么搭/跨品好物合集/配件红黑榜」借势破权重，至少 1 条走「素颜晒单」纯图零文字高赞晒单流，其余走「颜值氛围/反差吐槽/多色PK/凡尔赛反转」；有指定方向时 100% 围绕方向展开；innerAssetIds 必含 ≥2 张 M/S 本品实拍，严禁出现“左下角/搜同款”斜杠）：{"topics":[{"topic":"≤22字高互动活人标题(如:苹果18勃艮第红搭透黑壳无敌了 / 极简主义 冰川蓝 / 透明手机壳从夯到拉！)","funnelTier":"大盘破圈|精准种草","angleTag":"素颜晒单|从夯到拉|配色怎么搭|跨品好物合集|配件红黑榜|颜值氛围|反差吐槽|多色PK|凡尔赛反转|贬值账单|脆皮槽点|血泪惨状|灾祸分级|左右对照|生活微剧场","coverStyle":"clean|tier_list|douyin_punch|douyin_pill|xhs_note","coverAssetId":"从清单选1个最贴题封面编号(严禁选空壳当封面！素颜晒单/颜值/榜单/合集优先M/S真机上机实拍;痛点吐槽可用P痛点图)","innerAssetIds":["素颜晒单/颜值氛围禁止选P痛点图! 痛点吐槽最多1张P图","必须选1张M/S对症结构或侧边按键细节图","必须选1张M/S上机或配色信任图"],"coverMatchReason":"≤20字说明封面与选题如何呼应","painTrigger":"≤32字用户视角具体情绪/选壳纠结/损失落差","sellingPoint":"从商品真实卖点中取1个核心词≤10字","title":"活人感图文标题(有封面字时与封面一抛一接绝不复读;素颜晒单6~18字极简高级)","coverLines":["coverStyle=clean时必须返回[]; tier_list写排行榜主标6~12字(如:透明手机壳从夯到拉)+副标(如:实测6款不服来辩); douyin_pill写合集红条; douyin_punch写居中短字"],"tierRows":[{"rank":"夯","label":"本品核心卖点≤10字","sub":"≤12字锐评","highlight":true},{"rank":"顶级","label":"同品类参照款","sub":"锐评"},{"rank":"人上人","label":"大牌溢价款","sub":"锐评"},{"rank":"NPC","label":"鸡肋款","sub":"锐评"},{"rank":"拉完了","label":"踩坑避雷款","sub":"锐评"}],"body":"素颜晒单写6~38字一句随口补核心工艺(如:还是全包拍照键滴/还是全包软壳!/高透背板完全不泛白); 榜单/搭配/跨品合集写35~95字高信息密度清单+争议问句; 吐槽流写25~65字","script":"视频写4~10s脚本,否则留空","hashtags":["8~12个4层精准标签:第1层机型3~5个(苹果18/苹果18p/苹果18pm/苹果18promax)+第2层颜色2~3个(勃艮第酒红色/冰川蓝)+第3层品类工艺2~3个(iphone18透明手机壳/全包按键手机壳/苹果18手机壳推荐)+第4层风格1~2个(极简手机壳/高级感手机壳)"],"slidePlan":[{"slotIndex":0,"wantRole":"上机实拍|配色展示|痛点损失|手持场景","wantTags":["画面词"],"overlayCopy":"图1封面短字(clean留空)"},{"slotIndex":1,"wantRole":"配色展示|上机实拍|对比实拍|结构防护","wantTags":["高透","原色"],"overlayCopy":"clean留空;榜单/搭配/合集/反差吐槽写4~10字短字"},{"slotIndex":2,"wantRole":"细节特写|结构防护|上机实拍","wantTags":["全包","按键","拍照键","透亮"],"overlayCopy":"clean留空;其他按需短字"},{"slotIndex":3,"wantRole":"手持场景|上机实拍|配色展示","wantTags":["酒红","实拍"],"overlayCopy":""}]}]}`,
   ].filter(Boolean).join('\n');
 
   const buildAgentFallbackPrompt = (reason) => [
     `【Agent 兜底 · 以图定题策划爆款选题】当前宿主默认大模型直连失败（${reason}），请你直接为商品「${ctxInfo.rawName}」（profileId: ${profile?.id || ''}）策划 ${safeCount} 个高质量爆款选题，严禁使用模板或货架词：`,
     userMsg,
     '',
-    `完成后请调用本地 HTTP 接口将每条选题写入工作台（POST /ecom-autopilot/profiles/${encodeURIComponent(profile?.id || '')}/topics/save，body: { topic, funnelTier, angleTag, painTrigger, sellingPoint, title, coverLines, body, hashtags, afterSearchKeywords, pinnedComment, slidePlan }），写完后回复用户刷新即可。`,
+    `完成后请调用本地 HTTP 接口将每条选题写入工作台（POST /ecom-autopilot/profiles/${encodeURIComponent(profile?.id || '')}/topics/save，body: { topic, funnelTier, angleTag, painTrigger, sellingPoint, title, coverLines, body, hashtags, slidePlan }），写完后回复用户刷新即可。`,
   ].join('\n');
 
   const res = await callFastDshModel(dshCtx, {
@@ -5542,10 +5468,6 @@ export async function generateViralTopicsWithLlm({
             maxCount: 12,
           })
           : alignModelHashtags(rawTags, ctxInfo.phoneModel, 8);
-        const afterSearchKeywords = (Array.isArray(item?.afterSearchKeywords) ? item.afterSearchKeywords : [])
-          .map((k) => clean(String(k || '').replace(/^#+/, '').trim()).slice(0, 12))
-          .filter(Boolean)
-          .slice(0, 3);
         const slidePlan = normalizeSlidePlan(item?.slidePlan, carrier === 'video' ? 3 : 5).map((sl) => ({
           ...sl,
           overlayCopy: coverStyle === 'clean' ? '' : clean(sl.overlayCopy || '').slice(0, 24),
@@ -5591,8 +5513,6 @@ export async function generateViralTopicsWithLlm({
           body: stripRoboticSlash(clean(item?.body || '')).slice(0, 700),
           script: stripRoboticSlash(clean(item?.script || '')).slice(0, 700),
           hashtags,
-          afterSearchKeywords,
-          pinnedComment: stripRoboticSlash(clean(item?.pinnedComment || '')).slice(0, 180),
           slideCopies,
           slidePlan,
           scenePreference,
@@ -5636,7 +5556,7 @@ export async function generateViralTopicsWithLlm({
   }
 }
 
-// Step 2（纯 LLM，不用模板）：基于 Step 1 选定的唯一选题与漏斗层级，调用 DSH 默认大模型定向创作文案 + 置顶神评转化话术；失败转 Agent 兜底
+// Step 2（纯 LLM，不用模板）：基于 Step 1 选定的唯一选题与漏斗层级，调用 DSH 默认大模型定向创作文案；失败转 Agent 兜底
 export async function generateCarrierCopyWithLlm({
   dshCtx = null,
   profile,
@@ -5669,8 +5589,8 @@ export async function generateCarrierCopyWithLlm({
   const schemaPrompt = safeCarrier === 'card'
     ? '{"title":"抖店高转化商品卡标题≤56字符单位(严禁违禁词)","coverLines":["首图主大字4~8字","首图副短句6~12字"],"fabeSlides":[{"slotIndex":0,"role":"hook","lines":["主大字","副短句"]},{"slotIndex":1,"role":"F","lines":["核心卖点短句","细节短句"]},{"slotIndex":2,"role":"A","lines":["材质/工艺优势","真实体验"]},{"slotIndex":3,"role":"B","lines":["给用户带来的爽点","日常场景"]},{"slotIndex":4,"role":"E","lines":["真机实拍背书","下单安心点"]}],"slidePlan":[{"slotIndex":0,"intent":"首图钩子","wantRole":"结构防护|细节特写|配色展示|上机实拍|手持场景|对比实拍","wantTags":["2~3个画面关键词如软边/拍照键/酒红"],"overlayCopy":"主大字","needBgSwap":false}],"scenePreference":{"spaceType":"咖啡馆|工位桌搭|居家卧室|居家客厅|居家餐桌|穿衣镜|车内通勤|商务酒店|户外街拍|日常桌面","mood":"画面生活氛围","audienceSignal":"喂给平台的人群标签信号","needBgSwap":false},"visualSuggestion":"≤40字建议优先勾选哪几张商品底图作为主图"}'
     : safeCarrier === 'video'
-      ? '{"title":"8~22字真人感视频标题(大盘破圈要克制悬念感)","coverLines":["4~10字强痛点/情绪大字字幕","可选第二行"],"script":"4~10秒超短高完播分镜脚本(大盘破圈:1秒生活意外/槽点冲击→推近特写痛点→情绪反差; 精准种草:3秒钩子→真机实拍→互动收尾)","body":"15~65字克制真实口语简介(大盘破圈0硬广)","hashtags":["大盘泛词1(如苹果手机)","大盘泛词2(如手机壳)","精准痛点/机型词3","...共5~8个"],"pinnedComment":"15~40字置顶神评软转化话术(发布后放评论区置顶配新壳实拍图精准收割)","coverAssetId":"若未锁定封面则从清单选1个最贴题封面编号","slidePlan":[{"slotIndex":0,"intent":"封面视觉钩子","wantRole":"痛点损失|结构防护|细节特写|配色展示|上机实拍|手持场景|对比实拍","wantTags":["2~3个封面画面词如磨损/拍照键/软边"],"overlayCopy":"封面大字","needBgSwap":false}],"scenePreference":{"spaceType":"居家餐桌|咖啡馆|工位桌搭|居家卧室|居家客厅|穿衣镜|车内通勤|商务酒店|户外街拍|日常桌面","mood":"视频生活氛围","audienceSignal":"喂给平台的人群信号","needBgSwap":false},"visualSuggestion":"≤40字建议选哪张底图/痛点图作封面"}'
-      : '{"title":"8~22字真人感标题(有封面字时与封面一抛一接，严禁货架词)","coverStyle":"clean|tier_list|douyin_punch|douyin_pill|xhs_note","coverLines":["coverStyle=clean时必须返回[]; tier_list写榜单标题; douyin_punch写居中短字; douyin_pill写红条标题"],"tierRows":[{"rank":"夯","label":"本品核心卖点","sub":"锐评","highlight":true},{"rank":"顶级","label":"参照款","sub":"锐评"},{"rank":"人上人","label":"溢价大牌款","sub":"锐评"},{"rank":"NPC","label":"鸡肋款","sub":"锐评"},{"rank":"拉完了","label":"踩坑款","sub":"锐评"}],"body":"素颜晒单写6~38字一句补核心工艺; 榜单/搭配/合集写35~95字高信息密度清单+争议问句; 吐槽流写25~65字","hashtags":["8~12个4层精准标签:第1层机型3~5个(苹果18/苹果18p/苹果18pm/苹果18promax)+第2层颜色2~3个(勃艮第酒红色/冰川蓝)+第3层品类工艺2~3个(iphone18透明手机壳/全包按键手机壳/苹果18手机壳推荐)+第4层风格1~2个(极简手机壳/高级感手机壳)"],"afterSearchKeywords":["≤12字长尾看后搜词1","≤12字看后搜词2","≤12字看后搜词3"],"pinnedComment":"12~34字置顶神评软转化话术(自然带emoji,严禁复读痛点与出现左下角/搜同款斜杠)","coverAssetId":"若未锁定封面则从清单选1个最贴题封面编号","innerAssetIds":["从清单选2~3个内页编号"],"slidePlan":[{"slotIndex":0,"intent":"封面痛点/钩子","wantRole":"上机实拍|配色展示|痛点损失|手持场景","wantTags":["2~3个画面关键词"],"overlayCopy":"封面大字(clean留空)","needBgSwap":false},{"slotIndex":1,"intent":"解法证据","wantRole":"配色展示|结构防护|细节特写|上机实拍","wantTags":["关键词"],"overlayCopy":"clean留空;其他按需短字","needBgSwap":false},{"slotIndex":2,"intent":"真机实拍信任","wantRole":"细节特写|结构防护|上机实拍","wantTags":["关键词"],"overlayCopy":"","needBgSwap":false},{"slotIndex":3,"intent":"日常代入","wantRole":"手持场景|上机实拍","wantTags":["关键词"],"overlayCopy":"","needBgSwap":false}],"scenePreference":{"spaceType":"居家餐桌|咖啡馆|工位桌搭|居家卧室|居家客厅|穿衣镜|车内通勤|商务酒店|户外街拍|日常桌面","mood":"生活语境氛围","audienceSignal":"喂给平台的人群信号","needBgSwap":false},"visualSuggestion":"≤40字建议挑哪几张商品底图（图1封面+图2~N细节）才能图文一致"}';
+      ? '{"title":"8~22字真人感视频标题(大盘破圈要克制悬念感)","coverLines":["4~10字强痛点/情绪大字字幕","可选第二行"],"script":"4~10秒超短高完播分镜脚本(大盘破圈:1秒生活意外/槽点冲击→推近特写痛点→情绪反差; 精准种草:3秒钩子→真机实拍→互动收尾)","body":"15~65字克制真实口语简介(大盘破圈0硬广)","hashtags":["大盘泛词1(如苹果手机)","大盘泛词2(如手机壳)","精准痛点/机型词3","...共5~8个"],"coverAssetId":"若未锁定封面则从清单选1个最贴题封面编号","slidePlan":[{"slotIndex":0,"intent":"封面视觉钩子","wantRole":"痛点损失|结构防护|细节特写|配色展示|上机实拍|手持场景|对比实拍","wantTags":["2~3个封面画面词如磨损/拍照键/软边"],"overlayCopy":"封面大字","needBgSwap":false}],"scenePreference":{"spaceType":"居家餐桌|咖啡馆|工位桌搭|居家卧室|居家客厅|穿衣镜|车内通勤|商务酒店|户外街拍|日常桌面","mood":"视频生活氛围","audienceSignal":"喂给平台的人群信号","needBgSwap":false},"visualSuggestion":"≤40字建议选哪张底图/痛点图作封面"}'
+      : '{"title":"8~22字真人感标题(有封面字时与封面一抛一接，严禁货架词)","coverStyle":"clean|tier_list|douyin_punch|douyin_pill|xhs_note","coverLines":["coverStyle=clean时必须返回[]; tier_list写榜单标题; douyin_punch写居中短字; douyin_pill写红条标题"],"tierRows":[{"rank":"夯","label":"本品核心卖点","sub":"锐评","highlight":true},{"rank":"顶级","label":"参照款","sub":"锐评"},{"rank":"人上人","label":"溢价大牌款","sub":"锐评"},{"rank":"NPC","label":"鸡肋款","sub":"锐评"},{"rank":"拉完了","label":"踩坑款","sub":"锐评"}],"body":"素颜晒单写6~38字一句补核心工艺; 榜单/搭配/合集写35~95字高信息密度清单+争议问句; 吐槽流写25~65字","hashtags":["8~12个4层精准标签:第1层机型3~5个(苹果18/苹果18p/苹果18pm/苹果18promax)+第2层颜色2~3个(勃艮第酒红色/冰川蓝)+第3层品类工艺2~3个(iphone18透明手机壳/全包按键手机壳/苹果18手机壳推荐)+第4层风格1~2个(极简手机壳/高级感手机壳)"],"coverAssetId":"若未锁定封面则从清单选1个最贴题封面编号","innerAssetIds":["从清单选2~3个内页编号"],"slidePlan":[{"slotIndex":0,"intent":"封面痛点/钩子","wantRole":"上机实拍|配色展示|痛点损失|手持场景","wantTags":["2~3个画面关键词"],"overlayCopy":"封面大字(clean留空)","needBgSwap":false},{"slotIndex":1,"intent":"解法证据","wantRole":"配色展示|结构防护|细节特写|上机实拍","wantTags":["关键词"],"overlayCopy":"clean留空;其他按需短字","needBgSwap":false},{"slotIndex":2,"intent":"真机实拍信任","wantRole":"细节特写|结构防护|上机实拍","wantTags":["关键词"],"overlayCopy":"","needBgSwap":false},{"slotIndex":3,"intent":"日常代入","wantRole":"手持场景|上机实拍","wantTags":["关键词"],"overlayCopy":"","needBgSwap":false}],"scenePreference":{"spaceType":"居家餐桌|咖啡馆|工位桌搭|居家卧室|居家客厅|穿衣镜|车内通勤|商务酒店|户外街拍|日常桌面","mood":"生活语境氛围","audienceSignal":"喂给平台的人群信号","needBgSwap":false},"visualSuggestion":"≤40字建议挑哪几张商品底图（图1封面+图2~N细节）才能图文一致"}';
 
   const lockedCoverDirective = lockedCover
     ? `【用户已锁定的封面实拍图（最高优先级！标题、封面大字、正文开头必须与该图真实画面 100% 呼应，严禁文不对图！）】：名称「${lockedCover.name}」｜角色「${lockedCover.role || '实拍'}」${lockedCover.tags.length ? `｜标签:${lockedCover.tags.join('/')}` : ''}${lockedCover.visualDesc ? `｜画面细节:${lockedCover.visualDesc}` : ''}${lockedCover.visualHook ? `｜视觉钩子:${lockedCover.visualHook}` : ''}`
@@ -5683,11 +5603,11 @@ export async function generateCarrierCopyWithLlm({
     lockedCoverDirective,
     copyPriceAnchorLine,
     `已拍板的唯一选题：${topic}`,
-    `漏斗层级（封面抛突发情绪 × 标题自然拐到手机壳 × 活人短正文 × 后2~3张本品实拍 × 真人神评收口）：${resolvedTier}`,
+    `漏斗层级（封面抛突发情绪 × 标题自然拐到手机壳 × 活人短正文 × 后2~3张本品实拍）：${resolvedTier}`,
     angleTag ? `场景价值母公式：${angleTag}${formulaMeta ? `（心理杠杆：${formulaMeta.lever}）` : ''}` : '',
     formulaMeta ? `本公式专项创作与视觉锤要求：${formulaMeta.copyDirective}；视觉锤：${formulaMeta.visualHammer}` : '',
     painTrigger ? `用户视角的具体损失/痛点触发器（用活人口语与情绪，严禁看图说话腔）：${painTrigger}` : '',
-    conversionHook ? `痛点→产品价值/置顶评论收割路径：${conversionHook}` : '',
+    conversionHook ? `痛点→产品价值路径：${conversionHook}` : '',
     sellingPoint ? `最终承接转化的商品卖点（自然融入，绝不背参数）：${sellingPoint}` : `商品核心卖点：${ctxInfo.spList.join('、')}`,
     hookReason ? `平台反馈与人群信号目标：${hookReason}` : '',
     `目标商品：${ctxInfo.rawName}${ctxInfo.priceText ? `（${ctxInfo.priceText}）` : ''}`,
@@ -5695,19 +5615,19 @@ export async function generateCarrierCopyWithLlm({
     ctxInfo.colorHints.length ? `可选颜色/款式：${ctxInfo.colorHints.join('、')}` : '',
     visualCatalog.promptBlock,
     visualCatalog.sceneSpacesLine,
-    safeCarrier === 'note' ? `发布形式：${noteType === 'organic' ? '非挂车种草图文（正文不出现小黄车字样，保持极高活人感，置顶神评自然安利引导搜同款）' : '挂车带货图文（封面抛情绪×标题拐到壳×30~75字活人短正文，靠实拍图与真人置顶神评自然承接下单）'}` : '',
+    safeCarrier === 'note' ? `发布形式：${noteType === 'organic' ? '非挂车种草图文（正文不出现小黄车字样，保持极高活人感）' : '挂车带货图文（封面抛情绪×标题拐到壳×30~75字活人短正文，靠实拍图自然承接下单）'}` : '',
     `磁吸事实约束：${ctxInfo.isMagSafe ? '该商品带磁吸' : '该商品无磁吸环，严禁出现磁吸/MagSafe'}`,
     userHint ? `用户补充要求：${userHint}` : '',
     recentTitleOpenings.length ? `全店近7天已有标题（严禁重复或开头10字雷同）：${recentTitleOpenings.slice(0, 12).join(' | ')}` : '',
     mergedNeg.length ? `绝对禁词与合规红线：${mergedNeg.join('、')}` : '',
-    `请直接输出紧凑合法 JSON（不要冗长思考，封面6~12字情绪大字×标题双簧呼应绝不复读，innerAssetIds 必含 ≥2 张 M/S 本品实拍，pinnedComment 严禁复读痛点与出现左下角/搜同款斜杠）：${schemaPrompt}`,
+    `请直接输出紧凑合法 JSON（不要冗长思考，封面6~12字情绪大字×标题双簧呼应绝不复读，innerAssetIds 必含 ≥2 张 M/S 本品实拍）：${schemaPrompt}`,
   ].filter(Boolean).join('\n');
 
   const buildAgentFallbackPrompt = (reason) => [
-    `【Agent 兜底 · 定向创作「${resolvedTier}」高人感${safeCarrier === 'card' ? '商品卡' : safeCarrier === 'video' ? '视频' : '图文'}文案与置顶神评】当前宿主默认大模型直连失败（${reason}），请你围绕已定选题「${topic}」直接创作，严禁使用模板：`,
+    `【Agent 兜底 · 定向创作「${resolvedTier}」高人感${safeCarrier === 'card' ? '商品卡' : safeCarrier === 'video' ? '视频' : '图文'}文案】当前宿主默认大模型直连失败（${reason}），请你围绕已定选题「${topic}」直接创作，严禁使用模板：`,
     userMsg,
     '',
-    `完成后请调用本地 HTTP 接口回写工作台（POST /ecom-autopilot/profiles/${encodeURIComponent(profile?.id || '')}/topics/save，body 包含 topic、funnelTier: "${resolvedTier}"、carrier: "${safeCarrier}" 及对应文案与 pinnedComment），完成后告知用户刷新。`,
+    `完成后请调用本地 HTTP 接口回写工作台（POST /ecom-autopilot/profiles/${encodeURIComponent(profile?.id || '')}/topics/save，body 包含 topic、funnelTier: "${resolvedTier}"、carrier: "${safeCarrier}" 及对应文案），完成后告知用户刷新。`,
   ].join('\n');
 
   const res = await callFastDshModel(dshCtx, {
@@ -5775,10 +5695,6 @@ export async function generateCarrierCopyWithLlm({
         maxCount: 12,
       })
       : alignModelHashtags(rawCopyTags, ctxInfo.phoneModel, 8);
-    const afterSearchKeywords = (Array.isArray(parsed?.afterSearchKeywords) ? parsed.afterSearchKeywords : [])
-      .map((k) => clean(String(k || '').replace(/^#+/, '').trim()).slice(0, 12))
-      .filter(Boolean)
-      .slice(0, 3);
     const fabeSlides = Array.isArray(parsed?.fabeSlides)
       ? parsed.fabeSlides.slice(0, 5).map((sl, si) => ({
         slotIndex: si,
@@ -5828,8 +5744,6 @@ export async function generateCarrierCopyWithLlm({
       body: stripCopySlash(clean(parsed?.body || '')),
       script: stripCopySlash(clean(parsed?.script || '')),
       hashtags,
-      afterSearchKeywords,
-      pinnedComment: stripCopySlash(clean(parsed?.pinnedComment || '')).slice(0, 180),
       fabeSlides,
       visualSuggestion: clean(parsed?.visualSuggestion || '').slice(0, 90),
     };
@@ -6474,6 +6388,21 @@ function parsePolishModelKey(modelKey) {
   return { provider: '', model: s };
 }
 
+// 按文件头真实字节判断图片 MIME（小红书 CDN 图片常存成 .jpg 实际是 WebP，
+// DSH attachments.saveImage 会校验声明类型与字节一致，不一致直接抛 IMAGE_TYPE_MISMATCH）
+function sniffImageMediaType(buf, filePath = '') {
+  const b = buf && buf.length >= 4 ? buf : null;
+  if (b && b.length >= 12 && b.toString('ascii', 0, 4) === 'RIFF' && b.toString('ascii', 8, 12) === 'WEBP') return 'image/webp';
+  if (b && b.length >= 8 && b[0] === 0x89 && b[1] === 0x50 && b[2] === 0x4e && b[3] === 0x47) return 'image/png';
+  if (b && b[0] === 0xff && b[1] === 0xd8 && b[2] === 0xff) return 'image/jpeg';
+  if (b && b.length >= 6 && b.toString('ascii', 0, 4) === 'GIF8') return 'image/gif';
+  const ext = String(filePath || '').toLowerCase();
+  if (ext.endsWith('.png')) return 'image/png';
+  if (ext.endsWith('.webp')) return 'image/webp';
+  if (ext.endsWith('.gif')) return 'image/gif';
+  return 'image/jpeg';
+}
+
 function sanitizePolishedText(str, maxLen = 1000) {
   let out = sanitizeBannedWords(String(str || '').trim());
   out = out.replace(/\s{3,}/g, '\n\n').trim();
@@ -6716,8 +6645,7 @@ export async function aiTagMediaAsset({
       if (attachments && typeof attachments.saveImage === 'function') {
         const buf = fs.readFileSync(imagePath);
         if (buf.length > 0 && buf.length <= 12 * 1024 * 1024) {
-          const ext = String(imagePath).toLowerCase();
-          const mediaTypeMime = ext.endsWith('.png') ? 'image/png' : (ext.endsWith('.webp') ? 'image/webp' : 'image/jpeg');
+          const mediaTypeMime = sniffImageMediaType(buf, imagePath);
           const ref = await attachments.saveImage({ data: buf, mediaType: mediaTypeMime });
           if (ref) {
             contentParts = [{ type: 'image', attachment: ref }, { type: 'text', text: userText }];
@@ -6828,8 +6756,7 @@ export async function inspectLiveCoverWithLlm({
     try {
       const buf = fs.readFileSync(imgPath);
       if (buf.length > 0 && buf.length <= 12 * 1024 * 1024) {
-        const ext = String(imgPath).toLowerCase();
-        const mime = ext.endsWith('.png') ? 'image/png' : (ext.endsWith('.webp') ? 'image/webp' : 'image/jpeg');
+        const mime = sniffImageMediaType(buf, imgPath);
         return await attachments.saveImage({ data: buf, mediaType: mime });
       }
     } catch {}
@@ -6904,6 +6831,92 @@ export async function inspectLiveCoverWithLlm({
     score,
     issues,
     summary: String(parsed.summary || (passed ? '视觉质检通过' : (issues[0] || '检测到明显穿帮'))).slice(0, 40),
+    model: llmRes.model || parsedKey.model || 'default',
+  };
+}
+
+// 巡检参考案例首图视觉评分：判断封面是否匹配当前商品卖点颜色、构图清晰、有无促销角标
+export async function evaluateCaseCoverWithLlm({
+  dshCtx = null,
+  coverImagePath = '',
+  sellingPoints = [],
+  productTitle = '',
+  modelKey = '',
+  thinkingLevel = 'auto',
+} = {}) {
+  const sp = Array.isArray(sellingPoints) ? sellingPoints.map((x) => String(x || '').trim()).filter(Boolean) : [];
+  if (!dshCtx) return { ok: true, skipped: true, source: 'none', skipReason: 'no_dshCtx' };
+  if (!coverImagePath || !fs.existsSync(coverImagePath)) return { ok: true, skipped: true, source: 'none', skipReason: 'no_cover_file' };
+  const attachments = (typeof dshCtx?.get === 'function' ? dshCtx.get('attachments') : null) || dshCtx?.attachments;
+  if (!attachments || typeof attachments.saveImage !== 'function') {
+    return { ok: true, skipped: true, source: 'none', skipReason: 'no_attachments_service' };
+  }
+  let attachment = null;
+  try {
+    const buf = fs.readFileSync(coverImagePath);
+    if (buf.length > 0 && buf.length <= 12 * 1024 * 1024) {
+      const mime = sniffImageMediaType(buf, coverImagePath);
+      attachment = await attachments.saveImage({ data: buf, mediaType: mime });
+    }
+  } catch (e) {
+    return { ok: true, skipped: true, source: 'none', skipReason: 'save_image_error:' + String((e && e.message) || e).slice(0, 60) };
+  }
+  if (!attachment) return { ok: true, skipped: true, source: 'none', skipReason: 'save_image_empty' };
+
+  const systemPrompt = [
+    '你是小红书实况图文参考案例筛选员。给你一张参考案例的首图（实况封面），请判断它作为当前商品复刻模板的质量。',
+    '严格输出 JSON：{"colorMatch":0-100,"clarity":0-100,"styleScore":0-100,"promoBadge":true|false,"hasOtherColor":true|false,"reason":"20字内"}。',
+    '评分口径：',
+    '- colorMatch：首图中手机壳主色是否与商品卖点颜色匹配（例如卖点「勃艮第红/酒红」→ 首图壳身主色应为酒红/勃艮第红；明显是粉/蓝/绿/紫/黑/透明无色则低分）；',
+    '- clarity：壳身是否清晰完整展示、居中、无严重遮挡（手部自然持握可接受）；',
+    '- styleScore：构图/光线/质感是否有参考价值（非纯文字海报、非硬广拼图）；',
+    '- promoBadge：是否出现明显大促角标/价格数字/折扣水印/抽奖字样；',
+    '- hasOtherColor：首图壳身主色是否明显是卖点之外的其他颜色。',
+    '只输出 JSON，不要多余文字。',
+  ].join('\n');
+  const userText = [
+    productTitle ? `商品：${String(productTitle).slice(0, 60)}` : '',
+    `商品卖点：${sp.join('、') || '未配置'}`,
+    '请直接输出 JSON：',
+  ].filter(Boolean).join('\n');
+  const parsedKey = parsePolishModelKey(modelKey || '');
+  const safeThinking = ['auto', 'none', 'low', 'medium', 'high'].includes(String(thinkingLevel || '').toLowerCase())
+    ? String(thinkingLevel).toLowerCase()
+    : 'auto';
+  let llmRes = null;
+  try {
+    llmRes = await callFastDshModel(dshCtx, {
+      system: systemPrompt,
+      user: userText,
+      contentParts: [{ type: 'image', attachment }, { type: 'text', text: userText }],
+      maxTokens: 260,
+      timeoutMs: 25000,
+      light: safeThinking === 'auto',
+      provider: parsedKey.provider,
+      model: parsedKey.model,
+      thinkingLevel: safeThinking,
+    });
+  } catch (e) {
+    return { ok: true, skipped: true, source: 'none', skipReason: 'llm_exception:' + String((e && e.message) || e).slice(0, 60) };
+  }
+  if (!llmRes || !llmRes.text) {
+    return { ok: true, skipped: true, source: 'none', skipReason: 'llm_no_text:' + String((llmRes && llmRes.reason) || '').slice(0, 80) };
+  }
+  const parsed = extractJsonObject(llmRes.text);
+  if (!parsed || typeof parsed !== 'object') {
+    return { ok: true, skipped: true, source: 'none', skipReason: 'llm_parse_failed:' + String(llmRes.text || '').slice(0, 60) };
+  }
+  const clamp = (n, d = 0) => Math.max(0, Math.min(100, Math.round(Number.isFinite(Number(n)) ? Number(n) : d)));
+  return {
+    ok: true,
+    skipped: false,
+    source: 'llm',
+    colorMatch: clamp(parsed.colorMatch, 0),
+    clarity: clamp(parsed.clarity, 60),
+    styleScore: clamp(parsed.styleScore, 60),
+    promoBadge: Boolean(parsed.promoBadge),
+    hasOtherColor: Boolean(parsed.hasOtherColor),
+    reason: String(parsed.reason || '').slice(0, 60),
     model: llmRes.model || parsedKey.model || 'default',
   };
 }

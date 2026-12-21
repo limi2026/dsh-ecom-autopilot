@@ -54,12 +54,21 @@ export function resolveMetricGmv(metric = {}) {
   return round2(orders * price);
 }
 
-export function resolveMetricGpm(metric = {}) {
+// 统一「有效触达」口径：优先真实曝光；曝光缺失时以千帆观看 browse 作为代理指标，绝不把两者相加。
+export function resolveMetricReach(metric = {}) {
   const exposure = Math.max(0, Number(metric?.exposure || 0));
-  if (exposure <= 0) return 0;
+  const browse = Math.max(0, Number(metric?.browse || 0));
+  if (exposure > 0) return { reach: exposure, exposure, browse, isProxy: false };
+  if (browse > 0) return { reach: browse, exposure, browse, isProxy: true };
+  return { reach: 0, exposure, browse, isProxy: false };
+}
+
+export function resolveMetricGpm(metric = {}) {
+  const { reach } = resolveMetricReach(metric);
+  if (reach <= 0) return 0;
   const gmv = resolveMetricGmv(metric);
   if (gmv <= 0) return 0;
-  return round2((gmv / exposure) * 1000);
+  return round2((gmv / reach) * 1000);
 }
 
 export function buildComboKey({ baseProfileId = '', topic = '', sellingPoint = '', sceneId = '', sceneName = '' } = {}) {
@@ -67,6 +76,66 @@ export function buildComboKey({ baseProfileId = '', topic = '', sellingPoint = '
   const sp = String(sellingPoint || '').trim().replace(/\s+/g, '') || '默认卖点';
   const sc = String(sceneId || topic || sceneName || '').trim().replace(/\s+/g, '') || '默认选题';
   return `${pid}::${sp}::${sc}`;
+}
+
+// 订单导向 70/20/10 配额（无历史业绩样本时调用方自行退化为平均轮转）
+export function computeOrderQuota(total = 1) {
+  const t = Math.max(1, Math.round(Number(total) || 1));
+  const explore = Math.min(t, Math.max(1, Math.round(t * 0.1)));
+  const variant = Math.min(t - explore, Math.max(0, Math.round(t * 0.2)));
+  const proven = Math.max(0, t - explore - variant);
+  return { total: t, proven, variant, explore };
+}
+
+// 按「商品 × 场景/母题」汇总历史出单/GPM/触达，用于 70/20/10 配额排序
+export function buildComboPerformance(state = {}) {
+  const notes = Array.isArray(state.graphicNotes) ? state.graphicNotes : [];
+  const races = Array.isArray(state.raceMetrics) ? state.raceMetrics : [];
+  const noteById = new Map(notes.filter(Boolean).map((n) => [n.id, n]));
+  const byCombo = new Map();
+  for (const r of races) {
+    if (!r || r.status === '已下架') continue;
+    const n = r.noteId ? noteById.get(r.noteId) : null;
+    if (!n && r.contentType !== 'note' && !r.noteId && !r.douyinNoteId && !r.xhsNoteId) continue;
+    const profileId = String((n && n.baseProfileId) || r.baseProfileId || '').trim();
+    if (!profileId) continue;
+    const sceneId = String((n && n.sceneId) || r.sceneId || '').trim();
+    const comboTopic = String(r.topic || (n && n.title) || '').trim();
+    const comboKey = `${profileId}::${sceneId || String(r.contentAngle || (n && n.contentAngle) || '').trim() || comboTopic.slice(0, 16)}`;
+    const reachInfo = resolveMetricReach(r);
+    const prev = byCombo.get(comboKey) || {
+      comboKey,
+      profileId,
+      caseId: String((n && n.viralRefId) || '').trim(),
+      sceneId,
+      topic: comboTopic,
+      sellingPoint: String(r.sellingPoint || '').trim(),
+      orders: 0,
+      gmv: 0,
+      reach: 0,
+      clicks: 0,
+      notes: 0,
+    };
+    prev.orders += Math.max(0, Number(r.orders || 0));
+    prev.gmv += resolveMetricGmv(r);
+    prev.reach += reachInfo.reach;
+    prev.clicks += Math.max(0, Number(r.clicks || 0));
+    prev.notes += 1;
+    if (!prev.caseId && n && n.viralRefId) prev.caseId = String(n.viralRefId).trim();
+    byCombo.set(comboKey, prev);
+  }
+  const all = [...byCombo.values()].map((c) => ({
+    ...c,
+    gpm: c.reach > 0 ? round2((c.gmv / c.reach) * 1000) : 0,
+    ctr: c.reach > 0 ? round2((c.clicks / c.reach) * 100) / 100 : 0,
+  }));
+  const proven = all
+    .filter((c) => c.orders > 0 || c.gpm > 0)
+    .sort((a, b) => (b.orders - a.orders) || (b.gpm - a.gpm) || (b.reach - a.reach));
+  const variant = all
+    .filter((c) => !(c.orders > 0 || c.gpm > 0) && (c.clicks >= 10 || c.reach >= 300 || c.ctr >= 0.01))
+    .sort((a, b) => (b.reach - a.reach) || (b.clicks - a.clicks));
+  return { all, proven, variant };
 }
 
 function isWithinWindowDays(isoOrDate, windowDays = 14, nowMs = Date.now()) {
@@ -88,7 +157,7 @@ export function computeAccountGpmBaseline(raceMetrics = [], opts = {}) {
   const qualified14d = list.filter((m) => (
     m
     && m.status !== '已下架'
-    && Number(m.exposure || 0) >= cfg.exposureThreshold
+    && resolveMetricReach(m).reach >= cfg.exposureThreshold
     && isWithinWindowDays(m.updatedAt || m.createdAt, cfg.windowDays, nowMs)
   ));
 
@@ -107,7 +176,7 @@ export function computeAccountGpmBaseline(raceMetrics = [], opts = {}) {
 
   // 冷启动回退：优先用当批曝光达标内容的中位数（非零优先）；若全未破千次曝光则用已出单样本中位数
   const allQualified = list
-    .filter((m) => m && m.status !== '已下架' && Number(m.exposure || 0) >= cfg.exposureThreshold)
+    .filter((m) => m && m.status !== '已下架' && resolveMetricReach(m).reach >= cfg.exposureThreshold)
     .map((m) => resolveMetricGpm(m));
   const positiveQualified = allQualified.filter((g) => g > 0);
   if (positiveQualified.length > 0) {
@@ -121,7 +190,7 @@ export function computeAccountGpmBaseline(raceMetrics = [], opts = {}) {
   }
 
   const orderSamples = list
-    .filter((m) => m && m.status !== '已下架' && Number(m.orders || 0) > 0 && Number(m.exposure || 0) > 0)
+    .filter((m) => m && m.status !== '已下架' && Number(m.orders || 0) > 0 && resolveMetricReach(m).reach > 0)
     .map((m) => resolveMetricGpm(m))
     .filter((g) => g > 0);
   if (orderSamples.length > 0) {
@@ -149,13 +218,16 @@ export function computeAccountGpmBaseline(raceMetrics = [], opts = {}) {
  */
 export function evaluateGpmVerdict(metric = {}, baselineObj = null, opts = {}) {
   const cfg = { ...DEFAULT_GPM_CONFIG, ...opts };
-  const exposure = Math.max(0, Number(metric?.exposure || 0));
+  const reachInfo = resolveMetricReach(metric);
+  const exposure = reachInfo.reach;
+  const reachLabel = reachInfo.isProxy ? '观看(代理)' : '曝光';
   const clicks = Math.max(0, Number(metric?.clicks || 0));
   const orders = Math.max(0, Number(metric?.orders || 0));
   const daysOnline = Math.max(0, Number(metric?.daysOnline ?? metric?.daysZeroExposure ?? 0));
   const gmv = resolveMetricGmv(metric);
   const gpm = resolveMetricGpm(metric);
   const baselineGpm = Math.max(0, Number(baselineObj?.baselineGpm ?? baselineObj ?? 0));
+  const reachMeta = { reach: exposure, reachIsProxy: reachInfo.isProxy };
 
   // 冷启动 0 单期流量信号补位：不破坏 GPM 单指标核心，仅在 0 单时区分「破流有流量」与「未起量」给出明确下一步动作
   const computeTrafficSignal = () => {
@@ -171,7 +243,7 @@ export function evaluateGpmVerdict(metric = {}, baselineObj = null, opts = {}) {
       return {
         trafficSignal: 'low_traffic',
         trafficLabel: '未起量',
-        trafficHint: '曝光偏低未破流，建议换新母题+实拍场景或发非挂车图文拉互动',
+        trafficHint: '有效触达偏低未破流，建议换新母题+实拍场景或发非挂车图文拉互动',
       };
     }
     return { trafficSignal: '', trafficLabel: '', trafficHint: '' };
@@ -188,6 +260,7 @@ export function evaluateGpmVerdict(metric = {}, baselineObj = null, opts = {}) {
       tone: '',
       action: '',
       actionLabel: '',
+      ...reachMeta,
       reason: '该内容已下架归档',
     };
   }
@@ -205,7 +278,8 @@ export function evaluateGpmVerdict(metric = {}, baselineObj = null, opts = {}) {
       tone: 'ok',
       action: 'chase_variant',
       actionLabel: '追变体',
-      reason: `GPM ¥${gpm.toFixed(1)} ≥ 2×均值(¥${baselineGpm.toFixed(1)})，优先追单变量变体`,
+      ...reachMeta,
+      reason: `GPM ¥${gpm.toFixed(1)} ≥ 2×均值(¥${baselineGpm.toFixed(1)})，优先追单变量变体${reachInfo.isProxy ? '（按观看代理触达计算）' : ''}`,
     };
   }
 
@@ -223,8 +297,9 @@ export function evaluateGpmVerdict(metric = {}, baselineObj = null, opts = {}) {
       tone: 'ok',
       action: 'chase_variant',
       actionLabel: '追变体',
+      ...reachMeta,
       reason: baselineGpm > 0
-        ? `GPM ¥${gpm.toFixed(1)} ≥ 均值(¥${baselineGpm.toFixed(1)})，锁死卖点×场景追变体`
+        ? `GPM ¥${gpm.toFixed(1)} ≥ 均值(¥${baselineGpm.toFixed(1)})，锁死卖点×场景追变体${reachInfo.isProxy ? '（按观看代理触达计算）' : ''}`
         : `冷启动破零出单（GPM ¥${gpm.toFixed(1)}），进入赢家清单追变体`,
     };
   }
@@ -241,9 +316,10 @@ export function evaluateGpmVerdict(metric = {}, baselineObj = null, opts = {}) {
       action: traffic.trafficSignal === 'has_traffic' && baselineGpm === 0 ? 'chase_variant' : 'switch_combo',
       actionLabel: traffic.trafficSignal === 'has_traffic' && baselineGpm === 0 ? '追变体' : '换组合',
       ...traffic,
+      ...reachMeta,
       reason: qualified
-        ? `曝光达标但 GPM ¥${gpm.toFixed(1)} < 均值(¥${baselineGpm.toFixed(1)})，放弃并换下一组卖点×场景`
-        : `T+${daysOnline} 曝光仍不足 ${cfg.exposureThreshold}，视同输并直接换新组合`,
+        ? `${reachLabel}达标但 GPM ¥${gpm.toFixed(1)} < 均值(¥${baselineGpm.toFixed(1)})，放弃并换下一组卖点×场景`
+        : `T+${daysOnline} ${reachLabel}仍不足 ${cfg.exposureThreshold}，视同输并直接换新组合`,
     };
   }
 
@@ -262,7 +338,8 @@ export function evaluateGpmVerdict(metric = {}, baselineObj = null, opts = {}) {
       ? '追变体'
       : (traffic.trafficSignal === 'low_traffic' ? '换组合' : ''),
     ...traffic,
-    reason: traffic.trafficHint || `T+${daysOnline} 曝光 ${exposure} < ${cfg.exposureThreshold}，继续等数据`,
+    ...reachMeta,
+    reason: traffic.trafficHint || `T+${daysOnline} ${reachLabel} ${exposure} < ${cfg.exposureThreshold}，继续等数据`,
   };
 }
 

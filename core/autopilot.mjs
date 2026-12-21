@@ -1,21 +1,46 @@
 // 自动驾驶决策与执行引擎
 // 原则：planTick 为纯函数（可单测、无副作用）；重任务单并发；永不自动派发 publish 动作（发布必须人工确认）。
 import { computeFunnel, isNoteMetric } from './funnel.mjs';
+import { buildComboPerformance, computeOrderQuota, resolveMetricReach } from './gpm-loop.mjs';
+import { listEnabledPlatforms } from './platforms/registry.mjs';
 
 const DAY_MS = 86400000;
 const SYNC_INTERVAL_MS = 6 * 3600000;
+// 陈旧任务不再阻断巡航：等待登录 30 分钟后自动失效；pending/running 超过 2 小时视为僵尸任务
+const AUTH_WAIT_TTL_MS = 30 * 60 * 1000;
+const ACTIVE_TASK_TTL_MS = 2 * 3600 * 1000;
 
 function ts(v) {
   const t = Date.parse(String(v || ''));
   return Number.isFinite(t) ? t : 0;
 }
 
+function taskTs(task) {
+  return ts(task && (task.updatedAt || task.createdAt));
+}
+
 function todayStr(now = Date.now()) {
   return new Date(now).toISOString().slice(0, 10);
 }
 
-export function hasWaitingAuth(state = {}) {
-  return (state.tasks || []).some((t) => t && t.status === 'waiting_auth');
+// 仅当存在「新鲜且未被后续成功任务证明已恢复」的 waiting_auth 任务时，才判定浏览器登录失效
+export function getActiveWaitingAuthTask(state = {}, { now = Date.now(), ttlMs = AUTH_WAIT_TTL_MS } = {}) {
+  const tasks = (state.tasks || []).filter(Boolean);
+  const authTasks = tasks
+    .filter((t) => t.status === 'waiting_auth')
+    .sort((a, b) => taskTs(b) - taskTs(a));
+  for (const t of authTasks) {
+    const updated = taskTs(t);
+    if (updated > 0 && now - updated > ttlMs) continue;
+    const supersededByDone = tasks.some((x) => x && x.status === 'done' && taskTs(x) > updated);
+    if (supersededByDone) continue;
+    return t;
+  }
+  return null;
+}
+
+export function hasWaitingAuth(state = {}, opts = {}) {
+  return Boolean(getActiveWaitingAuthTask(state, opts));
 }
 
 export function syncDue(ap = {}, now = Date.now(), intervalMs = SYNC_INTERVAL_MS) {
@@ -74,7 +99,7 @@ export function leastUsedCase(state = {}) {
 function hasAnyWinner(state = {}) {
   return (state.raceMetrics || []).some((r) => (
     r && r.status !== '已下架' && isNoteMetric(r)
-    && (Number(r.orders || 0) > 0 || (Number(r.exposure || 0) >= 500 && (Number(r.likes || 0) + Number(r.saves || 0)) >= 20))
+    && (Number(r.orders || 0) > 0 || (resolveMetricReach(r).reach >= 500 && (Number(r.likes || 0) + Number(r.saves || 0)) >= 20))
   ));
 }
 
@@ -102,9 +127,13 @@ export function planTick(state = {}, { funnel = null, mediaAssets = [], now = Da
   const ap = state.autopilot || {};
   const profiles = (state.baseProfiles || []).filter(Boolean);
   if (profiles.length === 0) return [{ type: 'waiting_product' }];
-  if (hasWaitingAuth(state)) return [{ type: 'wait_auth' }];
+  if (hasWaitingAuth(state, { now })) return [{ type: 'wait_auth' }];
 
-  const activeTasks = (state.tasks || []).filter((t) => t && (t.status === 'running' || t.status === 'pending'));
+  const activeTasks = (state.tasks || []).filter((t) => {
+    if (!t || (t.status !== 'running' && t.status !== 'pending')) return false;
+    const updated = taskTs(t);
+    return !(updated > 0 && now - updated > ACTIVE_TASK_TTL_MS);
+  });
   if (activeTasks.length > 0 && !manual) {
     return [{ type: 'monitoring', activeCount: activeTasks.length }];
   }
@@ -114,7 +143,7 @@ export function planTick(state = {}, { funnel = null, mediaAssets = [], now = Da
 
   // 轻动作：0 积分从未使用 Live 素材组装待发图文
   const pendingNotes = (state.queue || []).filter((q) => (
-    q && q.publishStatus !== 'published' && (q.contentType === 'note' || Boolean(q.noteId))
+    q && q.publishStatus !== 'published' && q.publishStatus !== 'pending_claim' && (q.contentType === 'note' || Boolean(q.noteId))
   ));
   const dailyNoteTarget = Math.max(1, Number(ap.dailyNoteTarget || 3));
   if (ap.autoAssembleNote !== false && pendingNotes.length < dailyNoteTarget) {
@@ -143,23 +172,55 @@ export function planTick(state = {}, { funnel = null, mediaAssets = [], now = Da
   const targetProf = leastCoveredProfile(state, now);
   const pickedCase = leastUsedCase(state);
 
-  // 重动作优先级 3：冷启动探索（堵在曝光或无赢家时，按商品轮转 + 案例轮转造新组合）
+  // 重动作优先级 3：按 70/20/10 订单导向配额造 Live（无历史订单样本时自动退化为商品平均轮转）
   const dailyLiveTarget = Math.max(1, Number(ap.dailyLiveTarget || 6));
   const genToday = todayLiveCount(mediaAssets, now);
   if (ap.autoGenerateLive !== false && targetProf && pickedCase && genToday < dailyLiveTarget) {
-    if (fn.bottleneck === 'exposure' || !hasAnyWinner(state)) {
-      actions.push({
-        type: 'explore',
-        profileId: targetProf.id,
-        caseId: pickedCase.id,
-      });
-    } else {
-      actions.push({
-        type: 'generate_live',
-        profileId: targetProf.id,
-        caseId: pickedCase.id,
-      });
+    const perf = buildComboPerformance(state);
+    const hasPerf = perf.proven.length > 0 || perf.variant.length > 0;
+    const quota = computeOrderQuota(dailyLiveTarget);
+    let genProf = targetProf;
+    let genCase = pickedCase;
+    let quotaTier = 'explore';
+    const findPair = (list = []) => {
+      for (const c of list) {
+        const prof = profiles.find((p) => p && p.id === c.profileId);
+        if (!prof) continue;
+        const kase = (state.viralRefs || []).find((v) => v && v.id === c.caseId && (v.hasLivePhoto || (Array.isArray(v.liveMedia) && v.liveMedia.some((m) => m && m.video))))
+          || pickedCase;
+        if (kase) return { prof, kase, combo: c };
+      }
+      return null;
+    };
+    if (hasPerf) {
+      const slot = Math.min(genToday, dailyLiveTarget - 1);
+      if (slot < quota.proven) {
+        quotaTier = 'proven';
+        const pick = findPair(perf.proven);
+        if (pick) { genProf = pick.prof; genCase = pick.kase; }
+      } else if (slot < quota.proven + quota.variant) {
+        quotaTier = 'variant';
+        const pick = findPair(perf.proven) || findPair(perf.variant);
+        if (pick) {
+          genProf = pick.prof;
+          const usedCases = new Set((state.graphicNotes || []).filter((n) => n && n.viralRefId).map((n) => n.viralRefId));
+          const altCase = liveCasePool(state)
+            .filter((v) => v && v.id !== pick.combo.caseId)
+            .sort((a, b) => (Number(usedCases.has(a.id)) - Number(usedCases.has(b.id))))[0];
+          genCase = altCase || pickedCase;
+        }
+      } else {
+        quotaTier = 'explore';
+      }
     }
+    const legacyType = (fn.bottleneck === 'exposure' || !hasAnyWinner(state)) ? 'explore' : 'generate_live';
+    const actionType = hasPerf ? (quotaTier === 'explore' ? 'explore' : 'generate_live') : legacyType;
+    actions.push({
+      type: actionType,
+      profileId: genProf.id,
+      caseId: genCase.id,
+      ...(hasPerf ? { quotaTier, quota } : {}),
+    });
   }
 
   // 重动作优先级 4：赢家 / 相对赢家单变量进化
@@ -239,7 +300,7 @@ export async function executeActions(actions = [], { state, service, runner } = 
   return actionsTaken;
 }
 
-export function describePlannedActions(state = {}, actions = []) {
+export function describePlannedActions(state = {}, actions = [], { now = Date.now() } = {}) {
   const profiles = Array.isArray(state.baseProfiles) ? state.baseProfiles : [];
   const virals = Array.isArray(state.viralRefs) ? state.viralRefs : [];
   const map = {
@@ -296,14 +357,37 @@ export function describePlannedActions(state = {}, actions = []) {
       detail: '基于绝对赢家或相对赢家生成 1 篇单变量变体（0 积分优先）',
       checked: true,
     }),
-    wait_auth: () => ({
-      type: 'wait_auth',
-      ruleKey: '',
-      title: '检测到浏览器登录失效',
-      detail: '需先完成扫码登录，本次不会自动派发任务',
-      checked: false,
-      readonly: true,
-    }),
+    wait_auth: () => {
+      const authTask = getActiveWaitingAuthTask(state, { now });
+      const ap = (authTask && authTask.authPrompt && typeof authTask.authPrompt === 'object') ? authTask.authPrompt : {};
+      let loginPages = [];
+      try {
+        loginPages = listEnabledPlatforms(state)
+          .map((p) => ({ id: p.id, label: p.label, loginUrl: String(p.loginUrl || '').trim() }))
+          .filter((p) => p.loginUrl);
+      } catch { loginPages = []; }
+      const refs = (authTask && authTask.contextRefs) || {};
+      const wantPlat = String(refs.publishPlatform || refs.syncPlatform || refs.platform || '').toLowerCase();
+      const defaultPage = loginPages.find((p) => p.id === wantPlat) || loginPages[0] || null;
+      return {
+        type: 'wait_auth',
+        ruleKey: '',
+        title: '检测到浏览器登录失效',
+        detail: ap.reason || '需先完成扫码登录，本次不会自动派发任务',
+        checked: false,
+        readonly: true,
+        auth: {
+          taskId: authTask ? String(authTask.taskId || '') : '',
+          command: authTask ? String(authTask.command || '') : '',
+          reason: String(ap.reason || '浏览器登录失效，请完成扫码登录'),
+          authUrl: String(ap.authUrl || (defaultPage && defaultPage.loginUrl) || 'https://fxg.jinritemai.com/login/common').trim(),
+          authImage: String(ap.authImage || '').trim(),
+          qrDetected: Boolean(ap.qrDetected),
+          capturedAt: String(ap.capturedAt || (authTask && authTask.updatedAt) || ''),
+          loginPages,
+        },
+      };
+    },
     waiting_product: () => ({
       type: 'waiting_product',
       ruleKey: '',
@@ -332,7 +416,7 @@ export function createAutopilotRunner({ store, service, runner = null } = {}) {
     const mediaAssets = service.listMediaAssets();
     const funnel = computeFunnel(st, undefined, now);
     const rawActions = planTick(st, { funnel, mediaAssets, now, manual: true });
-    const actions = describePlannedActions(st, rawActions);
+    const actions = describePlannedActions(st, rawActions, { now });
     const rules = [
       { key: 'autoSyncMetrics', label: '定时同步曝光与出单数据', enabled: ap.autoSyncMetrics !== false },
       { key: 'autoAssembleNote', label: '0 积分自动组装待发实况图文', enabled: ap.autoAssembleNote !== false },
@@ -410,7 +494,7 @@ export function createAutopilotRunner({ store, service, runner = null } = {}) {
 
       const actionsTaken = await executeActions(actions, { state: st, service, runner });
       const pendingNotes = (st.queue || []).filter((q) => (
-        q && q.publishStatus !== 'published' && (q.contentType === 'note' || Boolean(q.noteId))
+        q && q.publishStatus !== 'published' && q.publishStatus !== 'pending_claim' && (q.contentType === 'note' || Boolean(q.noteId))
       ));
       const summaryMsg = actionsTaken.length > 0
         ? actionsTaken.join('；')

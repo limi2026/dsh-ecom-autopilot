@@ -1,7 +1,8 @@
 // 订单漏斗与今日批次（纯函数 · 0 Token）
 // 订单 = 发布量 × 篇均曝光 × 点击率 × 转化率。每次只找「第一个不达标的环节」，其余动作都围绕疏通它。
 import { checkTitleTemplateDup } from './guards.mjs';
-import { scopeStateByPlatforms } from './platforms/visibility.mjs';
+import { buildComboPerformance, computeOrderQuota, resolveMetricReach } from './gpm-loop.mjs';
+import { profilePlatform, scopeStateByPlatforms } from './platforms/visibility.mjs';
 
 export const FUNNEL_DEFAULTS = {
   minExpPerNote: 200,
@@ -73,33 +74,33 @@ export function computeFunnel(state = {}, cfg = {}, now = Date.now(), { platform
   const totalClicks = race.reduce((s, r) => s + num(r.clicks), 0);
   const orders = race.reduce((s, r) => s + num(r.orders), 0);
   const expPerNote = Math.round(median(mature.map((r) => r.exposure)));
-  // 观看（browse）是千帆唯一可得的触达指标，单独作为「代理」展示，不参与曝光/点击率计算
+  const reachInfoList = race.map((r) => ({ r, info: resolveMetricReach(r) }));
+  const totalReach = reachInfoList.reduce((s, x) => s + x.info.reach, 0);
   const totalBrowse = race.reduce((s, r) => s + num(r.browse), 0);
-  // 观看：只对「确实有观看数据」的笔记取中位数，避免被 0 值/未同步笔记拉平
-  const withBrowse = race.filter((r) => num(r.browse) > 0);
-  const browsePool = withBrowse.length > 0 ? withBrowse : mature;
-  const browsePerNote = Math.round(median(browsePool.map((r) => num(r.browse))));
-  const useBrowse = totalBrowse > 0;
-  const browseLow = browsePool.length > 0 && browsePerNote < c.minExpPerNote;
-  const ctr = totalExp > 0 ? totalClicks / totalExp : 0;
+  const reachPerNote = Math.round(median(mature.map((r) => resolveMetricReach(r).reach)));
+  // 只有所有有效触达都来自 browse 代理时才标记为代理观看；有真实曝光时优先真实曝光
+  const reachIsProxy = totalReach > 0 && reachInfoList
+    .filter((x) => x.info.reach > 0)
+    .every((x) => x.info.isProxy);
+  const ctr = totalReach > 0 ? totalClicks / totalReach : 0;
   const cvr = totalClicks > 0 ? orders / totalClicks : 0;
 
   const lastSync = ts(ap.lastMetricsSyncAt);
   const syncStale = publishedAll > 0 && (!lastSync || now - lastSync > c.staleSyncHours * 3600000);
   const publishLow = published7d < Math.ceil(dailyTarget * 7 * 0.5);
-  const expLow = mature.length > 0 && expPerNote < c.minExpPerNote;
-  const clickLow = totalExp >= c.minExpForCtr && ctr < c.minCtr;
+  const expLow = mature.length > 0 && reachPerNote < c.minExpPerNote;
+  const clickLow = totalReach >= c.minExpForCtr && ctr < c.minCtr;
   const convLow = totalClicks >= c.minClicksForCvr && cvr < c.minCvr;
 
   const stages = [
     { key: 'publish', label: '发布', value: `${published7d}`, unit: '篇/7天', bad: publishLow,
       reason: `近 7 天仅发 ${published7d} 篇 < ${Math.ceil(dailyTarget * 7 * 0.5)}`, action: 'publish' },
-    useBrowse
-      ? { key: 'exposure', label: '观看', value: fmtExp(browsePerNote), unit: '/篇', bad: browseLow, proxy: true,
+    reachIsProxy
+      ? { key: 'exposure', label: '观看', value: fmtExp(reachPerNote), unit: '/篇', bad: expLow, proxy: true,
         proxyNote: '代理指标：千帆 browse_num（观看），非曝光',
-        reason: `篇均观看 ${browsePerNote} < ${c.minExpPerNote}（代理指标，非曝光）`, action: 'explore' }
-      : { key: 'exposure', label: '曝光', value: fmtExp(expPerNote), unit: '/篇', bad: expLow,
-        reason: `篇均曝光 ${expPerNote} < ${c.minExpPerNote}`, action: 'explore' },
+        reason: `篇均观看 ${reachPerNote} < ${c.minExpPerNote}（代理指标，非曝光）`, action: 'explore' }
+      : { key: 'exposure', label: '曝光', value: fmtExp(reachPerNote), unit: '/篇', bad: expLow,
+        reason: `篇均曝光 ${reachPerNote} < ${c.minExpPerNote}`, action: 'explore' },
     { key: 'click', label: '点击', value: `${(ctr * 100).toFixed(1)}%`, unit: '', bad: clickLow,
       reason: `点击率 ${(ctr * 100).toFixed(1)}% < ${(c.minCtr * 100).toFixed(0)}%`, action: 'cover' },
     { key: 'order', label: '出单', value: `${orders}`, unit: '', bad: convLow,
@@ -120,6 +121,7 @@ export function computeFunnel(state = {}, cfg = {}, now = Date.now(), { platform
 
   return {
     published7d, publishedAll, matureCount: mature.length, expPerNote, totalExp, totalClicks,
+    totalReach, reachPerNote, reachIsProxy, totalBrowse,
     ctr, cvr, orders, stages, bottleneck, reason, action, syncStale,
     lastMetricsSyncAt: ap.lastMetricsSyncAt || '',
   };
@@ -131,10 +133,9 @@ function profileOf(state, id) {
 
 function channelFor(note, profile) {
   if (note && note.hasLivePhoto) return 'phone';
-  const dy = profile && String(profile.douyinProductId || '');
-  const xhs = profile && String(profile.xhsProductId || '');
-  if (dy && !/^xhs_/.test(dy)) return 'douyin_pc';
-  if (xhs) return 'xhs_pc';
+  const plat = profilePlatform(profile);
+  if (plat === 'douyin') return 'douyin_pc';
+  if (plat === 'xhs') return 'xhs_pc';
   return 'xhs_pc';
 }
 
@@ -143,9 +144,9 @@ export function buildDailyPlan(state = {}, { limit, now = Date.now(), platform =
   const scoped = scopeStateByPlatforms(state, { platform });
   const lim = Math.max(1, num(limit) || num(scoped.autopilot && scoped.autopilot.dailyNoteTarget) || 3);
   const notes = (scoped.graphicNotes || []).filter(Boolean);
-  const pending = (scoped.queue || []).filter((q) => q && q.publishStatus !== 'published'
+  const pending = (scoped.queue || []).filter((q) => q && q.publishStatus !== 'published' && q.publishStatus !== 'pending_claim'
     && q.qcPassed !== false && q.contentType !== 'video' && !q.videoId
-    && (q.contentType === 'note' || q.noteId));
+    && (q.contentType === 'note' || q.noteId || q.xhsNoteId));
   const publishedByProfile = {};
   const recentTitles = [];
   for (const n of notes) {
@@ -155,23 +156,55 @@ export function buildDailyPlan(state = {}, { limit, now = Date.now(), platform =
     if (n.title) recentTitles.push(n.title);
   }
 
+  const perf = buildComboPerformance(scoped);
+  const hasOrderPerf = perf.proven.length > 0 || perf.variant.length > 0;
+  const provenKeys = new Set(perf.proven.map((c) => c.comboKey));
+  const variantKeys = new Set(perf.variant.map((c) => c.comboKey));
+  const provenProfiles = new Set(perf.proven.map((c) => c.profileId));
+  const variantProfiles = new Set(perf.variant.map((c) => c.profileId));
+
   const cands = pending.map((q) => {
     const note = notes.find((n) => n.id === q.noteId) || null;
     const profileId = (note && note.baseProfileId) || q.baseProfileId || '';
-    return { q, note, profileId, title: (note && note.title) || q.title || '', at: ts(q.updatedAt) || ts(q.createdAt) };
+    const title = (note && note.title) || q.title || '';
+    const sceneKey = String((note && (note.sceneId || note.contentAngle)) || q.sceneId || '').trim() || title.slice(0, 16);
+    const comboKey = `${profileId}::${sceneKey}`;
+    let quotaTier = 'explore';
+    if (hasOrderPerf) {
+      if (provenKeys.has(comboKey)) quotaTier = 'proven';
+      else if (provenProfiles.has(profileId) || variantKeys.has(comboKey) || variantProfiles.has(profileId)) quotaTier = 'variant';
+    }
+    return { q, note, profileId, title, comboKey, quotaTier, at: ts(q.updatedAt) || ts(q.createdAt) };
   }).filter((x) => x.note).sort((a, b) => b.at - a.at);
 
   const picked = [];
   const used = { ...publishedByProfile };
   const chosenTitles = [...recentTitles];
-  while (picked.length < lim) {
-    const pool = cands.filter((x) => !picked.includes(x) && !checkTitleTemplateDup(x.title, chosenTitles).dup);
-    if (pool.length === 0) break;
-    pool.sort((a, b) => ((used[a.profileId] || 0) - (used[b.profileId] || 0)) || (b.at - a.at));
-    const best = pool[0];
-    picked.push(best);
-    used[best.profileId] = (used[best.profileId] || 0) + 1;
-    chosenTitles.push(best.title);
+  const pickFromPool = (pool, maxCount) => {
+    let count = 0;
+    while (count < maxCount && picked.length < lim) {
+      const eligible = pool
+        .filter((x) => !picked.includes(x) && !checkTitleTemplateDup(x.title, chosenTitles).dup)
+        .sort((a, b) => ((used[a.profileId] || 0) - (used[b.profileId] || 0)) || (b.at - a.at));
+      if (eligible.length === 0) break;
+      const best = eligible[0];
+      picked.push(best);
+      used[best.profileId] = (used[best.profileId] || 0) + 1;
+      chosenTitles.push(best.title);
+      count += 1;
+    }
+  };
+  if (hasOrderPerf) {
+    // 订单导向 70/20/10：已验证组合优先，其次同商品/相对赢家单变量，最后新品探索
+    const quota = computeOrderQuota(lim);
+    pickFromPool(cands.filter((x) => x.quotaTier === 'proven'), quota.proven);
+    pickFromPool(cands.filter((x) => x.quotaTier === 'variant'), quota.variant);
+    pickFromPool(cands.filter((x) => x.quotaTier === 'explore'), quota.explore);
+    // 配额池候选不足时按平均轮转兜底补满
+    pickFromPool(cands, lim - picked.length);
+  } else {
+    // 冷启动无历史订单样本：自动退化为商品平均轮转
+    pickFromPool(cands, lim);
   }
 
   const items = picked.map((x) => ({

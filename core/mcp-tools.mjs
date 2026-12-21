@@ -1,4 +1,5 @@
 import { computeFunnel, buildDailyPlan, deriveDaysOnline } from './funnel.mjs';
+import { getActiveWaitingAuthTask } from './autopilot.mjs';
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -47,11 +48,12 @@ import {
   computeAccountGpmBaseline,
   evaluateGpmVerdict,
   normalizeVariantAxis,
+  resolveMetricReach,
   resolveRaceComboMeta,
   variantAxisLabel,
 } from './gpm-loop.mjs';
-import { ensurePlatformState, getPlatform, isPlatformEnabled, listEnabledPlatforms, listPlatforms as listPlatformPacks, readPlatformIcon } from './platforms/registry.mjs';
-import { profilePlatform, scopeStateByPlatforms } from './platforms/visibility.mjs';
+import { ensurePlatformState, getPlatform, isPlatformEnabled, listEnabledPlatforms, listPlatforms as listPlatformPacks, readPlatformIcon, resolve as resolvePlatformCapability } from './platforms/registry.mjs';
+import { profilePlatform, queueItemPlatform, raceMetricPlatform, scopeStateByPlatforms } from './platforms/visibility.mjs';
 import {
   GuardError,
   assertDailyQuota,
@@ -68,6 +70,13 @@ import {
   evaluateDelistEligibility,
   extractNegativeKeywords,
 } from './guards.mjs';
+
+const SYNTHETIC_PUBLISH_ID_RE = /^(?:dy_(?:note|vid)_|vid_dy_|note_dy_|xhs_ark_|xhs_prod_)/i;
+
+function isRealExternalId(value) {
+  const id = String(value || '').trim();
+  return Boolean(id) && !SYNTHETIC_PUBLISH_ID_RE.test(id);
+}
 
 export const MCP_TOOL_DEFINITIONS = [
   {
@@ -168,7 +177,9 @@ export const MCP_TOOL_DEFINITIONS = [
               queueId: { type: 'string' },
               status: { type: 'string', enum: ['ready', 'queued', 'publishing', 'waiting_auth', 'published', 'failed'] },
               douyinProductId: { type: 'string' },
+              xhsProductId: { type: 'string' },
               douyinNoteId: { type: 'string' },
+              xhsNoteId: { type: 'string' },
               douyinVideoId: { type: 'string' },
               proofImage: { type: 'string' },
               error: { type: 'string' },
@@ -244,7 +255,9 @@ export function createService(store, options = {}) {
 
   function findNote(state, id) {
     if (!id) return null;
-    return ensureGraphicNotes(state).find((n) => n.id === id || (n.douyinNoteId && n.douyinNoteId === id)) || null;
+    return ensureGraphicNotes(state).find((n) => n.id === id
+      || (n.douyinNoteId && n.douyinNoteId === id)
+      || (n.xhsNoteId && n.xhsNoteId === id)) || null;
   }
 
   function ensureShortVideos(state) {
@@ -260,8 +273,41 @@ export function createService(store, options = {}) {
   function resolveItemContentType(item) {
     if (!item) return 'card';
     if (item.contentType === 'video' || item.videoId || item.douyinVideoId) return 'video';
-    if (item.contentType === 'note' || item.noteId || item.douyinNoteId) return 'note';
+    if (item.contentType === 'note' || item.noteId || item.douyinNoteId || item.xhsNoteId) return 'note';
     return normalizeContentType(item.contentType, 'card');
+  }
+
+  function assertPublishPlatformCapability(state, platformId, cType) {
+    const pack = getPlatform(platformId);
+    if (!pack) {
+      throw new GuardError('PLATFORM_NOT_INSTALLED', `未安装平台包：${platformId}`);
+    }
+    if (!isPlatformEnabled(state, pack.id)) {
+      throw new GuardError('PLATFORM_DISABLED', `${pack.label}平台包已停用，请先在 配置 → 规则 里启用`);
+    }
+    const cap = resolvePlatformCapability({ platform: pack.id, contentType: cType, action: 'publish' });
+    if (!cap) {
+      const label = cType === 'note' ? '图文' : (cType === 'video' ? '视频' : '商品卡');
+      throw new GuardError('PLATFORM_CAPABILITY_UNAVAILABLE', `${pack.label}暂不支持发布${label}`);
+    }
+    return cap;
+  }
+
+  function assertMetricPlatformCapability(state, metric, cType, action, actionLabel) {
+    const platform = raceMetricPlatform(metric, state);
+    const pack = getPlatform(platform);
+    const cap = resolvePlatformCapability({ platform, contentType: cType, action });
+    if (!cap) {
+      throw new GuardError(
+        'PLATFORM_CAPABILITY_UNAVAILABLE',
+        `${pack ? pack.label : platform}暂不支持${actionLabel}`,
+        { platform, contentType: cType, action },
+      );
+    }
+    if (pack && !isPlatformEnabled(state, platform)) {
+      throw new GuardError('PLATFORM_DISABLED', `${pack.label}平台包已停用，请先在 配置 → 规则 里启用`);
+    }
+    return { platform, pack, cap };
   }
 
   function getMainCardCodes(state) {
@@ -480,20 +526,59 @@ export function createService(store, options = {}) {
     return state.complianceRedlines;
   }
 
+  // 发布前本地轻量预检：首图/视频素材存在 + 商品承接有效（未下架、底价配置正常）
+  function checkPublishPreflight({ q, cType, profile, note, video }) {
+    if (q.publishStatus === 'pending_claim' || q.publishStatus === 'published') return { ok: true, reason: '' };
+    if (!profile && cType !== 'note') return { ok: false, reason: '关联商品档案不存在，停止发布' };
+    if (profile && profile.publishStatus === 'delisted') return { ok: false, reason: '关联商品已下架，停止导流发布' };
+    if (profile && (!Number.isFinite(Number(profile.minPrice)) || Number(profile.minPrice) <= 0)) {
+      return { ok: false, reason: '商品底价配置异常（minPrice 必须大于 0），停止发布' };
+    }
+    if (cType === 'note') {
+      const imgs = (Array.isArray(note?.images) && note.images.length > 0 ? note.images : [q.image]).filter(Boolean);
+      if (imgs.length === 0) return { ok: false, reason: '缺少首图，无法进入发布队列' };
+      if (!store.resolveMediaFile(imgs[0])) return { ok: false, reason: `首图文件不存在：${imgs[0]}` };
+      if (note?.hasLivePhoto && (!Array.isArray(note.liveMedia) || note.liveMedia.length === 0)) {
+        return { ok: false, reason: '已标记实况图文但缺少实况媒体素材' };
+      }
+    } else if (cType === 'video') {
+      if (!video || !video.videoFile) return { ok: false, reason: '视频作品缺少视频文件' };
+      if (!store.resolveVideoFile(video.videoFile)) return { ok: false, reason: `视频文件不存在：${video.videoFile}` };
+    } else if (cType === 'card') {
+      const firstImg = q.image || (Array.isArray(profile?.mainImages) ? profile.mainImages[0] : '');
+      if (!firstImg) return { ok: false, reason: '商品卡缺少首图/主图' };
+      if (!store.resolveMediaFile(firstImg)) return { ok: false, reason: `首图文件不存在：${firstImg}` };
+    }
+    return { ok: true, reason: '' };
+  }
+
   function refreshQueueQc(state) {
     const redlines = ensureComplianceRedlines(state);
     for (const q of state.queue) {
       const p = findProfile(state, q.baseProfileId);
       const cType = resolveItemContentType(q);
       q.contentType = cType;
-      const note = cType === 'note' ? findNote(state, q.noteId) : null;
-      const video = cType === 'video' ? findVideo(state, q.videoId) : null;
+      const note = cType === 'note' ? findNote(state, q.noteId || q.douyinNoteId || q.xhsNoteId) : null;
+      const video = cType === 'video' ? findVideo(state, q.videoId || q.douyinVideoId) : null;
+      const qPlatform = queueItemPlatform(q, state);
+      const isXhsNote = cType === 'note' && qPlatform === 'xhs';
+      if (q.publishStatus === 'pending_claim') {
+        q.updatedAt = nowIso();
+        continue;
+      }
+      const preflight = checkPublishPreflight({ q, cType, profile: p, note, video });
+      if (!preflight.ok) {
+        q.qcPassed = false;
+        q.qcError = preflight.reason;
+        continue;
+      }
       const qc = getAdapter(cType).validateQueueItem({
         queueItem: q,
         profile: p,
         note,
         video,
-        requirePublishedProduct: true,
+        requirePublishedProduct: !isXhsNote,
+        requireMinImages: !isXhsNote,
         requireVideoFile: true,
         resolveVideoFile: (f) => store.resolveVideoFile(f),
         extraRedlines: redlines,
@@ -520,7 +605,7 @@ export function createService(store, options = {}) {
 
   // ── 1. resolve_bot_context ─────────────────────────────────────────────────
   function resolveBotContext({ query = '', activeView = 'launch', activeEntityId = '' } = {}) {
-    const state = store.read();
+    const state = scopeStateByPlatforms(store.read());
     const q = String(query || '').trim();
     const chips = [];
     let selectedProfile = null;
@@ -580,7 +665,7 @@ export function createService(store, options = {}) {
 
     const negWords = state.negativeKeywords || [];
     const zeroItems = state.raceMetrics.filter(
-      (r) => r.status !== '已下架' && r.exposure === 0 && r.daysZeroExposure >= (state.quota.cleanDays || 7),
+      (r) => r.status !== '已下架' && resolveMetricReach(r).reach === 0 && r.daysZeroExposure >= (state.quota.cleanDays || 7),
     );
     if (negWords.length > 0 || zeroItems.length > 0) {
       if (/避开|零曝光|避坑|裂变|生成|复刻|下架|清理/.test(q) || q === '') {
@@ -593,7 +678,7 @@ export function createService(store, options = {}) {
     }
 
     if (/发车|上架|发布|队列/.test(q)) {
-      const readyCount = state.queue.filter((item) => item.publishStatus !== 'published').length;
+      const readyCount = state.queue.filter((item) => item.publishStatus !== 'published' && item.publishStatus !== 'pending_claim').length;
       chips.push({
         key: 'mem_queue',
         type: 'queue',
@@ -624,14 +709,14 @@ export function createService(store, options = {}) {
           }
           : null,
         negativeKeywords: negWords.slice(0, 10),
-        queueCount: state.queue.filter((item) => item.publishStatus !== 'published').length,
+        queueCount: state.queue.filter((item) => item.publishStatus !== 'published' && item.publishStatus !== 'pending_claim').length,
       },
     };
   }
 
   // ── 2. get_product_archive ─────────────────────────────────────────────────
   function getProductArchive({ cardType, id } = {}) {
-    const state = store.read();
+    const state = scopeStateByPlatforms(store.read());
     let items = state.baseProfiles;
     if (cardType) items = items.filter((p) => p.cardType === cardType);
     if (id) items = items.filter((p) => p.id === id || p.code === id);
@@ -640,7 +725,7 @@ export function createService(store, options = {}) {
 
   // ── 3. list_viral_refs ─────────────────────────────────────────────────────
   function listViralRefs({ sortBy = 'hasOrder' } = {}) {
-    return buildViralRefs(store.read(), { sortBy });
+    return buildViralRefs(scopeStateByPlatforms(store.read()), { sortBy });
   }
 
   function buildViralRefs(state, { sortBy = 'hasOrder' } = {}) {
@@ -655,7 +740,7 @@ export function createService(store, options = {}) {
 
   // ── 4. get_race_metrics ────────────────────────────────────────────────────
   function getRaceMetrics({ onlyZeroExposure = false } = {}) {
-    return buildRaceInfo(store.read(), { onlyZeroExposure });
+    return buildRaceInfo(scopeStateByPlatforms(store.read()), { onlyZeroExposure });
   }
 
   // 赛马读模型：接受已按平台裁剪的 state 视图，保证 getFullState 的隐藏口径与列表一致。
@@ -674,8 +759,10 @@ export function createService(store, options = {}) {
     const enriched = state.raceMetrics.map((m) => {
       const cType = resolveItemContentType(m);
       const profile = findProfile(state, m.baseProfileId);
-      const note = cType === 'note' ? findNote(state, m.noteId) : null;
-      const video = cType === 'video' ? findVideo(state, m.videoId) : null;
+      const note = cType === 'note' ? findNote(state, m.noteId || m.douyinNoteId || m.xhsNoteId) : null;
+      const video = cType === 'video' ? findVideo(state, m.videoId || m.douyinVideoId) : null;
+      const metricPlatform = raceMetricPlatform(m, state);
+      const cleanupSupported = Boolean(resolvePlatformCapability({ platform: metricPlatform, contentType: cType, action: 'cleanup' }));
       const adapter = getAdapter(cType);
       const verdict = adapter.evaluateCleanup({ profile, note, video, metric: m, cleanDays, skipCleanDays: false, mainCardCodes });
       const singleVerdict = adapter.evaluateCleanup({ profile, note, video, metric: m, cleanDays, skipCleanDays: true, mainCardCodes });
@@ -701,6 +788,7 @@ export function createService(store, options = {}) {
         ...m,
         title: cleanTitle || m.title,
         contentType: cType,
+        platform: metricPlatform,
         clicks: Math.max(0, Number(m.clicks || 0)),
         daysOnline: daysOnlineDerived,
         gmv: gpmVerdict.gmv,
@@ -725,15 +813,15 @@ export function createService(store, options = {}) {
           : cType === 'note'
             ? '图文'
             : (m.imageSetId ? (matchedSet ? matchedSet.name : '套图') : (profile ? profile.cardType : '未知')),
-        canDelist: m.status !== '已下架' && verdict.allowed,
-        delistBlockReason: m.status === '已下架' ? '已下架' : verdict.reason,
-        canSingleDelist: m.status !== '已下架' && singleVerdict.allowed,
-        singleDelistBlockReason: m.status === '已下架' ? '已下架' : singleVerdict.reason,
+        canDelist: m.status !== '已下架' && cleanupSupported && verdict.allowed,
+        delistBlockReason: m.status === '已下架' ? '已下架' : (!cleanupSupported ? '当前平台暂不支持自动清理' : verdict.reason),
+        canSingleDelist: m.status !== '已下架' && cleanupSupported && singleVerdict.allowed,
+        singleDelistBlockReason: m.status === '已下架' ? '已下架' : (!cleanupSupported ? '当前平台暂不支持自动清理' : singleVerdict.reason),
       };
     });
 
     const items = onlyZeroExposure
-      ? enriched.filter((m) => m.status !== '已下架' && m.exposure === 0 && m.daysZeroExposure >= cleanDays)
+      ? enriched.filter((m) => m.status !== '已下架' && resolveMetricReach(m).reach === 0 && m.daysZeroExposure >= cleanDays)
       : enriched;
 
     const activeEnriched = enriched.filter((m) => m.status !== '已下架');
@@ -1020,6 +1108,7 @@ export function createService(store, options = {}) {
         ...queueItem,
         id: queueItem.id || makeId('q_note'),
         contentType: 'note',
+        platform: queueItem.platform || newNote.platform || '',
         noteType: newNote.noteType,
         baseProfileId: profile.id,
         sceneId: noteSceneId,
@@ -1252,6 +1341,11 @@ export function createService(store, options = {}) {
         const cType = resolveItemContentType(qItem);
         const note = cType === 'note' ? findNote(state, qItem.noteId) : null;
         const video = cType === 'video' ? findVideo(state, qItem.videoId) : null;
+        const linkedPubTask = taskId ? state.tasks.find((t) => t.taskId === taskId) : null;
+        const rawXhsNoteId = String(entry.xhsNoteId || '').trim();
+        const rawXhsProductId = String(entry.xhsProductId || '').trim();
+        const isXhsTask = String(linkedPubTask?.contextRefs?.publishPlatform || '').toLowerCase() === 'xhs'
+          || Boolean(rawXhsNoteId || rawXhsProductId);
 
         if (entry.status === 'published' || entry.status === 'publishing') {
           if (cType === 'video') {
@@ -1264,8 +1358,6 @@ export function createService(store, options = {}) {
               resolveVideoFile: (f) => store.resolveVideoFile(f),
             });
           } else if (cType === 'note') {
-            const linkedPubTask = taskId ? state.tasks.find((t) => t.taskId === taskId) : null;
-            const isXhsTask = String(linkedPubTask?.contextRefs?.publishPlatform || '').toLowerCase() === 'xhs';
             getAdapter('note').assertQueueItem({
               queueItem: qItem,
               profile,
@@ -1281,13 +1373,40 @@ export function createService(store, options = {}) {
           }
         }
 
+        if (entry.status === 'published') {
+          const extId = cType === 'video'
+            ? String(entry.douyinVideoId || qItem.douyinVideoId || '').trim()
+            : (cType === 'note'
+              ? String(rawXhsNoteId || entry.douyinNoteId || qItem.xhsNoteId || qItem.douyinNoteId || '').trim()
+              : String(rawXhsProductId || entry.douyinProductId || qItem.douyinProductId || qItem.xhsProductId || '').trim());
+          if (!isRealExternalId(extId)) {
+            throw new GuardError(
+              'PUBLISH_UNVERIFIED',
+              cType === 'video'
+                ? '视频发布成功必须提供真实 douyinVideoId，严禁空 ID 或占位 ID 标记已发布'
+                : (cType === 'note'
+                  ? '图文发布成功必须提供真实作品 ID（xhsNoteId/douyinNoteId），严禁空 ID 或占位 ID 标记已发布'
+                  : '商品上架成功必须提供真实商品 ID（xhsProductId/douyinProductId），严禁空 ID 或占位 ID 标记已发布'),
+              { queueId: qItem.id, contentType: cType },
+            );
+          }
+        }
+
         const prevStatus = qItem.publishStatus;
         qItem.publishStatus = entry.status;
         qItem.publishError = String(entry.error || '').trim();
-        if (entry.douyinProductId) {
+        if (rawXhsProductId) {
+          qItem.xhsProductId = rawXhsProductId;
+          qItem.douyinProductId = String(entry.douyinProductId || rawXhsProductId).trim();
+          qItem.platform = 'xhs';
+        } else if (entry.douyinProductId) {
           qItem.douyinProductId = String(entry.douyinProductId).trim();
         }
-        if (entry.douyinNoteId) {
+        if (rawXhsNoteId) {
+          qItem.xhsNoteId = rawXhsNoteId;
+          qItem.douyinNoteId = String(entry.douyinNoteId || rawXhsNoteId).trim();
+          qItem.platform = 'xhs';
+        } else if (entry.douyinNoteId) {
           qItem.douyinNoteId = String(entry.douyinNoteId).trim();
         }
         if (entry.douyinVideoId) {
@@ -1355,21 +1474,31 @@ export function createService(store, options = {}) {
               existingVideoRace.proofImage = qItem.proofImage;
             }
           } else if (cType === 'note') {
+            const noteExtId = String(qItem.xhsNoteId || qItem.douyinNoteId || '').trim();
+            const noteIsXhs = isXhsTask || Boolean(qItem.xhsNoteId);
             if (note) {
               note.publishStatus = 'published';
               note.publishedAt = note.publishedAt || nowIso();
-              if (qItem.douyinNoteId) note.douyinNoteId = qItem.douyinNoteId;
+              if (noteExtId) {
+                note.douyinNoteId = noteExtId;
+                if (noteIsXhs) {
+                  note.platform = 'xhs';
+                  note.xhsNoteId = noteExtId;
+                }
+              }
               note.updatedAt = nowIso();
             }
             const existingNoteRace = state.raceMetrics.find(
               (r) => r.itemId === qItem.id
                 || (note && r.noteId === note.id)
-                || (qItem.douyinNoteId && r.douyinNoteId === qItem.douyinNoteId),
+                || (noteExtId && (r.douyinNoteId === noteExtId || r.xhsNoteId === noteExtId)),
             );
             if (!existingNoteRace) {
               state.raceMetrics.unshift(normalizeRaceMetric({
                 id: makeId('race_note'),
                 contentType: 'note',
+                platform: noteIsXhs ? 'xhs' : '',
+                xhsNoteId: noteIsXhs ? noteExtId : '',
                 itemId: qItem.id,
                 baseProfileId: qItem.baseProfileId,
                 sceneId: qItem.sceneId || (note ? note.sceneId : '') || '',
@@ -1417,6 +1546,10 @@ export function createService(store, options = {}) {
                 profile.publishStatus = 'published';
               }
               profile.publishedAt = profile.publishedAt || nowIso();
+              if (qItem.xhsProductId) {
+                profile.xhsProductId = qItem.xhsProductId;
+                profile.platform = 'xhs';
+              }
               if (qItem.douyinProductId && (!qItem.imageSetId || !profile.douyinProductId)) {
                 profile.douyinProductId = qItem.douyinProductId;
               }
@@ -1427,6 +1560,7 @@ export function createService(store, options = {}) {
             }
 
             // Upsert into raceMetrics
+            const isXhsCard = Boolean(qItem.xhsProductId) || isXhsTask;
             const existingRace = state.raceMetrics.find(
               (r) => r.itemId === qItem.id || (qItem.douyinProductId && r.douyinProductId === qItem.douyinProductId),
             );
@@ -1434,6 +1568,7 @@ export function createService(store, options = {}) {
               state.raceMetrics.unshift(normalizeRaceMetric({
                 id: makeId('race'),
                 contentType: 'card',
+                platform: isXhsCard ? 'xhs' : '',
                 itemId: qItem.id,
                 baseProfileId: qItem.baseProfileId,
                 imageSetId: qItem.imageSetId || '',
@@ -1577,7 +1712,7 @@ export function createService(store, options = {}) {
       const normTitle = (s) => String(s || '').replace(/[\s…\.]+$/g, '').trim();
       const titleMatchesSynthetic = (r, rec, cType) => {
         if (resolveItemContentType(r) !== cType || resolveItemContentType(rec) !== cType) return false;
-        const curExtId = cType === 'note' ? String(r.douyinNoteId || '') : String(r.douyinVideoId || '');
+        const curExtId = cType === 'note' ? String(r.douyinNoteId || r.xhsNoteId || '') : String(r.douyinVideoId || '');
         const isSynthetic = !curExtId || /^dy_(?:note|vid)_/i.test(curExtId);
         if (!isSynthetic) return false;
         const rt = normTitle(r.title);
@@ -1592,7 +1727,8 @@ export function createService(store, options = {}) {
         || (rec.videoId && r.videoId === rec.videoId)
         || (rec.douyinVideoId && r.douyinVideoId === rec.douyinVideoId)
         || (rec.noteId && r.noteId === rec.noteId)
-        || (rec.douyinNoteId && r.douyinNoteId === rec.douyinNoteId)
+        || (rec.xhsNoteId && (r.xhsNoteId === rec.xhsNoteId || r.douyinNoteId === rec.xhsNoteId))
+        || (rec.douyinNoteId && (r.douyinNoteId === rec.douyinNoteId || r.xhsNoteId === rec.douyinNoteId))
         || titleMatchesSynthetic(r, rec, 'note')
         || titleMatchesSynthetic(r, rec, 'video')
         || (resolveItemContentType(rec) === 'card' && resolveItemContentType(r) === 'card' && rec.douyinProductId && r.douyinProductId === rec.douyinProductId)
@@ -1611,12 +1747,13 @@ export function createService(store, options = {}) {
               ...existing,
               contentType: cType,
               exposure: rec.exposure ?? existing.exposure,
+              browse: rec.browse ?? existing.browse ?? 0,
               orders: rec.orders ?? existing.orders,
               daysZeroExposure: rec.daysZeroExposure ?? existing.daysZeroExposure,
             }
             : normalizeRaceMetric({ ...rec, contentType: cType }, null, cleanDays);
           const profile = findProfile(state, rec.baseProfileId || existing?.baseProfileId);
-          const note = cType === 'note' ? findNote(state, rec.noteId || existing?.noteId) : null;
+          const note = cType === 'note' ? findNote(state, rec.noteId || existing?.noteId || rec.xhsNoteId || rec.douyinNoteId || existing?.xhsNoteId || existing?.douyinNoteId) : null;
           const video = cType === 'video' ? findVideo(state, rec.videoId || existing?.videoId) : null;
           getAdapter(cType).assertCleanup({ profile, note, video, metric: metricSnapshot, cleanDays, skipCleanDays, mainCardCodes });
           if (!existing || existing.status !== '已下架') delistCount += 1;
@@ -1632,16 +1769,18 @@ export function createService(store, options = {}) {
         const wasDelisted = existing?.status === '已下架';
 
         const nextExposure = rec.exposure !== undefined ? Math.max(0, Number(rec.exposure)) : (existing ? existing.exposure : 0);
+        const nextBrowse = rec.browse !== undefined ? Math.max(0, Number(rec.browse)) : (existing ? Math.max(0, Number(existing.browse || 0)) : 0);
         const nextClicks = rec.clicks !== undefined ? Math.max(0, Number(rec.clicks)) : (existing ? Number(existing.clicks || 0) : 0);
         const nextOrders = rec.orders !== undefined ? Math.max(0, Number(rec.orders)) : (existing ? existing.orders : 0);
         const nextGmv = rec.gmv !== undefined ? Math.max(0, Number(rec.gmv)) : (existing ? Number(existing.gmv || 0) : 0);
         const nextDaysZero = rec.daysZeroExposure !== undefined
           ? Math.max(0, Number(rec.daysZeroExposure))
-          : (nextExposure === 0 ? (existing ? existing.daysZeroExposure : 0) : 0);
+          : ((nextExposure === 0 && nextBrowse === 0) ? (existing ? existing.daysZeroExposure : 0) : 0);
         const nextStatus = rec.status === '已下架'
           ? '已下架'
           : computeRaceStatus({
             exposure: nextExposure,
+            browse: nextBrowse,
             orders: nextOrders,
             daysZeroExposure: nextDaysZero,
             cleanDays,
@@ -1650,7 +1789,7 @@ export function createService(store, options = {}) {
 
         const cType = resolveItemContentType(rec.contentType ? rec : (existing || rec));
         const linkedNote = cType === 'note'
-          ? findNote(state, existing?.noteId || rec.noteId || existing?.douyinNoteId || rec.douyinNoteId)
+          ? findNote(state, existing?.noteId || rec.noteId || existing?.douyinNoteId || rec.douyinNoteId || existing?.xhsNoteId || rec.xhsNoteId)
           : null;
         const linkedVideo = cType === 'video'
           ? findVideo(state, existing?.videoId || rec.videoId || existing?.douyinVideoId || rec.douyinVideoId)
@@ -1666,6 +1805,7 @@ export function createService(store, options = {}) {
           ...rec,
           title: preservedTitle || rec.title,
           exposure: nextExposure,
+          browse: nextBrowse,
           clicks: nextClicks,
           orders: nextOrders,
           gmv: nextGmv,
@@ -1688,7 +1828,7 @@ export function createService(store, options = {}) {
               delistedVid.updatedAt = nowIso();
             }
           } else if (merged.contentType === 'note') {
-            const delistedNote = findNote(state, merged.noteId || merged.douyinNoteId);
+            const delistedNote = findNote(state, merged.noteId || merged.douyinNoteId || merged.xhsNoteId);
             if (delistedNote) {
               delistedNote.publishStatus = 'delisted';
               delistedNote.updatedAt = nowIso();
@@ -2391,7 +2531,6 @@ export function createService(store, options = {}) {
       assertNoBannedWords(normalized.title, '图文标题');
       if (normalized.body) assertNoBannedWords(normalized.body, '图文正文');
       if (normalized.hashtags.length > 0) assertNoBannedWords(normalized.hashtags.join(' '), '图文话题');
-      if (normalized.afterSearchKeywords.length > 0) assertNoBannedWords(normalized.afterSearchKeywords.join(' '), '看后搜词');
 
       if (existing) {
         const idx = notes.findIndex((n) => n.id === existing.id);
@@ -2741,7 +2880,6 @@ export function createService(store, options = {}) {
           'P4 坦诚边界：讲清适合人群与劝退点',
         ],
         commentPainPoints: qHits.length > 0 ? qHits : ['日常防摔与手感能否兼顾', '真实上机透度与色差如何'],
-        searchKeywords: (combined.match(/#([^\s#]{2,12})/g) || []).map((m) => m.slice(1)).slice(0, 3),
       };
       state.viralRefs[idx] = normalizeViralRef({
         ...ref,
@@ -3124,7 +3262,7 @@ export function createService(store, options = {}) {
   function toggleAllQueue(checked) {
     return store.mutate((state) => {
       for (const q of state.queue) {
-        if (q.publishStatus !== 'published') q.checked = Boolean(checked);
+        if (q.publishStatus !== 'published' && q.publishStatus !== 'pending_claim') q.checked = Boolean(checked);
       }
       return state.queue;
     });
@@ -3330,6 +3468,7 @@ export function createService(store, options = {}) {
           if (!r.douyinProductId) {
             throw new GuardError('MISSING_REQUIRED_FIELD', `商品「${r.title}」缺少抖店商品 ID，请改用「重新发布」`);
           }
+          assertMetricPlatformCapability(state, r, 'card', 'relist', '重新上架商品卡');
           const profile = findProfile(state, r.baseProfileId);
           if (profile) {
             assertFloorPrice({ price: r.price, minPrice: profile.minPrice, profileName: r.title });
@@ -3340,21 +3479,23 @@ export function createService(store, options = {}) {
         refs.raceIds = targets.map((r) => r.id);
       } else if (command === 'publish_product') {
         const selected = Array.isArray(refs.queueIds) && refs.queueIds.length > 0
-          ? state.queue.filter((q) => refs.queueIds.includes(q.id) && q.publishStatus !== 'published')
-          : state.queue.filter((q) => q.checked && q.publishStatus !== 'published');
+          ? state.queue.filter((q) => refs.queueIds.includes(q.id) && q.publishStatus !== 'published' && q.publishStatus !== 'pending_claim')
+          : state.queue.filter((q) => q.checked && q.publishStatus !== 'published' && q.publishStatus !== 'pending_claim');
 
         if (selected.length === 0) {
           throw new GuardError('EMPTY_SELECTION', '请至少勾选 1 条待发布作品');
         }
         assertDailyQuota({ command: 'publish_product', count: selected.length, quota: state.quota });
 
-        const isXhsPublish = String(refs.publishPlatform || '').toLowerCase() === 'xhs';
+        const publishPlatform = String(refs.publishPlatform || 'douyin').toLowerCase();
+        const isXhsPublish = publishPlatform === 'xhs';
         const batchSeen = [];
         for (const item of selected) {
           const profile = findProfile(state, item.baseProfileId);
           const cType = resolveItemContentType(item);
-          const note = cType === 'note' ? findNote(state, item.noteId) : null;
-          const video = cType === 'video' ? findVideo(state, item.videoId) : null;
+          assertPublishPlatformCapability(state, publishPlatform, cType);
+          const note = cType === 'note' ? findNote(state, item.noteId || item.douyinNoteId || item.xhsNoteId) : null;
+          const video = cType === 'video' ? findVideo(state, item.videoId || item.douyinVideoId) : null;
           getAdapter(cType).assertQueueItem({
             queueItem: item,
             profile,
@@ -3426,8 +3567,9 @@ export function createService(store, options = {}) {
             const cType = resolveItemContentType(r);
             if (filterType && cType !== filterType) return false;
             const p = findProfile(state, r.baseProfileId);
-            const note = cType === 'note' ? findNote(state, r.noteId) : null;
-            const video = cType === 'video' ? findVideo(state, r.videoId) : null;
+            if (!resolvePlatformCapability({ platform: raceMetricPlatform(r, state), contentType: cType, action: 'cleanup' })) return false;
+            const note = cType === 'note' ? findNote(state, r.noteId || r.douyinNoteId || r.xhsNoteId) : null;
+            const video = cType === 'video' ? findVideo(state, r.videoId || r.douyinVideoId) : null;
             return getAdapter(cType).evaluateCleanup({ profile: p, note, video, metric: r, cleanDays, skipCleanDays: false, mainCardCodes }).allowed;
           });
 
@@ -3440,9 +3582,16 @@ export function createService(store, options = {}) {
               throw new GuardError('DELIST_GUARD_BLOCKED', `防误删硬锁拦截：该记录已下架/清理（${metric.title}）`);
             }
             const cType = resolveItemContentType(metric);
+            assertMetricPlatformCapability(
+              state,
+              metric,
+              cType,
+              'cleanup',
+              cType === 'note' ? '清理图文' : (cType === 'video' ? '清理视频' : '下架商品卡'),
+            );
             const p = findProfile(state, metric.baseProfileId);
-            const note = cType === 'note' ? findNote(state, metric.noteId) : null;
-            const video = cType === 'video' ? findVideo(state, metric.videoId) : null;
+            const note = cType === 'note' ? findNote(state, metric.noteId || metric.douyinNoteId || metric.xhsNoteId) : null;
+            const video = cType === 'video' ? findVideo(state, metric.videoId || metric.douyinVideoId) : null;
             getAdapter(cType).assertCleanup({ profile: p, note, video, metric, cleanDays, skipCleanDays: manualSingle, mainCardCodes });
           }
         }
@@ -4569,6 +4718,33 @@ export function createService(store, options = {}) {
     return normalizeAutopilotState(state.autopilot);
   }
 
+  // 用户确认已在 Ego Lite 浏览器扫码登录：归档旧等待任务并释放等待中的队列项
+  function resolveAuthWait() {
+    return store.mutate((state) => {
+      const now = nowIso();
+      let clearedTasks = 0;
+      let clearedQueue = 0;
+      for (const t of (state.tasks || [])) {
+        if (t && t.status === 'waiting_auth') {
+          t.status = 'failed';
+          t.error = t.error || '已确认登录有效，原等待任务已归档';
+          t.authPrompt = null;
+          t.updatedAt = now;
+          clearedTasks += 1;
+        }
+      }
+      for (const q of (state.queue || [])) {
+        if (q && q.publishStatus === 'waiting_auth') {
+          q.publishStatus = 'ready';
+          q.publishError = '';
+          q.updatedAt = now;
+          clearedQueue += 1;
+        }
+      }
+      return { ok: true, clearedTasks, clearedQueue };
+    });
+  }
+
   function updateAutopilotConfig(patch = {}) {
     return store.mutate((state) => {
       const prev = normalizeAutopilotState(state.autopilot);
@@ -4654,7 +4830,14 @@ export function createService(store, options = {}) {
       actionSummary: raceInfo.actionSummary,
       complianceRedlines: raceInfo.complianceRedlines,
       negativeKeywords: state.negativeKeywords || [],
-      tasks: state.tasks.slice(0, 20),
+      tasks: (() => {
+        const activeAuth = getActiveWaitingAuthTask(state);
+        return state.tasks.slice(0, 20).map((t) => (
+          t && t.status === 'waiting_auth' && (!activeAuth || activeAuth.taskId !== t.taskId)
+            ? { ...t, status: 'failed', authPrompt: null, error: t.error || '登录等待已过期，原等待任务已归档' }
+            : t
+        ));
+      })(),
       quota: state.quota,
       modelConfig: normalizeModelConfig(state.modelConfig),
       uiConfig: normalizeUiConfig(state.uiConfig),
@@ -4806,5 +4989,6 @@ export function createService(store, options = {}) {
     getFullState,
     listPlatforms,
     updatePlatform,
+    resolveAuthWait,
   };
 }

@@ -204,7 +204,11 @@ async function fetchEditPayload(page, pid) {
 
 async function main() {
   const spaceName = (CONFIG && CONFIG.taskSpaceName) || 'ecom-autopilot';
-  const existingSet = new Set(Array.isArray(CONFIG && CONFIG.existingCodes) ? CONFIG.existingCodes.map(String) : []);
+  const existingSet = new Set(
+    (Array.isArray(CONFIG && CONFIG.existingCodes) ? CONFIG.existingCodes : [])
+      .map((c) => String(c || '').trim())
+      .filter(Boolean),
+  );
   // 统一口径：默认 1 条，单次上限 10 条；超出或未指定按默认 1 条
   const __rawLimit = Number(CONFIG && CONFIG.maxImportPerRun);
   const maxImport = Number.isFinite(__rawLimit) && __rawLimit >= 1 && __rawLimit <= 10 ? Math.floor(__rawLimit) : 1;
@@ -275,17 +279,14 @@ async function main() {
     }, { url: LIST_ENDPOINT, pageNo, pageSize: PAGE_SIZE });
 
     if (pageRes.apiError || !pageRes.ok) {
-      if (pageNo === 1) {
-        emitResult({
-          ok: false,
-          code: 'SELECTOR_MISMATCH',
-          stage: 'xhs_ark_sync_list_api',
-          reason: `千帆「售卖中」商品列表接口异常（HTTP ${pageRes.status || 0}）`,
-          url: ARK_LIST_URL,
-        });
-        return;
-      }
-      break;
+      emitResult({
+        ok: false,
+        code: 'SELECTOR_MISMATCH',
+        stage: 'xhs_ark_sync_list_api',
+        reason: `千帆「售卖中」商品第 ${pageNo} 页列表接口异常（HTTP ${pageRes.status || 0}），已中止避免漏同步`,
+        url: ARK_LIST_URL,
+      });
+      return;
     }
     listApiOk = true;
     if (pageNo === 1) totalOnSale = pageRes.total;

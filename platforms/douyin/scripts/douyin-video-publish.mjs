@@ -210,6 +210,25 @@ async function run() {
         } catch {}
         return res;
       };
+      const oOpen = XMLHttpRequest.prototype.open;
+      const oSend = XMLHttpRequest.prototype.send;
+      XMLHttpRequest.prototype.open = function patchedOpen(method, url, ...rest) {
+        this.__eapVideoUrl = String(url || '');
+        return oOpen.call(this, method, url, ...rest);
+      };
+      XMLHttpRequest.prototype.send = function patchedSend(...args) {
+        this.addEventListener('load', function onLoad() {
+          try {
+            const url = String(this.__eapVideoUrl || '');
+            if (/publish|create|video|aweme|short_video|submit/i.test(url)) {
+              let json = null;
+              try { json = JSON.parse(this.responseText || 'null'); } catch {}
+              if (json) window.__eapVideoPubResponses.push({ url, json });
+            }
+          } catch {}
+        });
+        return oSend.apply(this, args);
+      };
     }
   });
 
@@ -414,15 +433,25 @@ async function run() {
     }
 
     let titleOk = false;
+    let titleLen = 0;
     for (const s of titleSels) {
       const el = document.querySelector(s);
-      if (el) { titleOk = setVal(el, title); break; }
+      if (el) {
+        titleOk = setVal(el, title);
+        titleLen = String((el.isContentEditable ? el.innerText : el.value) || '').trim().length;
+        break;
+      }
     }
     let bodyOk = false;
+    let bodyLen = 0;
     for (const s of bodySels) {
       const els = [...document.querySelectorAll(s)];
       const el = els.find((x) => x.getBoundingClientRect().height >= 32) || els[0];
-      if (el) { bodyOk = setVal(el, body); break; }
+      if (el) {
+        bodyOk = setVal(el, body);
+        bodyLen = String((el.isContentEditable ? el.innerText : el.value) || '').trim().length;
+        break;
+      }
     }
     if (cartTitleSel) {
       const cartEl = document.querySelector(cartTitleSel);
@@ -430,7 +459,7 @@ async function run() {
         setVal(cartEl, title.slice(0, 14));
       }
     }
-    return { titleOk, bodyOk };
+    return { titleOk, bodyOk, titleLen, bodyLen };
   }, {
     titleSels: [
       ...(sel.titleInput ? [cleanSel(sel.titleInput)] : []),
@@ -448,12 +477,41 @@ async function run() {
     body: fullBody,
   });
 
-  if (!filled.titleOk && !filled.bodyOk) {
+  if (!filled.titleOk || !filled.bodyOk || filled.titleLen <= 0 || filled.bodyLen <= 0) {
     emitResult({
       ok: false,
       code: 'SELECTOR_MISMATCH',
       stage: 'douyin_video_text_inputs',
-      reason: '未定位到抖店短视频标题/文案输入框（已交由 Agent 自愈）',
+      reason: `抖店短视频标题/文案未完整写入（标题 ${filled.titleLen} 字 / 正文 ${filled.bodyLen} 字），已交由 Agent 自愈`,
+      url: await page.url().catch(() => ''),
+      snapshot: await safeSnapshot(page),
+    });
+    return;
+  }
+
+  // 提交前校验视频上传/转码已完成，上传中禁止点击发布
+  let mediaReady = false;
+  for (let w = 0; w < 30; w += 1) {
+    const busy = await page.evaluate(() => {
+      const drawers = [...document.querySelectorAll('.auxo-drawer-open, [role="dialog"]')].filter((d) => {
+        const st = window.getComputedStyle(d);
+        const r = d.getBoundingClientRect();
+        return st.display !== 'none' && st.visibility !== 'hidden' && r.width > 200 && r.height > 200;
+      });
+      const txt = drawers.length
+        ? String(drawers[drawers.length - 1].innerText || '')
+        : String(document.body?.innerText || '').slice(0, 3000);
+      return /上传中|正在上传|视频上传中|转码中|视频处理中/.test(txt);
+    }).catch(() => false);
+    if (!busy) { mediaReady = true; break; }
+    await page.waitForTimeout(1000);
+  }
+  if (!mediaReady) {
+    emitResult({
+      ok: false,
+      code: 'VIDEO_UPLOAD_TIMEOUT',
+      stage: 'douyin_video_upload_wait',
+      reason: '视频仍在上传或转码中，已拒绝提交发布（避免上传中必失败）',
       url: await page.url().catch(() => ''),
       snapshot: await safeSnapshot(page),
     });
@@ -486,30 +544,128 @@ async function run() {
   }
   await page.waitForTimeout(3800);
 
-  const authAfter = await detectAuth(page, sel);
-  if (authAfter.needed) {
-    emitResult(await captureDouyinAuth(page, authAfter));
-    return;
-  }
+  // 5b. Post-submit REAL verification: require BOTH a real Douyin video ID and a success receipt
+  let capturedVideoId = '';
+  let apiSucceeded = false;
+  let apiErrorMsg = '';
+  let sawSuccessToast = false;
+  let errorToasts = [];
 
-  const capturedVideoId = await page.evaluate(() => {
-    const resps = window.__eapVideoPubResponses || [];
-    for (const r of resps) {
-      const s = JSON.stringify(r.json || {});
-      const m = /"(?:item_id|video_id|aweme_id|content_id|short_video_id)"\s*:\s*"?(\d{8,})"?/.exec(s);
-      if (m) return m[1];
+  for (let attempt = 0; attempt < 14; attempt += 1) {
+    await page.waitForTimeout(800);
+    const authAfter = await detectAuth(page, sel);
+    if (authAfter.needed) {
+      emitResult(await captureDouyinAuth(page, authAfter));
+      return;
     }
-    return '';
-  });
+
+    const confirm2 = await page.evaluate(() => {
+      document.querySelectorAll('[data-eap-vid-confirm2]').forEach((e) => e.removeAttribute('data-eap-vid-confirm2'));
+      const modals = [...document.querySelectorAll('[role="dialog"], .auxo-modal-wrap, [class*="modal"]')].filter((m) => {
+        const r = m.getBoundingClientRect();
+        return r.width > 120 && r.height > 80;
+      });
+      const scope = modals[modals.length - 1] || document;
+      const btns = [...scope.querySelectorAll('button, [role="button"]')];
+      for (const target of ['继续发布', '确认发布', '不修改，继续发布', '确定']) {
+        const b = btns.find((el) => String(el.innerText || '').replace(/\s+/g, '') === target);
+        if (b) {
+          b.setAttribute('data-eap-vid-confirm2', '1');
+          return target;
+        }
+      }
+      return '';
+    }).catch(() => '');
+    if (confirm2) {
+      emitLog(2, `检测到二次确认弹窗，点击「${confirm2}」继续发布…`);
+      await smartClickSelector(page, '[data-eap-vid-confirm2="1"]', confirm2, true).catch(() => {});
+      await page.waitForTimeout(1000);
+      continue;
+    }
+
+    const sniff = await page.evaluate(() => {
+      const resps = window.__eapVideoPubResponses || [];
+      let videoId = '';
+      let okFlag = false;
+      let errMsg = '';
+      for (const r of resps) {
+        const j = r.json || {};
+        const url = String(r.url || '');
+        const publishUrl = /publish|create|submit|short_video|aweme|video/i.test(url) && !/list|search|query|meta|config/i.test(url);
+        if (!publishUrl) continue;
+        const s = JSON.stringify(j);
+        const code = j.code ?? j.status_code ?? j.err_no ?? j.st;
+        const isErrCode = code !== undefined && code !== null && Number(code) !== 0;
+        const m = /"(?:item_id|video_id|aweme_id|content_id|short_video_id)"\s*:\s*"?(\d{8,})"?/.exec(s);
+        if (m && !isErrCode) {
+          videoId = m[1];
+          okFlag = true;
+        }
+        if (isErrCode) {
+          const msg = j.msg || j.message || j.err_msg || j.status_msg || '';
+          errMsg = String(msg || `发布接口返回错误（code=${code}）`);
+        }
+      }
+      const isVisible = (el) => {
+        const st = window.getComputedStyle(el);
+        const r = el.getBoundingClientRect();
+        return st.display !== 'none' && st.visibility !== 'hidden' && r.width > 0 && r.height > 0;
+      };
+      const okToasts = [...document.querySelectorAll('.aurora-message-success, .auxo-message-success, [class*="message-success"], [class*="toast-success"]')]
+        .filter(isVisible).map((el) => String(el.innerText || el.textContent || '').trim()).filter(Boolean);
+      const errToasts = [
+        ...document.querySelectorAll('.aurora-message-error, .auxo-message-error, [class*="message-error"], [class*="toast-error"], [class*="explain-error"], [class*="form-item-explain-error"], [class*="error-msg"], [class*="alert-error"]'),
+      ].filter(isVisible).map((el) => String(el.innerText || el.textContent || '').trim()).filter(Boolean)
+        .filter((t) => !/发布成功|提交成功|已有素材|一键添加|流量扶持|近7天/.test(t));
+      return { videoId, okFlag, errMsg, okToasts, errToasts };
+    });
+
+    if (sniff.videoId) capturedVideoId = sniff.videoId;
+    if (sniff.okFlag) apiSucceeded = true;
+    if (sniff.errMsg) apiErrorMsg = sniff.errMsg;
+    if (Array.isArray(sniff.okToasts) && sniff.okToasts.some((t) => /发布成功|提交成功|已发布/.test(t))) sawSuccessToast = true;
+    if (Array.isArray(sniff.errToasts) && sniff.errToasts.length > 0) errorToasts = sniff.errToasts;
+
+    if (apiErrorMsg || errorToasts.length > 0) break;
+    if (capturedVideoId && (apiSucceeded || sawSuccessToast)) break;
+  }
 
   let proofImage = '';
   if (CONFIG.proofScreenshotPath) {
     try { await page.screenshot({ path: CONFIG.proofScreenshotPath }); proofImage = CONFIG.proofScreenshotFilename || ''; } catch {}
   }
 
+  if (apiErrorMsg || errorToasts.length > 0) {
+    emitResult({
+      ok: false,
+      code: 'PUBLISH_VALIDATION_FAILED',
+      stage: 'douyin_video_submit_verify',
+      reason: `带货视频发布未通过抖店校验：${[...errorToasts, apiErrorMsg].filter(Boolean).join('；')}`,
+      proofImage,
+      url: await page.url().catch(() => ''),
+      snapshot: await safeSnapshot(page),
+    });
+    return;
+  }
+
+  if (!capturedVideoId || !(apiSucceeded || sawSuccessToast)) {
+    emitResult({
+      ok: false,
+      code: !capturedVideoId ? 'PUBLISH_UNVERIFIED' : 'PUBLISH_NOT_CONFIRMED',
+      stage: 'douyin_video_submit_verify',
+      reason: !capturedVideoId
+        ? '点击发布后未捕获到抖店真实视频 ID，已拒绝误报发布成功'
+        : '未检测到抖店发布成功回执（成功提示或接口 code=0），已拒绝误报发布成功',
+      proofImage,
+      url: await page.url().catch(() => ''),
+      snapshot: await safeSnapshot(page),
+    });
+    return;
+  }
+
   emitResult({
     ok: true,
-    douyinVideoId: capturedVideoId || `dy_vid_${Date.now().toString(36)}`,
+    douyinVideoId: capturedVideoId,
     proofImage,
     elapsedMs: Date.now() - started,
   });

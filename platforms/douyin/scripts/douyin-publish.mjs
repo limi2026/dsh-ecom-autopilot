@@ -681,6 +681,11 @@ async function run() {
 
   const finalUrl = await editPage.url().catch(() => '');
   const douyinProductId = await extractProductIdFromSuccessPage(editPage, CONFIG.mainCardCode);
+  const successPageText = await editPage.evaluate(() => {
+    const txt = String(document.body?.innerText || '');
+    const m = txt.match(/(?:商品提交成功|商品发布成功|发布成功|返回商品列表)[^\n]{0,30}/);
+    return m ? m[0].trim() : '';
+  }).catch(() => '');
 
   // Capture webpage proof screenshot of the publish-success screen BEFORE closing the tab
   let proofImage = '';
@@ -691,6 +696,25 @@ async function run() {
     } catch {}
   }
 
+  if (!douyinProductId || !/^[0-9]{15,20}$/.test(String(douyinProductId))) {
+    const snapshot = await safeSnapshot(editPage);
+    if (popupPage) {
+      await popupPage.close().catch(() => {});
+    }
+    emitResult({
+      ok: false,
+      code: 'PUBLISH_UNVERIFIED',
+      stage: 'douyin_publish_verify',
+      reason: '点击发布后未捕获到抖店真实新商品 ID（严禁空 ID 或复用主卡编码兜底）',
+      douyinProductId: '',
+      successText: successPageText,
+      proofImage,
+      url: finalUrl,
+      snapshot,
+    });
+    return;
+  }
+
   if (popupPage) {
     await popupPage.close().catch(() => {});
   }
@@ -698,6 +722,7 @@ async function run() {
   emitResult({
     ok: true,
     douyinProductId,
+    successText: successPageText,
     proofImage,
     url: finalUrl,
     elapsedMs: Date.now() - started,

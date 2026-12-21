@@ -30,6 +30,7 @@ export const PUBLISH_STATUSES = new Set([
   'queued',
   'publishing',
   'waiting_auth',
+  'pending_claim',
   'published',
   'failed',
 ]);
@@ -609,8 +610,6 @@ export function normalizeSceneCopyVariant(raw = {}, idx = 0, existing = null) {
       scenePreference: normalizeScenePreference(rawNote.scenePreference ?? base.graphicNote?.scenePreference),
       body: String(rawNote.body ?? rawNote.description ?? '').trim().slice(0, 800),
       hashtags: normalizeHashtags(rawNote.hashtags ?? rawNote.tags, []),
-      afterSearchKeywords: normalizeAfterSearchKeywords(rawNote.afterSearchKeywords, []),
-      pinnedComment: String(rawNote.pinnedComment ?? '').trim().slice(0, 200),
     },
     shortVideo: {
       title: String(rawVideo.title ?? '').trim().slice(0, 80),
@@ -620,7 +619,6 @@ export function normalizeSceneCopyVariant(raw = {}, idx = 0, existing = null) {
       script: String(rawVideo.script ?? '').trim().slice(0, 800),
       body: String(rawVideo.body ?? rawVideo.description ?? '').trim().slice(0, 800),
       hashtags: normalizeHashtags(rawVideo.hashtags ?? rawVideo.tags, []),
-      pinnedComment: String(rawVideo.pinnedComment ?? '').trim().slice(0, 200),
     },
     engine: String(src.engine ?? base.engine ?? 'scene-fabe-rules').trim(),
     fallbackReason: String(src.fallbackReason ?? base.fallbackReason ?? '').trim().slice(0, 200),
@@ -1000,19 +998,6 @@ export function normalizeContentAngle(raw, fallback = '') {
   return CONTENT_ANGLE_KEYS.has(fallback) ? fallback : '';
 }
 
-export function normalizeAfterSearchKeywords(raw, fallback = []) {
-  const src = Array.isArray(raw)
-    ? raw
-    : (typeof raw === 'string' ? raw.split(/[\s,，、/|;；#]+/) : (Array.isArray(fallback) ? fallback : []));
-  const out = [];
-  for (const item of src) {
-    const clean = String(item || '').replace(/^#+/, '').replace(/\s+/g, '').trim().slice(0, 12);
-    if (clean.length >= 2 && !out.includes(clean)) out.push(clean);
-    if (out.length >= 3) break;
-  }
-  return out;
-}
-
 export function normalizeViralBlueprint(raw, fallback = null) {
   const src = raw && typeof raw === 'object' ? raw : (fallback && typeof fallback === 'object' ? fallback : null);
   if (!src) return null;
@@ -1024,8 +1009,7 @@ export function normalizeViralBlueprint(raw, fallback = null) {
   const angleType = normalizeContentAngle(src.angleType, '');
   const slideStructure = toList(src.slideStructure, 6, 48);
   const commentPainPoints = toList(src.commentPainPoints, 5, 48);
-  const searchKeywords = normalizeAfterSearchKeywords(src.searchKeywords, []);
-  if (!hookFormula && !angleType && slideStructure.length === 0 && commentPainPoints.length === 0 && searchKeywords.length === 0) {
+  if (!hookFormula && !angleType && slideStructure.length === 0 && commentPainPoints.length === 0) {
     return null;
   }
   return {
@@ -1033,7 +1017,6 @@ export function normalizeViralBlueprint(raw, fallback = null) {
     angleType,
     slideStructure,
     commentPainPoints,
-    searchKeywords,
   };
 }
 
@@ -1067,14 +1050,10 @@ export function normalizeGraphicNote(input = {}, existing = null) {
     aspectRatio: String(input.aspectRatio ?? base.aspectRatio ?? '3:4').trim() || '3:4',
     title: String(input.title ?? base.title ?? '').trim(),
     body: String(input.body ?? base.body ?? '').trim(),
-    pinnedComment: String(input.pinnedComment ?? base.pinnedComment ?? '').trim().slice(0, 200),
     funnelTier: String(input.funnelTier ?? base.funnelTier ?? '').trim().slice(0, 12),
     hashtags: input.hashtags !== undefined
       ? normalizeHashtags(input.hashtags, [])
       : normalizeHashtags(base.hashtags, []),
-    afterSearchKeywords: input.afterSearchKeywords !== undefined
-      ? normalizeAfterSearchKeywords(input.afterSearchKeywords, [])
-      : normalizeAfterSearchKeywords(base.afterSearchKeywords, []),
     viralRefId: String(input.viralRefId ?? base.viralRefId ?? '').trim(),
     images: rawImages.map((x) => String(x || '').trim()).filter(Boolean),
     liveMedia: (Array.isArray(input.liveMedia) ? input.liveMedia : (Array.isArray(base.liveMedia) ? base.liveMedia : []))
@@ -1157,7 +1136,6 @@ export function normalizeShortVideo(input = {}, existing = null) {
     resolution: String(input.resolution ?? base.resolution ?? '720p').trim() || '720p',
     title: String(input.title ?? base.title ?? '').trim(),
     body: String(input.body ?? base.body ?? '').trim(),
-    pinnedComment: String(input.pinnedComment ?? base.pinnedComment ?? '').trim().slice(0, 200),
     funnelTier: String(input.funnelTier ?? base.funnelTier ?? '').trim().slice(0, 12),
     hashtags: input.hashtags !== undefined
       ? normalizeHashtags(input.hashtags, [])
@@ -1256,12 +1234,13 @@ export function normalizeQueueItem(input = {}, existing = null) {
     : (base.publishStatus || 'ready');
   const inferredType = (input.videoId || base.videoId || input.douyinVideoId || base.douyinVideoId)
     ? 'video'
-    : (input.noteId || base.noteId ? 'note' : 'card');
+    : (input.noteId || base.noteId || input.xhsNoteId || base.xhsNoteId ? 'note' : 'card');
   const contentType = normalizeContentType(input.contentType ?? base.contentType ?? inferredType, 'card');
   const noteType = contentType === 'note' ? normalizeNoteType(input.noteType ?? base.noteType, 'cart') : '';
   return {
     id: String(input.id || base.id || makeId('q')),
     contentType,
+    platform: String(input.platform ?? base.platform ?? '').trim(),
     ...(noteType ? { noteType } : {}),
     baseProfileId: String(input.baseProfileId ?? base.baseProfileId ?? '').trim(),
     imageSetId: String(input.imageSetId ?? base.imageSetId ?? '').trim(),
@@ -1289,7 +1268,9 @@ export function normalizeQueueItem(input = {}, existing = null) {
     publishStatus,
     publishError: String(input.publishError ?? base.publishError ?? '').trim(),
     douyinProductId: String(input.douyinProductId ?? base.douyinProductId ?? '').trim(),
+    xhsProductId: String(input.xhsProductId ?? base.xhsProductId ?? '').trim(),
     douyinNoteId: String(input.douyinNoteId ?? base.douyinNoteId ?? '').trim(),
+    xhsNoteId: String(input.xhsNoteId ?? base.xhsNoteId ?? '').trim(),
     douyinVideoId: String(input.douyinVideoId ?? base.douyinVideoId ?? '').trim(),
     proofImage: String(input.proofImage ?? base.proofImage ?? '').trim(),
     createdAt: base.createdAt || input.createdAt || nowIso(),
@@ -1297,10 +1278,11 @@ export function normalizeQueueItem(input = {}, existing = null) {
   };
 }
 
-export function computeRaceStatus({ exposure, orders, daysZeroExposure, cleanDays = 7, currentStatus = '' }) {
+export function computeRaceStatus({ exposure, browse = 0, orders, daysZeroExposure, cleanDays = 7, currentStatus = '' }) {
   if (currentStatus === '已下架') return '已下架';
   if (Number(orders) > 0) return '优胜加推';
-  if (Number(exposure) === 0 && Number(daysZeroExposure) >= Number(cleanDays)) return '待下架';
+  const effectiveReach = Number(exposure) > 0 ? Number(exposure) : Number(browse || 0);
+  if (effectiveReach === 0 && Number(daysZeroExposure) >= Number(cleanDays)) return '待下架';
   return '观察中';
 }
 
@@ -1343,10 +1325,10 @@ export function normalizeRaceMetric(input = {}, existing = null, cleanDays = 7) 
   const rawStatus = input.status ?? base.status;
   const status = RACE_STATUSES.has(rawStatus)
     ? rawStatus
-    : computeRaceStatus({ exposure, orders, daysZeroExposure, cleanDays });
+    : computeRaceStatus({ exposure, browse, orders, daysZeroExposure, cleanDays });
   const inferredType = (input.videoId || base.videoId || input.douyinVideoId || base.douyinVideoId)
     ? 'video'
-    : (input.noteId || base.noteId || input.douyinNoteId || base.douyinNoteId ? 'note' : 'card');
+    : (input.noteId || base.noteId || input.douyinNoteId || base.douyinNoteId || input.xhsNoteId || base.xhsNoteId ? 'note' : 'card');
   const contentType = normalizeContentType(input.contentType ?? base.contentType ?? inferredType, 'card');
 
   const price = Number(input.price ?? base.price ?? 19.9);
@@ -1363,6 +1345,7 @@ export function normalizeRaceMetric(input = {}, existing = null, cleanDays = 7) 
     likes: Math.max(0, Math.round(Number(input.likes ?? base.likes ?? 0))),
     saves: Math.max(0, Math.round(Number(input.saves ?? base.saves ?? 0))),
     comments: Math.max(0, Math.round(Number(input.comments ?? base.comments ?? 0))),
+    shares: Math.max(0, Math.round(Number(input.shares ?? base.shares ?? 0))),
     itemId: String(input.itemId ?? base.itemId ?? '').trim(),
     baseProfileId: String(input.baseProfileId ?? base.baseProfileId ?? '').trim(),
     imageSetId: String(input.imageSetId ?? base.imageSetId ?? '').trim(),

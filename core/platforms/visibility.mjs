@@ -56,6 +56,16 @@ function racePlatform(metric, ctx) {
   return profile ? profilePlatform(profile) : LEGACY_PLATFORM;
 }
 
+// 公开版：给 dispatch / runner / 读模型判定赛马记录归属平台（缺失字段回落商品档案与历史默认抖音）。
+export function raceMetricPlatform(metric, state = {}) {
+  return racePlatform(metric, buildContext(state || {}));
+}
+
+// 公开版：给队列 QC / 发布路由判定队列条目归属平台。
+export function queueItemPlatform(item, state = {}) {
+  return queuePlatform(item, buildContext(state || {}));
+}
+
 function queuePlatform(item, ctx) {
   if (!item) return '';
   const explicit = platformIdOf(item.platform);

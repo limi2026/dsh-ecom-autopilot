@@ -503,9 +503,16 @@ export class Store {
 
   mutate(fn) {
     const state = this.read();
-    const result = fn(state);
-    this.persist();
-    return result;
+    const snapshot = typeof structuredClone === 'function' ? structuredClone(state) : JSON.parse(JSON.stringify(state));
+    try {
+      const result = fn(state);
+      this.persist();
+      return result;
+    } catch (err) {
+      // 校验/写入中途抛错时回滚内存状态，避免校验失败留下半写入脏数据
+      this._state = snapshot;
+      throw err;
+    }
   }
 
   reset() {

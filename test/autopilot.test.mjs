@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { planTick, leastCoveredProfile, leastUsedCase, syncDue } from '../core/autopilot.mjs';
+import { planTick, leastCoveredProfile, leastUsedCase, syncDue, getActiveWaitingAuthTask, hasWaitingAuth, describePlannedActions } from '../core/autopilot.mjs';
 
 const DAY = 86400000;
 const NOW = Date.parse('2026-12-18T12:00:00Z');
@@ -100,4 +100,101 @@ test('planTick: prioritizes waiting_auth and enforces max 1 heavy action', () =>
   assert.equal(heavy.length, 1);
   assert.equal(a2.some((x) => x.type === 'assemble_note'), true);
   assert.equal(a2.some((x) => x.type === 'publish'), false);
+});
+
+test('planTick: 订单导向 70/20/10 槽位（有历史业绩时 proven/variant/explore 按今日已造数量切换）', () => {
+  const baseState = {
+    autopilot: {
+      enabled: true,
+      autoSyncMetrics: true,
+      lastMetricsSyncAt: iso(NOW - 3600000),
+      dailyLiveTarget: 10,
+      dailyNoteTarget: 3,
+      autoPatrol: false,
+      autoEvolve: false,
+    },
+    baseProfiles: [{ id: 'p1', title: '商品1' }, { id: 'p2', title: '商品2' }],
+    viralRefs: [{ id: 'v1', hasLivePhoto: true }, { id: 'v2', hasLivePhoto: true }],
+    graphicNotes: [
+      { id: 'h_proven', baseProfileId: 'p1', viralRefId: 'v1', sceneId: 'scA', publishStatus: 'published', publishedAt: iso(NOW - 2 * DAY) },
+      { id: 'h_variant', baseProfileId: 'p1', viralRefId: 'v1', sceneId: 'scB', publishStatus: 'published', publishedAt: iso(NOW - 2 * DAY) },
+    ],
+    raceMetrics: [
+      { id: 'r_proven', noteId: 'h_proven', contentType: 'note', baseProfileId: 'p1', status: '观察中', exposure: 1000, clicks: 20, orders: 3, price: 19.9, updatedAt: iso(NOW - 1 * DAY) },
+      { id: 'r_variant', noteId: 'h_variant', contentType: 'note', baseProfileId: 'p1', status: '观察中', exposure: 800, clicks: 15, orders: 0, price: 19.9, updatedAt: iso(NOW - 1 * DAY) },
+    ],
+    queue: [
+      { id: 'q1', noteId: 'n1', contentType: 'note', publishStatus: 'ready' },
+      { id: 'q2', noteId: 'n2', contentType: 'note', publishStatus: 'ready' },
+      { id: 'q3', noteId: 'n3', contentType: 'note', publishStatus: 'ready' },
+    ],
+    tasks: [],
+  };
+  const liveAssets = (count) => Array.from({ length: count }, (_, i) => ({
+    id: `m_today_${i}`, mediaType: 'live', usedCount: 1, baseProfileId: 'p1', createdAt: iso(NOW - 60000),
+  }));
+  const a0 = planTick(baseState, { mediaAssets: liveAssets(0), now: NOW });
+  const gen0 = a0.find((a) => a.type === 'explore' || a.type === 'generate_live');
+  assert.equal(gen0.quotaTier, 'proven', '第 1 槽命中已验证组合');
+  assert.equal(gen0.type, 'generate_live');
+  assert.deepEqual(gen0.quota, { total: 10, proven: 7, variant: 2, explore: 1 });
+
+  const a7 = planTick(baseState, { mediaAssets: liveAssets(7), now: NOW });
+  const gen7 = a7.find((a) => a.type === 'explore' || a.type === 'generate_live');
+  assert.equal(gen7.quotaTier, 'variant', '第 8 槽进入单变量变体配额');
+  assert.notEqual(gen7.caseId, 'v1', '变体槽优先换用未用过的案例');
+
+  const a9 = planTick(baseState, { mediaAssets: liveAssets(9), now: NOW });
+  const gen9 = a9.find((a) => a.type === 'explore' || a.type === 'generate_live');
+  assert.equal(gen9.quotaTier, 'explore', '最后 1 槽探索新组合');
+  assert.equal(gen9.type, 'explore');
+});
+
+test('planTick: 陈旧 waiting_auth / 僵尸 pending 不阻断巡航，真实登录失效才返回 wait_auth 并附带扫码登录信息', () => {
+  const oldAuth = {
+    taskId: 't_old_auth', command: 'generate_image', status: 'waiting_auth',
+    updatedAt: iso(NOW - 40 * 60000),
+    authPrompt: { reason: '旧登录提示', authUrl: 'https://jimeng.jianying.com/ai-tool/generate/', authImage: 'auth_old.png' },
+  };
+  const newerDone = { taskId: 't_done_after', command: 'fetch_metrics', status: 'done', updatedAt: iso(NOW - 10 * 60000) };
+  const stalePending = { taskId: 't_zombie', command: 'generate_image', status: 'pending', updatedAt: iso(NOW - 5 * 3600000) };
+  const base = {
+    autopilot: { enabled: true, autoSyncMetrics: false, autoPatrol: false, autoEvolve: false, dailyLiveTarget: 3, dailyNoteTarget: 3 },
+    baseProfiles: [{ id: 'p1' }],
+    viralRefs: [],
+    graphicNotes: [],
+    raceMetrics: [],
+    queue: [],
+    tasks: [oldAuth, newerDone, stalePending],
+  };
+  assert.equal(hasWaitingAuth(base, { now: NOW }), false, '陈旧 waiting_auth 且之后有成功任务，不得再判登录失效');
+  assert.equal(getActiveWaitingAuthTask(base, { now: NOW }), null);
+  const aOld = planTick(base, { mediaAssets: [], now: NOW });
+  assert.equal(aOld.some((x) => x.type === 'wait_auth'), false);
+  assert.equal(aOld.some((x) => x.type === 'monitoring'), false, '僵尸 pending 任务不得阻断巡航');
+
+  const freshAuth = {
+    taskId: 't_fresh_auth', command: 'publish_product', status: 'waiting_auth',
+    updatedAt: iso(NOW - 5 * 60000),
+    contextRefs: { publishPlatform: 'douyin' },
+    authPrompt: {
+      reason: '抖店需要扫码登录',
+      authUrl: 'https://fxg.jinritemai.com/login/common',
+      authImage: 'auth_qr_fresh.png',
+      qrDetected: true,
+      capturedAt: iso(NOW - 5 * 60000),
+    },
+  };
+  const stFresh = { ...base, tasks: [freshAuth, stalePending] };
+  assert.equal(hasWaitingAuth(stFresh, { now: NOW }), true);
+  assert.deepEqual(planTick(stFresh, { now: NOW }), [{ type: 'wait_auth' }]);
+  const desc = describePlannedActions(stFresh, [{ type: 'wait_auth' }], { now: NOW });
+  assert.equal(desc[0].type, 'wait_auth');
+  assert.equal(desc[0].auth.authUrl, 'https://fxg.jinritemai.com/login/common');
+  assert.equal(desc[0].auth.authImage, 'auth_qr_fresh.png');
+  assert.equal(desc[0].auth.qrDetected, true);
+  assert.ok(Array.isArray(desc[0].auth.loginPages) && desc[0].auth.loginPages.some((p) => p.loginUrl), '须返回平台直达登录页链接');
+
+  const stRecovered = { ...base, tasks: [freshAuth, { taskId: 't_done_new', command: 'fetch_metrics', status: 'done', updatedAt: iso(NOW - 60000) }] };
+  assert.equal(hasWaitingAuth(stRecovered, { now: NOW }), false, '等待登录后若有任务成功执行，说明登录已恢复');
 });

@@ -33,6 +33,9 @@ test('平台装卸：抖音停用后其图文/资产/漏斗数据完全隐藏且
   assert.equal(hidden.raceMetrics.length, 0, '停用平台的赛马数据必须完全隐藏');
   assert.equal(hidden.funnel.publishedAll, 0, '停用平台的数据不得进漏斗');
   assert.deepEqual(hidden.platforms.map((p) => p.id), ['xhs'], '/state.platforms 只回已装平台');
+  assert.equal(service.getProductArchive().items.length, 0, 'MCP get_product_archive 同样不得泄露停用平台商品');
+  assert.equal(service.getRaceMetrics().items.length, 0, 'MCP get_race_metrics 同样不得泄露停用平台赛马数据');
+  assert.equal(service.resolveBotContext({ query: '' }).slice.profile, null, 'MCP resolve_bot_context 上下文切片不得引用停用平台商品');
 
   const kept = store.read();
   assert.equal(kept.baseProfiles.length, before.baseProfiles.length, 'store.json 商品档案必须原样保留');

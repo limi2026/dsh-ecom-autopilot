@@ -8,7 +8,7 @@
 //   4) Verified retry loop for opening 「选择商品」 dialog, async product list wait, search + radio check + confirm + mountedOk hard verify
 //   5) Verified retry loop for opening 「添加音乐」 dialog, track selection (.name-mHgznj / .item-kAxqXv + 「更多」 fallback), confirm + close verify
 //   6) Wait for Douyin AI auto-fill to settle, clear Lexical body editor via real keyboard (ControlOrMeta+A + Backspace x3) + paste/insertText,
-//      strictly separate 「图文标题」(<=30) vs 「小黄车标题」(<=12), NEVER stuff body hashtags into 3-tag 「看后搜配置」 input
+//      strictly separate 「图文标题」(<=30) vs 「小黄车标题」(<=12)
 //   7) Pre-submit auto-fix & hard validation + post-submit real confirmation (API receipt / toast / drawer close)
 
 let activePage = null;
@@ -714,64 +714,6 @@ async function fillNoteCopy(page, sel, title, fullBody, cartTitle = '') {
   };
 }
 
-// Fill Douyin 「看后搜配置」 (strictly capped at 3/3 tags max, NEVER stuffs body hashtags!)
-async function fillAfterSearchKeywords(page, keywords = []) {
-  const cleanList = (Array.isArray(keywords) ? keywords : [])
-    .map((k) => String(k || '').replace(/^#+|\s+/g, '').trim().slice(0, 12))
-    .filter((k, i, arr) => k.length >= 2 && arr.indexOf(k) === i)
-    .slice(0, 3);
-  if (cleanList.length === 0) return { added: 0, total: 0 };
-
-  return page.evaluate(({ words, overlaySel }) => {
-    const drawers = [...document.querySelectorAll(overlaySel)]
-      .filter((d) => {
-        const st = window.getComputedStyle(d);
-        const r = d.getBoundingClientRect();
-        return st.display !== 'none' && st.visibility !== 'hidden' && st.opacity !== '0' && r.width > 200 && r.height > 200;
-      });
-    const pub = drawers.find((d) => (d.innerText || '').includes('发布图文') || (d.innerText || '').includes('看后搜配置'))
-      || drawers[drawers.length - 1]
-      || document;
-    if (!pub) return { added: 0, total: 0 };
-
-    // Locate the tag-view container specifically inside 「看后搜配置」
-    const tagView = [...pub.querySelectorAll('.aurora-input-tag-view, .auxo-input-tag-view, [class*="input-tag-view"]')]
-      .find((el) => {
-        const box = el.closest('[class*="form-item"], section, div');
-        const ctxText = (box?.parentElement?.innerText || box?.innerText || '').slice(0, 200);
-        return /看后搜/.test(ctxText) || el.getBoundingClientRect().width > 120;
-      });
-    if (!tagView) return { added: 0, total: 0 };
-
-    const existingTags = [...tagView.querySelectorAll('[class*="input-tag-tag-content"], .aurora-tag')]
-      .map((n) => (n.innerText || '').trim())
-      .filter(Boolean);
-    const remain = Math.max(0, 3 - existingTags.length);
-    if (remain === 0) return { added: 0, total: existingTags.length };
-
-    const inp = tagView.querySelector('input[type="text"], input:not([type])');
-    if (!inp) return { added: 0, total: existingTags.length };
-
-    let added = 0;
-    const setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value')?.set;
-    for (const w of words) {
-      if (added >= remain) break;
-      if (existingTags.includes(w)) continue;
-      inp.scrollIntoView({ block: 'center', behavior: 'instant' });
-      inp.focus();
-      if (setter) setter.call(inp, w);
-      else inp.value = w;
-      inp.dispatchEvent(new Event('input', { bubbles: true }));
-      inp.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', code: 'Enter', keyCode: 13, bubbles: true }));
-      inp.dispatchEvent(new KeyboardEvent('keyup', { key: 'Enter', code: 'Enter', keyCode: 13, bubbles: true }));
-      existingTags.push(w);
-      added += 1;
-    }
-    inp.blur();
-    return { added, total: existingTags.length };
-  }, { words: cleanList, overlaySel: OVERLAY_SELECTOR }).catch(() => ({ added: 0, total: 0 }));
-}
-
 async function run() {
   const started = Date.now();
   const sel = CONFIG.selectors || {};
@@ -811,6 +753,25 @@ async function run() {
           }
         } catch {}
         return res;
+      };
+      const oOpen = XMLHttpRequest.prototype.open;
+      const oSend = XMLHttpRequest.prototype.send;
+      XMLHttpRequest.prototype.open = function patchedOpen(method, url, ...rest) {
+        this.__eapNoteUrl = String(url || '');
+        return oOpen.call(this, method, url, ...rest);
+      };
+      XMLHttpRequest.prototype.send = function patchedSend(...args) {
+        this.addEventListener('load', function onLoad() {
+          try {
+            const url = String(this.__eapNoteUrl || '');
+            if (/publish|create|graphic|image_text|note|submit/i.test(url)) {
+              let json = null;
+              try { json = JSON.parse(this.responseText || 'null'); } catch {}
+              if (json) window.__eapNotePubResponses.push({ url, status: this.status, json });
+            }
+          } catch {}
+        });
+        return oSend.apply(this, args);
       };
     }
   });
@@ -924,7 +885,7 @@ async function run() {
   const mountPid = isOrganic ? '' : String(CONFIG.mountProductId || '').trim();
   let afterMountState = null;
   if (isOrganic) {
-    emitLog(2, '非挂车图文模式：跳过商品挂车，准备选择配乐并填写正文与看后搜词…');
+    emitLog(2, '非挂车图文模式：跳过商品挂车，准备选择配乐并填写正文…');
     afterMountState = await inspectPublishFormState(page, '');
   } else {
     emitLog(2, `正在挂载商品卡（商品 ID: ${mountPid}）…`);
@@ -1256,14 +1217,6 @@ async function run() {
     });
     return;
   }
-  // 5b. Fill Douyin 「看后搜配置」 with up to 3 high-intent long-tail search keywords (never overflows 3/3!)
-  const afterSearchKeywords = Array.isArray(CONFIG.afterSearchKeywords) ? CONFIG.afterSearchKeywords.slice(0, 3) : [];
-  if (afterSearchKeywords.length > 0) {
-    const searchFillRes = await fillAfterSearchKeywords(page, afterSearchKeywords);
-    if (searchFillRes.added > 0) {
-      emitLog(2, `已自动配置 ${searchFillRes.added} 个看后搜长尾词（总计 ${searchFillRes.total}/3）：${afterSearchKeywords.slice(0, searchFillRes.added).join(' / ')}`);
-    }
-  }
   // Dismiss any lingering #hashtag autocomplete popover by blurring + clicking the neutral drawer header
   // (NEVER press Escape — Arco/Aurora Drawer has escToExit=true and would close the entire publish drawer!)
   try {
@@ -1365,12 +1318,14 @@ async function run() {
       for (const r of resps) {
         const j = r.json || {};
         const s = JSON.stringify(j);
-        const m = /"(?:item_id|note_id|content_id|aweme_id|article_id|graphic_id)"\s*:\s*"?(\d{8,})"?/.exec(s);
-        if (m) noteId = m[1];
+        const url = String(r.url || '');
+        const publishUrl = /publish|create|submit|note|content|graphic/i.test(url) && !/list|search|query|meta|config/i.test(url);
         const code = j.code ?? j.status_code ?? j.err_no ?? j.st;
-        if (code === 0 || code === '0') {
-          if (/publish|create|submit/i.test(String(r.url || ''))) okFlag = true;
-        } else if (code !== undefined && code !== null && Number(code) !== 0) {
+        const isErrCode = code !== undefined && code !== null && Number(code) !== 0;
+        const m = /"(?:item_id|note_id|content_id|aweme_id|article_id|graphic_id)"\s*:\s*"?(\d{8,})"?/.exec(s);
+        if (m && publishUrl && !isErrCode) noteId = m[1];
+        if ((code === 0 || code === '0') && /publish|create|submit/i.test(url)) okFlag = true;
+        else if (isErrCode && publishUrl) {
           const msg = j.msg || j.message || j.err_msg || j.status_msg || '';
           if (msg) errMsg = String(msg);
         }
@@ -1379,14 +1334,14 @@ async function run() {
     });
 
     if (sniff.noteId) capturedNoteId = sniff.noteId;
-    if (sniff.okFlag) apiSucceeded = true;
+    if (sniff.okFlag && capturedNoteId) apiSucceeded = true;
     if (sniff.errMsg) apiErrorMsg = sniff.errMsg;
 
     finalState = await inspectPublishFormState(page, mountPid);
-    if (finalState.successToasts && finalState.successToasts.some((t) => t.includes('发布成功'))) {
+    if (finalState.successToasts && finalState.successToasts.some((t) => /发布成功|提交成功/.test(t))) {
       sawSuccessToast = true;
     }
-    if (!finalState.drawerOpen || capturedNoteId || apiSucceeded || sawSuccessToast) {
+    if (capturedNoteId && (apiSucceeded || sawSuccessToast)) {
       break;
     }
     if (finalState.errors.length > 0 || finalState.toasts.length > 0 || apiErrorMsg) {
@@ -1411,12 +1366,40 @@ async function run() {
     return;
   }
 
-  if (finalState && finalState.drawerOpen && !capturedNoteId && !apiSucceeded && !sawSuccessToast) {
+  // 接口未回传真实 ID 但已有成功回执时，到图文管理列表按标题反查真实 19 位图文 ID
+  if (!capturedNoteId && sawSuccessToast) {
+    try {
+      const manageUrl = sel.managementUrl
+        || 'https://fxg.jinritemai.com/ffa/content-tool/image-text-operation?activeTab=management&from=doudian_pc_graphic_menu';
+      await page.goto(manageUrl, { timeout: 30000 }).catch(() => {});
+      await page.waitForTimeout(3500);
+      const wantedTitle = String(filled.filledTitleVal || CONFIG.title || '').trim();
+      capturedNoteId = await page.evaluate(({ title }) => {
+        const key = String(title || '').replace(/\s+/g, '').slice(0, 12);
+        if (!key) return '';
+        const rows = [...document.querySelectorAll('tr, [class*="row"], [class*="item"], [class*="card"]')];
+        for (const row of rows) {
+          const txt = String(row.innerText || row.textContent || '').replace(/\s+/g, '');
+          if (!txt.includes(key)) continue;
+          const m = txt.match(/(\d{15,20})/);
+          if (m) return m[1];
+          const links = [...row.querySelectorAll('a[href]')].map((a) => String(a.getAttribute('href') || '')).join(' ');
+          const lm = links.match(/(\d{15,20})/);
+          if (lm) return lm[1];
+        }
+        return '';
+      }, { title: wantedTitle });
+    } catch {}
+  }
+
+  if (!capturedNoteId || !(apiSucceeded || sawSuccessToast)) {
     emitResult({
       ok: false,
-      code: 'PUBLISH_NOT_CONFIRMED',
+      code: !capturedNoteId ? 'PUBLISH_UNVERIFIED' : 'PUBLISH_NOT_CONFIRMED',
       stage: 'douyin_note_submit_verify',
-      reason: '点击发布后弹窗仍未关闭且未捕获到抖店发布成功回执，已拒绝误报成功',
+      reason: !capturedNoteId
+        ? '点击发布后未捕获到抖店真实图文 ID（发布接口与管理列表均未命中），已拒绝误报发布成功'
+        : '未检测到抖店发布成功回执（成功提示或接口 code=0），已拒绝误报发布成功',
       proofImage,
       url: await page.url().catch(() => ''),
       snapshot: await safeSnapshot(page),
@@ -1426,7 +1409,7 @@ async function run() {
 
   emitResult({
     ok: true,
-    douyinNoteId: capturedNoteId || `dy_note_${Date.now().toString(36)}`,
+    douyinNoteId: capturedNoteId,
     proofImage,
     elapsedMs: Date.now() - started,
   });

@@ -47,7 +47,7 @@
   function getItemContentType(item) {
     if (!item) return 'card';
     if (item.contentType === 'video' || item.videoId || item.douyinVideoId) return 'video';
-    if (item.contentType === 'note' || item.noteId || item.douyinNoteId) return 'note';
+    if (item.contentType === 'note' || item.noteId || item.douyinNoteId || item.xhsNoteId) return 'note';
     return 'card';
   }
 
@@ -234,7 +234,7 @@
     if (ids.length > 0) {
       return ids.map(function (id) { return queue.find(function (q) { return q.id === id; }); }).filter(Boolean);
     }
-    return queue.filter(function (q) { return q && q.checked && q.publishStatus !== 'published'; });
+    return queue.filter(function (q) { return q && q.checked && q.publishStatus !== 'published' && q.publishStatus !== 'pending_claim'; });
   }
 
   // 目录条目 → 核对行文案；平台差异走 byPlatform，缺平台声明时退回通用条目（不出现该平台名）。
@@ -269,7 +269,7 @@
           return queue.find(function (q) { return q.id === id; });
         }).filter(Boolean);
       } else if (queue.length > 0) {
-        targetItems = queue.filter(function (q) { return q.checked && q.publishStatus !== 'published'; });
+        targetItems = queue.filter(function (q) { return q.checked && q.publishStatus !== 'published' && q.publishStatus !== 'pending_claim'; });
       }
       var primary = targetItems.length > 0
         ? describeQueueBatch(targetItems).primary
@@ -703,7 +703,9 @@
     '.ea-zen-thumb-box{position:relative;flex:0 0 calc((100% - 60px) / 7);width:calc((100% - 60px) / 7);aspect-ratio:3/4;border-radius:10px;overflow:hidden;background:#f4f4f5;border:1px solid rgba(24,24,27,.06);scroll-snap-align:start;cursor:pointer;transition:transform .12s}',
     '.ea-zen-thumb-box:hover{transform:translateY(-2px)}',
     '.ea-zen-thumb-box img{width:100%;height:100%;object-fit:cover;display:block}',
+    '.ea-zen-thumb-cap{position:absolute;left:0;right:0;bottom:0;padding:20px 6px 6px;background:linear-gradient(to top,rgba(24,24,27,.78),rgba(24,24,27,0));color:#fff;font-size:11px;line-height:1.35;font-weight:500;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;opacity:0;transition:opacity .14s;pointer-events:none;word-break:break-all}',
     '.ea-zen-thumb-del{position:absolute;top:5px;right:5px;width:20px;height:20px;border:none;border-radius:999px;background:rgba(24,24,27,.62);color:#fff;font-size:13px;line-height:1;display:inline-flex;align-items:center;justify-content:center;cursor:pointer;opacity:0;transition:opacity .12s,background .12s;padding:0;backdrop-filter:blur(4px)}',
+    '.ea-zen-thumb-box:hover .ea-zen-thumb-cap{opacity:1}',
     '.ea-zen-thumb-box:hover .ea-zen-thumb-del,.ea-zen-thumb-del:focus{opacity:1}',
     '.ea-zen-thumb-del:hover{background:#dc2626}',
     '.ea-zen-metric-lbl{font-size:12px;color:#71717a;font-weight:500}',
@@ -1062,8 +1064,6 @@
     '.ea-pv-edit-meta{width:100%;border:1px solid transparent;border-radius:6px;background:transparent;padding:2px 6px;font-size:11px;color:#71717a;outline:none;font-family:inherit}',
     '.ea-pv-edit-meta:hover{border-color:#e4e4e7;background:#fafafa}',
     '.ea-pv-edit-meta:focus{border-color:#18181b;background:#fff;color:#18181b}',
-    '.ea-pv-pinned{display:flex;align-items:center;gap:6px;padding:5px 8px;border-radius:8px;background:#f0fdf4;border:1px solid #d1fae5;font-size:11.5px;color:#065f46}',
-    '.ea-pv-edit-pinned{flex:1;min-width:0;border:none;background:transparent;font-size:11.5px;color:#065f46;outline:none;font-family:inherit}',
     '.ea-pv-prod{margin-top:auto;display:flex;align-items:center;gap:8px;padding:7px 9px;border-radius:8px;background:#fafafa;border:1px solid #f4f4f5;font-size:11.5px}',
     '.ea-pv-prod img{width:28px;height:28px;border-radius:6px;object-fit:cover;flex-shrink:0}',
     '.ea-pv-prod-sel{width:100%;border:1px solid transparent;border-radius:5px;background:transparent;padding:1px 2px;margin-left:-2px;font-size:12px;font-weight:600;color:#18181b;outline:none;font-family:inherit;cursor:pointer}',
@@ -1542,9 +1542,11 @@
         var exact = ui.data.graphicNotes.find(function (n) { return n.id === id; });
         if (exact) return exact;
       }
-      var dyId = String(douyinNoteId || '').trim();
-      if (dyId) {
-        return ui.data.graphicNotes.find(function (n) { return String(n.douyinNoteId || '').trim() === dyId; }) || null;
+      var extId = String(douyinNoteId || '').trim();
+      if (extId) {
+        return ui.data.graphicNotes.find(function (n) {
+          return String(n.douyinNoteId || '').trim() === extId || String(n.xhsNoteId || '').trim() === extId;
+        }) || null;
       }
       return null;
     }
@@ -2175,7 +2177,7 @@
           var qIds = opts.contextRefs && Array.isArray(opts.contextRefs.queueIds) ? opts.contextRefs.queueIds : null;
           var targetPubItems = qIds
             ? qIds.map(function (id) { return ui.data.queue.find(function (q) { return q.id === id; }); }).filter(Boolean)
-            : ui.data.queue.filter(function (q) { return q.checked && q.publishStatus !== 'published'; });
+            : ui.data.queue.filter(function (q) { return q.checked && q.publishStatus !== 'published' && q.publishStatus !== 'pending_claim'; });
           var pubBatch = describeQueueBatch(targetPubItems);
           chips = [{ key: 'queue', type: 'profile', label: '待发队列: ' + pubBatch.summary }];
         } else if (cmd === 'fetch_metrics') {
@@ -2219,7 +2221,7 @@
       var initProfObj = null;
       var initWizStep = 1;
       var initWizTopic = null;
-      var initWizCopy = { title: '', coverLinesText: '', body: '', script: '', hashtagsText: '', afterSearchText: '', visualSuggestion: '' };
+      var initWizCopy = { title: '', coverLinesText: '', body: '', script: '', hashtagsText: '', visualSuggestion: '' };
       var initBaseImages = [];
 
       function collectBaseImgCandidates(prof) {
@@ -2449,7 +2451,6 @@
                 initWizCopy.script = preVar.shortVideo.script || preVar.shortVideo.body || '';
                 initWizCopy.body = preVar.shortVideo.body || '';
                 initWizCopy.hashtagsText = Array.isArray(preVar.shortVideo.hashtags) ? preVar.shortVideo.hashtags.map(function (h) { return '#' + h; }).join(' ') : '';
-                initWizCopy.pinnedComment = preVar.shortVideo.pinnedComment || '';
                 initWizCopy.slidePlan = Array.isArray(preVar.shortVideo.slidePlan) ? preVar.shortVideo.slidePlan : [];
                 initWizCopy.scenePreference = preVar.shortVideo.scenePreference || null;
               } else if (preVar.graphicNote) {
@@ -2460,8 +2461,6 @@
                 initWizCopy.slideCopies = Array.isArray(preVar.graphicNote.slideCopies) ? preVar.graphicNote.slideCopies : [];
                 initWizCopy.body = preVar.graphicNote.body || '';
                 initWizCopy.hashtagsText = Array.isArray(preVar.graphicNote.hashtags) ? preVar.graphicNote.hashtags.map(function (h) { return '#' + h; }).join(' ') : '';
-                initWizCopy.afterSearchText = Array.isArray(preVar.graphicNote.afterSearchKeywords) ? preVar.graphicNote.afterSearchKeywords.join(' ') : '';
-                initWizCopy.pinnedComment = preVar.graphicNote.pinnedComment || '';
                 initWizCopy.slidePlan = Array.isArray(preVar.graphicNote.slidePlan) ? preVar.graphicNote.slidePlan : [];
                 initWizCopy.scenePreference = preVar.graphicNote.scenePreference || null;
                 if (initWizCopy.coverStyle) initRefs.coverStyle = initWizCopy.coverStyle;
@@ -2690,7 +2689,7 @@
         || vars.find(function (v) { return v.id === sc.activeVariantId; })
         || vars[0]
         || null;
-      var nextCopy = { title: '', coverLinesText: '', body: '', script: '', hashtagsText: '', afterSearchText: '', pinnedComment: '', visualSuggestion: sc.visualSuggestion || '' };
+      var nextCopy = { title: '', coverLinesText: '', body: '', script: '', hashtagsText: '', visualSuggestion: sc.visualSuggestion || '' };
       if (actV) {
         m.contextRefs = m.contextRefs || {};
         m.contextRefs.variantId = actV.id;
@@ -2707,7 +2706,6 @@
           nextCopy.script = actV.shortVideo.script || actV.shortVideo.body || '';
           nextCopy.body = actV.shortVideo.body || '';
           nextCopy.hashtagsText = Array.isArray(actV.shortVideo.hashtags) ? actV.shortVideo.hashtags.map(function (h) { return '#' + h; }).join(' ') : '';
-          nextCopy.pinnedComment = actV.shortVideo.pinnedComment || '';
           nextCopy.slidePlan = Array.isArray(actV.shortVideo.slidePlan) ? actV.shortVideo.slidePlan : [];
           nextCopy.scenePreference = actV.shortVideo.scenePreference || null;
         } else if (actV.graphicNote) {
@@ -2718,8 +2716,6 @@
           nextCopy.slideCopies = Array.isArray(actV.graphicNote.slideCopies) ? actV.graphicNote.slideCopies : [];
           nextCopy.body = actV.graphicNote.body || '';
           nextCopy.hashtagsText = Array.isArray(actV.graphicNote.hashtags) ? actV.graphicNote.hashtags.map(function (h) { return '#' + h; }).join(' ') : '';
-          nextCopy.afterSearchText = Array.isArray(actV.graphicNote.afterSearchKeywords) ? actV.graphicNote.afterSearchKeywords.join(' ') : '';
-          nextCopy.pinnedComment = actV.graphicNote.pinnedComment || '';
           nextCopy.slidePlan = Array.isArray(actV.graphicNote.slidePlan) ? actV.graphicNote.slidePlan : [];
           nextCopy.scenePreference = actV.graphicNote.scenePreference || null;
           if (nextCopy.coverStyle) m.contextRefs.coverStyle = nextCopy.coverStyle;
@@ -2767,7 +2763,7 @@
           m.contextRefs = m.contextRefs || {};
           if (m.wizTopics[0].sceneId) m.contextRefs.sceneId = m.wizTopics[0].sceneId;
           m.contextRefs.variantId = '';
-          m.wizCopy = { title: '', coverLinesText: '', body: '', script: '', hashtagsText: '', afterSearchText: '', pinnedComment: '', visualSuggestion: m.wizTopics[0].visualSuggestion || '' };
+          m.wizCopy = { title: '', coverLinesText: '', body: '', script: '', hashtagsText: '', visualSuggestion: m.wizTopics[0].visualSuggestion || '' };
         }
         showToast('✓ 已用默认大模型策划 ' + m.wizTopics.length + ' 个双轨爆款选题');
         loadState();
@@ -2836,8 +2832,6 @@
           body: cp.body || '',
           script: cp.script || '',
           hashtagsText: Array.isArray(cp.hashtags) ? cp.hashtags.map(function (h) { return '#' + h; }).join(' ') : '',
-          afterSearchText: Array.isArray(cp.afterSearchKeywords) ? cp.afterSearchKeywords.join(' ') : '',
-          pinnedComment: cp.pinnedComment || '',
           slidePlan: Array.isArray(cp.slidePlan) ? cp.slidePlan : [],
           scenePreference: cp.scenePreference || null,
           visualSuggestion: cp.visualSuggestion || (selTopic && selTopic.visualSuggestion) || '',
@@ -2862,7 +2856,6 @@
       if (String(cp.title || '').trim()) m.contextRefs.customTitle = String(cp.title).trim();
       if (String(cp.body || '').trim()) m.contextRefs.customBody = String(cp.body).trim();
       else if (String(cp.script || '').trim()) m.contextRefs.customBody = String(cp.script).trim();
-      if (String(cp.pinnedComment || '').trim()) m.contextRefs.customPinnedComment = String(cp.pinnedComment).trim();
       var parsedCover = String(cp.coverLinesText || '').split('\n').map(function (s) { return s.trim(); }).filter(Boolean).slice(0, 2);
       if (parsedCover.length > 0 || m.wizStep >= 2 || String(cp.title || '').trim()) {
         m.contextRefs.customCoverLines = parsedCover;
@@ -2887,8 +2880,6 @@
       }
       var parsedTags = String(cp.hashtagsText || '').split(/[\s,，、#]+/).map(function (s) { return s.trim(); }).filter(Boolean).slice(0, 12);
       if (parsedTags.length > 0) m.contextRefs.customHashtags = parsedTags;
-      var parsedSearch = String(cp.afterSearchText || '').split(/[\s,，、]+/).map(function (s) { return s.trim(); }).filter(Boolean).slice(0, 3);
-      if (parsedSearch.length > 0) m.contextRefs.customAfterSearch = parsedSearch;
       if (Array.isArray(m.wizSelectedBaseImages) && m.wizSelectedBaseImages.length > 0) {
         m.contextRefs.selectedBaseImages = m.wizSelectedBaseImages.slice();
       }
@@ -3236,8 +3227,6 @@
               body: spCp.body || '',
               script: spCp.script || '',
               hashtags: String(spCp.hashtagsText || '').split(/[\s,，、#]+/).map(function (s) { return s.trim(); }).filter(Boolean).slice(0, 12),
-              afterSearchKeywords: String(spCp.afterSearchText || '').split(/[\s,，、]+/).map(function (s) { return s.trim(); }).filter(Boolean).slice(0, 3),
-              pinnedComment: spCp.pinnedComment || '',
               slidePlan: Array.isArray(spCp.slidePlan) ? spCp.slidePlan : [],
               scenePreference: spCp.scenePreference || null,
             },
@@ -3576,10 +3565,10 @@
       var mediaAssetsList = Array.isArray(d.mediaAssets) ? d.mediaAssets : [];
       var liveCount = mediaAssetsList.filter(function (m) { return m && m.mediaType === 'live'; }).length;
       var pendingNotes = (d.queue || []).filter(function (q) {
-        return q && q.publishStatus !== 'published' && (q.contentType === 'note' || Boolean(q.noteId));
+        return q && q.publishStatus !== 'published' && q.publishStatus !== 'pending_claim' && (q.contentType === 'note' || Boolean(q.noteId));
       });
       var noteRaceMetrics = (d.raceMetrics || []).filter(function (r) {
-        return r && r.contentType !== 'video' && !r.videoId && (r.contentType === 'note' || Boolean(r.noteId) || Boolean(r.douyinNoteId));
+        return r && r.contentType !== 'video' && !r.videoId && (r.contentType === 'note' || Boolean(r.noteId) || Boolean(r.douyinNoteId) || Boolean(r.xhsNoteId));
       });
       var totalExp = noteRaceMetrics.reduce(function (s, r) { return s + Number(r.exposure || 0); }, 0);
       var totalOrders = noteRaceMetrics.reduce(function (s, r) { return s + Number(r.orders || 0); }, 0);
@@ -3674,12 +3663,17 @@
       });
       var heroCardHtml = '';
       if (authTasks.length > 0) {
-        var authReason = (authTasks[0].authPrompt && authTasks[0].authPrompt.reason) || '浏览器登录失效';
+        var authTask0 = authTasks[0];
+        var authPrompt0 = authTask0.authPrompt || {};
+        var authReason = authPrompt0.reason || '浏览器登录失效';
+        var authUrl0 = String(authPrompt0.authUrl || '').trim();
         heroCardHtml = '<div id="eaDashTodoCard" class="ea-zen-hero">'
           + '<div class="ea-zen-hero-top">'
-          + '<div class="ea-zen-hero-title">需要扫码登录以恢复自动驾驶</div>'
-          + '<button type="button" id="eaDashOpenQueueBtn" class="ea-btn primary" title="' + esc(authReason) + '">去验证</button>'
-          + '</div></div>';
+          + '<div class="ea-zen-hero-title">需要扫码登录以恢复自动驾驶' + (authReason ? ' · ' + esc(authReason) : '') + '</div>'
+          + '<div style="display:flex;align-items:center;gap:6px;flex-shrink:0">'
+          + (authUrl0 ? '<a class="ea-btn" href="' + esc(authUrl0) + '" target="_blank" rel="noopener noreferrer">登录页 ↗</a>' : '')
+          + '<button type="button" id="eaDashAuthLoginBtn" class="ea-btn primary" data-open-task-session="' + esc(authTask0.taskId) + '" title="打开扫码登录页">去登录</button>'
+          + '</div></div></div>';
       } else if (!(d.baseProfiles || []).length) {
         heroCardHtml = '<div id="eaDashTodoCard" class="ea-zen-hero">'
           + '<div class="ea-zen-hero-top">'
@@ -3688,7 +3682,6 @@
           + '</div></div>';
       } else if (stripItems.length > 0 || bnKey === 'data') {
         var liveStripIds = stripItems.filter(function (it) { return Boolean(it.hasLivePhoto); }).map(function (it) { return it.noteId; }).filter(Boolean);
-        var showArrows = stripItems.length > 7;
         var leftArrowSvg = '<svg width="14" height="44" viewBox="0 0 14 44" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="11 4 3 22 11 40"/></svg>';
         var rightArrowSvg = '<svg width="14" height="44" viewBox="0 0 14 44" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="3 4 11 22 3 40"/></svg>';
         heroCardHtml = '<div id="eaDashTodoCard" class="ea-zen-hero">'
@@ -3709,17 +3702,18 @@
           + '</div></div>'
           + (stripItems.length > 0
             ? '<div class="ea-zen-thumbs-wrap">'
-              + '<button type="button" class="ea-zen-arrow' + (showArrows ? '' : ' is-hidden') + '" data-zen-scroll="-1">' + leftArrowSvg + '</button>'
+              + '<button type="button" class="ea-zen-arrow" data-zen-scroll="-1">' + leftArrowSvg + '</button>'
               + '<div id="eaZenThumbsTrack" class="ea-zen-thumbs">'
               + stripItems.map(function (it) {
                 var img = it.image || '001.jpg';
-                return '<div class="ea-zen-thumb-box" data-open-note="' + esc(it.noteId || '') + '" title="' + esc(it.title || '') + '">'
+                return '<div class="ea-zen-thumb-box" data-open-note="' + esc(it.noteId || '') + '" aria-label="' + esc(it.title || '') + '">'
                   + '<img src="' + esc(mediaUrl(img)) + '" alt="" />'
+                  + (it.title ? '<span class="ea-zen-thumb-cap">' + esc(it.title) + '</span>' : '')
                   + '<button type="button" class="ea-zen-thumb-del" data-del-queue="' + esc(it.queueId || '') + '" title="移出待发布">×</button>'
                   + '</div>';
               }).join('')
               + '</div>'
-              + '<button type="button" class="ea-zen-arrow' + (showArrows ? '' : ' is-hidden') + '" data-zen-scroll="1">' + rightArrowSvg + '</button>'
+              + '<button type="button" class="ea-zen-arrow" data-zen-scroll="1">' + rightArrowSvg + '</button>'
               + '</div>'
             : '')
           + '</div>';
@@ -4273,10 +4267,10 @@
     function renderLaunchTab(d) {
       var curStage = (ui.launchSub === 'published' || ui.tab === 'race') ? 'published' : 'pending';
       var pendingAllCnt = (d.queue || []).filter(function (q) {
-        return q && q.publishStatus !== 'published' && (q.contentType === 'note' || Boolean(q.noteId));
+        return q && q.publishStatus !== 'published' && q.publishStatus !== 'pending_claim' && (q.contentType === 'note' || Boolean(q.noteId));
       }).length;
       var publishedAllCnt = (d.raceMetrics || []).filter(function (r) {
-        return r && r.status !== '已下架' && r.contentType !== 'video' && !r.videoId && (r.contentType === 'note' || Boolean(r.noteId) || Boolean(r.douyinNoteId));
+        return r && r.status !== '已下架' && r.contentType !== 'video' && !r.videoId && (r.contentType === 'note' || Boolean(r.noteId) || Boolean(r.douyinNoteId) || Boolean(r.xhsNoteId));
       }).length;
       var stageSwitchHtml = '<div class="ea-seg" id="eaLaunchStageSeg">'
         + '<button type="button" class="ea-seg-btn sm ' + (curStage === 'pending' ? 'active' : '') + '" data-launch-stage="pending">待发布 <span class="ea-mono" style="opacity:.7">' + pendingAllCnt + '</span></button>'
@@ -4305,7 +4299,7 @@
       };
       var pendingAll = d.queue.filter(function (q) { return q.publishStatus !== 'published' && isQueueNote(q); });
       var list = pendingAll.filter(filterByType);
-      var checkedList = list.filter(function (q) { return q.checked; });
+      var checkedList = list.filter(function (q) { return q.checked && q.publishStatus !== 'pending_claim'; });
       var checkedCount = checkedList.length;
       var checkedLiveCount = checkedList.filter(hasQueueLive).length;
       var allChecked = list.length > 0 && checkedCount === list.length;
@@ -4328,7 +4322,9 @@
             var noteKindLabel = (linkedNote && linkedNote.noteType === 'organic') ? '非挂车' : '挂车';
 
             var hoverSecondary = '';
-            if (q.publishStatus === 'queued' || q.publishStatus === 'publishing') {
+            if (q.publishStatus === 'pending_claim') {
+              hoverSecondary = '<span class="ea-case-pill detail">待认领</span>';
+            } else if (q.publishStatus === 'queued' || q.publishStatus === 'publishing') {
               hoverSecondary = '<button type="button" class="ea-case-pill rep" data-cancel-queue="' + esc(q.id) + '">取消</button>';
             } else if (q.publishStatus === 'waiting_auth') {
               hoverSecondary = '<button type="button" class="ea-case-pill rep" data-resume-queue="' + esc(q.id) + '">继续</button>';
@@ -4339,7 +4335,8 @@
             }
 
             var abnormalBadge = '';
-            if (q.publishStatus === 'publishing') abnormalBadge = '<span class="ea-case-live-badge" style="left:auto;right:10px;top:auto;bottom:10px;background:rgba(37,99,235,.88)">发布中</span>';
+            if (q.publishStatus === 'pending_claim') abnormalBadge = '<span class="ea-case-live-badge" style="left:auto;right:10px;top:auto;bottom:10px;background:rgba(5,150,105,.88)">待认领</span>';
+            else if (q.publishStatus === 'publishing') abnormalBadge = '<span class="ea-case-live-badge" style="left:auto;right:10px;top:auto;bottom:10px;background:rgba(37,99,235,.88)">发布中</span>';
             else if (q.publishStatus === 'waiting_auth') abnormalBadge = '<span class="ea-case-live-badge" style="left:auto;right:10px;top:auto;bottom:10px;background:rgba(180,83,9,.88)">待验证</span>';
             else if (q.publishStatus === 'failed') abnormalBadge = '<span class="ea-case-live-badge" style="left:auto;right:10px;top:auto;bottom:10px;background:rgba(220,38,38,.88)" title="' + esc(q.publishError || '失败') + '">失败</span>';
             else if (!q.qcPassed) abnormalBadge = '<span class="ea-case-live-badge" style="left:auto;right:10px;top:auto;bottom:10px;background:rgba(220,38,38,.88)" title="' + esc(q.qcError || '校验未通过') + '">未过检</span>';
@@ -4350,7 +4347,7 @@
                 ? '<video src="' + esc(videoUrl(coverVid)) + '" ' + (staticCoverImg ? ('poster="' + esc(mediaUrl(staticCoverImg)) + '"') : '') + ' muted loop playsinline autoplay></video>'
                 : '<img src="' + esc(mediaUrl(staticCoverImg)) + '" alt="" />')
               + abnormalBadge
-              + '<button type="button" class="ea-media-chk' + (q.checked ? ' checked' : '') + '" data-chk-queue-btn="' + esc(q.id) + '">' + (q.checked ? '✓' : '') + '</button>'
+              + (q.publishStatus === 'pending_claim' ? '' : '<button type="button" class="ea-media-chk' + (q.checked ? ' checked' : '') + '" data-chk-queue-btn="' + esc(q.id) + '">' + (q.checked ? '✓' : '') + '</button>')
               + (q.publishStatus !== 'publishing' ? '<button type="button" class="ea-case-del" data-del-queue="' + esc(q.id) + '" title="移出">' + ICONS.x + '</button>' : '')
               + '<div class="ea-case-hover">'
               + '<button type="button" class="ea-case-pill detail" ' + openAttr + '>详情</button>'
@@ -4405,7 +4402,7 @@
       var matchRaceType = function (item) {
         if (!item) return false;
         if (item.contentType === 'video' || item.videoId || item.douyinVideoId) return false;
-        return item.contentType === 'note' || Boolean(item.noteId) || Boolean(item.douyinNoteId);
+        return item.contentType === 'note' || Boolean(item.noteId) || Boolean(item.douyinNoteId) || Boolean(item.xhsNoteId);
       };
       var noteRaceMetrics = d.raceMetrics.filter(matchRaceType);
       var cleanCount = noteRaceMetrics.filter(function (r) { return r.canDelist; }).length;
@@ -4520,19 +4517,19 @@
         bodyHtml = list.length
           ? list.map(function (r) {
             var isVideo = r.contentType === 'video' || Boolean(r.videoId) || Boolean(r.douyinVideoId);
-            var isNote = !isVideo && (r.contentType === 'note' || Boolean(r.noteId) || Boolean(r.douyinNoteId));
+            var isNote = !isVideo && (r.contentType === 'note' || Boolean(r.noteId) || Boolean(r.douyinNoteId) || Boolean(r.xhsNoteId));
             var isContent = isVideo || isNote;
             var linkedTarget = isVideo
               ? getVideo(r.videoId, r.douyinVideoId)
               : (isNote
-                ? getNote(r.noteId, r.douyinNoteId)
+                ? getNote(r.noteId, r.douyinNoteId || r.xhsNoteId)
                 : findProfileForRecord(r.baseProfileId, r.douyinProductId));
             var isOrphan = !linkedTarget;
             var displayTitle = cleanRaceDisplayTitle(r.title, linkedTarget && linkedTarget.title, isContent) || '未命名作品';
             var openAttr = isVideo
               ? ('data-open-video="' + esc(r.videoId || '') + '" data-open-dy-vid="' + esc(r.douyinVideoId || '') + '" data-from="race"')
               : (isNote
-                ? ('data-open-note="' + esc(r.noteId || '') + '" data-open-dy-note="' + esc(r.douyinNoteId || '') + '" data-from="race"')
+                ? ('data-open-note="' + esc(r.noteId || '') + '" data-open-dy-note="' + esc(r.douyinNoteId || r.xhsNoteId || '') + '" data-from="race"')
                 : ('data-open-profile="' + esc(r.baseProfileId || '') + '" data-open-dy-id="' + esc(r.douyinProductId || '') + '"' + (r.imageSetId ? ' data-open-set="' + esc(r.imageSetId) + '"' : '') + ' data-from="race"'));
 
             var gv = r.gpmVerdict || { verdict: 'observing', label: '待观察', tone: '', action: 'wait', reason: '' };
@@ -5449,7 +5446,6 @@
       var imgCountOk = imgs.length >= 3 && imgs.length <= 9;
       var isOrganicNote = n.noteType === 'organic';
       var hashtagsText = Array.isArray(n.hashtags) ? n.hashtags.map(function (h) { return '#' + h; }).join(' ') : '';
-      var afterSearchText = Array.isArray(n.afterSearchKeywords) ? n.afterSearchKeywords.join(' ') : '';
       var angleLabelMap = { color_compare: '配色对比', pitfall_list: '踩坑避雷', real_test: '较真实测', honest_dissuade: '坦诚劝退', poll_help: '帮选提问' };
       var angleLabel = angleLabelMap[n.contentAngle] || '';
       var activeGenTasks = ((ui.data && Array.isArray(ui.data.tasks)) ? ui.data.tasks : [])
@@ -5474,7 +5470,7 @@
         + '<span style="font-size:12px;font-weight:600">图文详情</span>'
         + '<span class="ea-tag sub">带货图文 · 3:4</span>'
         + (n.publishStatus === 'published'
-          ? '<span class="ea-tag ok">已发布' + (n.douyinNoteId ? ' · 作品ID ' + esc(n.douyinNoteId) : '') + '</span>'
+          ? '<span class="ea-tag ok">已发布' + ((n.xhsNoteId || n.douyinNoteId) ? ' · 作品ID ' + esc(n.xhsNoteId || n.douyinNoteId) : '') + '</span>'
           : n.publishStatus === 'delisted'
             ? '<span class="ea-tag">已清理</span>'
             : '<span class="ea-tag">未发布</span>')
@@ -5610,11 +5606,6 @@
         + '<span class="ea-ai-input-tools ta">'
         + '<button type="button" class="ea-ai-orb-btn" data-ai-polish-scope="note" data-ai-polish-field="body" ' + (ui.aiPolishLoading ? 'disabled' : '') + ' title="AI 润色正文（' + (isOrganicNote ? 'KOC 好物分享' : 'KOL 好物推荐') + '风格）">' + (ui.aiPolishLoading === 'note:body' ? ICONS.loader : 'AI') + '</button>'
         + '</span></div>'
-        + '</div>'
-
-        + '<div>'
-        + '<label style="display:block;font-size:11px;color:#71717a;margin-bottom:6px">看后搜词（≤3 词，空格分隔，发布时自动填入' + (hasPlatform('douyin') ? '抖店看后搜配置' : platformLabel('xhs') + '话题配置') + '）</label>'
-        + '<input id="eaNeAfterSearch" type="text" class="ea-input" style="width:100%" placeholder="如 18pm透明壳 勃艮第红配壳 防摔手机壳" value="' + esc(afterSearchText) + '" />'
         + '</div>'
 
         + '<div>'
@@ -6534,9 +6525,6 @@
               + (isNoteType
                 ? '<textarea id="eaWizCopyBody" class="ea-pv-edit-body" rows="4" placeholder="点击编辑图文正文…">' + esc(wizCopyObj.body || '') + '</textarea>'
                   + '<input id="eaWizCopyTags" class="ea-pv-edit-tags" value="' + esc(wizCopyObj.hashtagsText || '') + '" placeholder="#话题标签（空格分隔）" />'
-                  + (!isLiveCaseModal
-                    ? '<div style="display:flex;align-items:center;gap:4px"><span style="font-size:10.5px;color:#a1a1aa;flex-shrink:0">搜</span><input id="eaWizCopySearch" class="ea-pv-edit-meta" value="' + esc(wizCopyObj.afterSearchText || '') + '" placeholder="看后搜词（≤3个，空格分隔）" /></div>'
-                    : '')
                 : (isVideoType
                   ? '<textarea id="eaWizCopyScript" class="ea-pv-edit-body" rows="4" placeholder="点击编辑 4~10s 分镜脚本…">' + esc(wizCopyObj.script || wizCopyObj.body || '') + '</textarea>'
                     + '<input id="eaWizCopyTags" class="ea-pv-edit-tags" value="' + esc(wizCopyObj.hashtagsText || '') + '" placeholder="#话题标签（空格分隔）" />'
@@ -7690,7 +7678,7 @@
     function openImgPreviewGroup(group, startIdx) {
       var idx = Math.max(0, Number(startIdx || 0));
       if (group === 'launch_queue' && ui.data && Array.isArray(ui.data.queue)) {
-        var pendingAll = ui.data.queue.filter(function (q) { return q.publishStatus !== 'published'; });
+        var pendingAll = ui.data.queue.filter(function (q) { return q.publishStatus !== 'published' && q.publishStatus !== 'pending_claim'; });
         var visibleQueue = pendingAll.filter(function (q) {
           if (ui.launchType === 'all') return true;
           var ct = (q.contentType === 'video' || q.videoId) ? 'video' : ((q.contentType === 'note' || q.noteId) ? 'note' : 'card');
@@ -7831,6 +7819,35 @@
                   + '<div style="font-size:12px;font-weight:600;color:#18181b">本轮即将执行</div>'
                   + cm.actions.map(function (act, idx) {
                     if (act.readonly) {
+                      if (act.type === 'wait_auth') {
+                        var au = act.auth || {};
+                        var auImg = au.authImage ? mediaUrl(au.authImage) : '';
+                        var auUrl = String(au.authUrl || '').trim();
+                        var auPages = Array.isArray(au.loginPages) ? au.loginPages : [];
+                        return '<div class="ea-auth-card" style="display:flex;flex-direction:column;gap:10px">'
+                          + '<div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap">'
+                          + '<span style="font-size:12.5px;font-weight:600;color:#92400e">' + esc(act.title) + (act.detail ? ' · ' + esc(act.detail) : '') + '</span>'
+                          + '<div style="display:flex;align-items:center;gap:6px;flex-shrink:0">'
+                          + (auUrl ? '<a class="ea-btn xs" href="' + esc(auUrl) + '" target="_blank" rel="noopener noreferrer">去登录 ↗</a>' : '')
+                          + '<button type="button" id="eaApAuthResolvedBtn" class="ea-btn primary xs" ' + (cm.authClearing ? 'disabled' : '') + '>' + (cm.authClearing ? '刷新中' : '已登录') + '</button>'
+                          + '</div></div>'
+                          + '<div class="ea-auth-grid">'
+                          + (auImg
+                            ? '<img src="' + esc(auImg) + '" class="ea-auth-qr" style="cursor:zoom-in" data-preview-img="' + esc(au.authImage) + '" data-preview-label="登录二维码截图" title="点击查看大图" alt="登录二维码截图" />'
+                            : '')
+                          + '<div style="flex:1;min-width:190px;display:flex;flex-direction:column;gap:6px;font-size:12px;color:#92400e">'
+                          + '<div>' + (au.qrDetected
+                            ? '用对应 App 扫描左侧二维码完成 Ego Lite 浏览器登录，完成后点击「已登录」刷新巡航列表。'
+                            : '请点击上方登录页完成扫码登录，完成后点击「已登录」刷新巡航列表。') + '</div>'
+                          + (auPages.length > 1
+                            ? '<div style="display:flex;gap:6px;flex-wrap:wrap">'
+                              + auPages.map(function (pg) {
+                                return '<a class="ea-auth-link" href="' + esc(pg.loginUrl) + '" target="_blank" rel="noopener noreferrer" title="打开' + esc(pg.label || pg.id) + '登录页">' + esc(pg.label || pg.id) + '登录 ↗</a>';
+                              }).join('')
+                              + '</div>'
+                            : '')
+                          + '</div></div></div>';
+                      }
                       return '<div style="padding:10px 12px;border-radius:10px;background:#fef3c7;color:#92400e;font-size:12px">'
                         + '<div style="font-weight:600">' + esc(act.title) + '</div>'
                         + (act.detail ? '<div style="margin-top:2px;opacity:.9">' + esc(act.detail) + '</div>' : '')
@@ -8141,12 +8158,12 @@
 
       var rsiNoteRace = d.raceMetrics.filter(function (r) {
         if (!r || r.contentType === 'video' || r.videoId || r.douyinVideoId) return false;
-        return r.contentType === 'note' || Boolean(r.noteId) || Boolean(r.douyinNoteId);
+        return r.contentType === 'note' || Boolean(r.noteId) || Boolean(r.douyinNoteId) || Boolean(r.xhsNoteId);
       });
       var totalExp = rsiNoteRace.reduce(function (s, r) { return s + (Number(r.exposure) || 0); }, 0);
       var totalOrders = rsiNoteRace.reduce(function (s, r) { return s + (Number(r.orders) || 0); }, 0);
       var pendingLaunchCount = d.queue.filter(function (q) {
-        return q && q.publishStatus !== 'published' && q.contentType !== 'video' && !q.videoId && (q.contentType === 'note' || Boolean(q.noteId));
+        return q && q.publishStatus !== 'published' && q.publishStatus !== 'pending_claim' && q.contentType !== 'video' && !q.videoId && (q.contentType === 'note' || Boolean(q.noteId));
       }).length;
       var activeRaceCount = rsiNoteRace.filter(function (r) { return r.status !== '已下架'; }).length;
 
@@ -8615,7 +8632,7 @@
 
       if (t.closest('#eaBatchPublishBtn')) {
         var selItems = ui.data.queue.filter(function (q) {
-          if (!q.checked || q.publishStatus === 'published') return false;
+          if (!q.checked || q.publishStatus === 'published' || q.publishStatus === 'pending_claim') return false;
           if (q.contentType === 'video' || q.videoId) return false;
           if (!(q.contentType === 'note' || Boolean(q.noteId))) return false;
           if (ui.launchType === 'live' || ui.launchType === 'note') {
@@ -8965,14 +8982,14 @@
         ui.casePatrolling = true;
         ui.caseAuthAlert = null;
         render();
-        api('/viral-refs/patrol', { method: 'POST', body: { keyword: patrolKw, minLikes: 50, limit: 6 } }).then(function (res) {
+        api('/viral-refs/patrol', { method: 'POST', body: { keyword: patrolKw, minLikes: 100, limit: 18, finalLimit: 3 } }).then(function (res) {
           ui.casePatrolling = false;
           if (res && res.ok === false && res.code === 'WAITING_AUTH') {
             ui.caseAuthAlert = { platform: 'xiaohongshu', message: res.reason || '请在 Ego Lite 扫码登录小红书后重试' };
             render();
             return;
           }
-          showToast('巡检「' + ((res && res.keyword) || '实况案例') + '」新增 ' + ((res && res.addedCount) || 0) + ' 条待选案例');
+          showToast('巡检「' + ((res && res.keyword) || '千帆热词') + '」新增 ' + ((res && res.addedCount) || 0) + ' 条待选案例');
           loadState();
         }).catch(function (err) {
           ui.casePatrolling = false;
@@ -9013,7 +9030,7 @@
           openTaskModal({
             command: 'delist_product',
             heading: isDelVid ? '清理视频' : (isDelNote ? '清理图文' : '下架商品卡'),
-            badge: delTarget.douyinVideoId || delTarget.douyinNoteId || delTarget.douyinProductId || delTarget.title,
+            badge: delTarget.douyinVideoId || delTarget.douyinNoteId || delTarget.xhsNoteId || delTarget.douyinProductId || delTarget.title,
             prompt: isDelVid
               ? ('通过 Ego (Lite) 清理零播放带货视频「' + delTarget.title + '」')
               : (isDelNote
@@ -10264,7 +10281,7 @@
         if (swScObj) {
           hydrateWizCopyFromScene(ui.taskModal, swScObj, pickedCt);
         } else {
-          ui.taskModal.wizCopy = { title: '', coverLinesText: '', body: '', script: '', hashtagsText: '', afterSearchText: '', visualSuggestion: (ui.taskModal.wizSelectedTopic && ui.taskModal.wizSelectedTopic.visualSuggestion) || '' };
+          ui.taskModal.wizCopy = { title: '', coverLinesText: '', body: '', script: '', hashtagsText: '', visualSuggestion: (ui.taskModal.wizSelectedTopic && ui.taskModal.wizSelectedTopic.visualSuggestion) || '' };
         }
         render();
         runWizardAutoMatch(ui.taskModal, { forceScene: !ui.taskModal.sceneUserPicked });
@@ -10491,7 +10508,7 @@
         if (fromSaved) {
           hydrateWizCopyFromScene(mRef, fromSaved, curCtW);
         } else {
-          mRef.wizCopy = { title: '', coverLinesText: '', body: '', script: '', hashtagsText: '', afterSearchText: '', visualSuggestion: mRef.wizSelectedTopic.visualSuggestion || '' };
+          mRef.wizCopy = { title: '', coverLinesText: '', body: '', script: '', hashtagsText: '', visualSuggestion: mRef.wizSelectedTopic.visualSuggestion || '' };
         }
         render();
         return;
@@ -10502,7 +10519,7 @@
         if (!finalTp) { showToast('请先选定或手写一个选题'); return; }
         if (!m2.wizSelectedTopic || (m2.wizCustomTopic && m2.wizCustomTopic.trim())) {
           m2.wizSelectedTopic = { sceneId: '', topic: finalTp, angleTag: '', sellingPoint: '', hookReason: '', visualSuggestion: '' };
-          m2.wizCopy = { title: '', coverLinesText: '', body: '', script: '', hashtagsText: '', afterSearchText: '', visualSuggestion: '' };
+          m2.wizCopy = { title: '', coverLinesText: '', body: '', script: '', hashtagsText: '', visualSuggestion: '' };
         }
         m2.wizStep = 2;
         m2.wizFallback = null;
@@ -10551,8 +10568,6 @@
               body: cp3.body || '',
               script: cp3.script || '',
               hashtags: String(cp3.hashtagsText || '').split(/[\s,，、#]+/).map(function (s) { return s.trim(); }).filter(Boolean).slice(0, 12),
-              afterSearchKeywords: String(cp3.afterSearchText || '').split(/[\s,，、]+/).map(function (s) { return s.trim(); }).filter(Boolean).slice(0, 3),
-              pinnedComment: cp3.pinnedComment || '',
               slidePlan: Array.isArray(cp3.slidePlan) ? cp3.slidePlan : [],
               scenePreference: cp3.scenePreference || null,
             },
@@ -11264,6 +11279,23 @@
         render();
         return;
       }
+      if (t.closest('#eaApAuthResolvedBtn') && ui.apConfirmModal && !ui.apConfirmModal.authClearing) {
+        var cmAuth = ui.apConfirmModal;
+        var cmAuthMode = cmAuth.mode || 'enable';
+        cmAuth.authClearing = true;
+        render();
+        api('/autopilot/auth-resolved', { method: 'POST', body: {} }).then(function () {
+          showToast('已确认登录，正在刷新巡航预览');
+          openApConfirmModal(cmAuthMode);
+        }).catch(function (err) {
+          if (ui.apConfirmModal) {
+            ui.apConfirmModal.authClearing = false;
+            render();
+          }
+          showToast('刷新失败：' + (err && err.message ? err.message : String(err)));
+        });
+        return;
+      }
       if (t.closest('#eaApConfirmSubmitBtn') && ui.apConfirmModal && !ui.apConfirmModal.submitting) {
         var cmSub = ui.apConfirmModal;
         var allowedTypes = (cmSub.actions || [])
@@ -11851,7 +11883,7 @@
       if (t.closest('#eaDashBatchPhotosBtn')) {
         var dCur = ui.data || {};
         var livePendingNoteIds = (dCur.queue || []).filter(function (q) {
-          if (!q || q.publishStatus === 'published') return false;
+          if (!q || q.publishStatus === 'published' || q.publishStatus === 'pending_claim') return false;
           var nid = q.noteId || q.productId;
           return Boolean(q.hasLivePhoto || (nid && (getNote(nid) || {}).hasLivePhoto));
         }).map(function (q) { return q.noteId || q.productId; }).filter(Boolean);
@@ -12110,7 +12142,7 @@
       if (t.closest('#eaBatchImportPhotosBtn') && !ui.nePhotosImporting) {
         var checkedLiveNotes = (ui.data && Array.isArray(ui.data.queue) ? ui.data.queue : [])
           .filter(function (q) {
-            if (!q || !q.checked || q.publishStatus === 'published' || !q.noteId) return false;
+            if (!q || !q.checked || q.publishStatus === 'published' || q.publishStatus === 'pending_claim' || !q.noteId) return false;
             var ln = getNote(q.noteId);
             return Boolean(ln && Array.isArray(ln.liveMedia) && ln.liveMedia.some(function (m) { return m && m.video; }));
           });
@@ -12875,21 +12907,18 @@
             if (tf === 'cardTitle') {
               teActIn.productCard = teActIn.productCard || { title: '', fabeSlides: [] };
               teActIn.productCard.title = t.value;
-            } else if (tf === 'noteTitle' || tf === 'noteCover' || tf === 'noteBody' || tf === 'noteTags' || tf === 'noteAfterSearch' || tf === 'notePinned') {
-              teActIn.graphicNote = teActIn.graphicNote || { title: '', coverLines: [], body: '', hashtags: [], afterSearchKeywords: [], pinnedComment: '' };
+            } else if (tf === 'noteTitle' || tf === 'noteCover' || tf === 'noteBody' || tf === 'noteTags') {
+              teActIn.graphicNote = teActIn.graphicNote || { title: '', coverLines: [], body: '', hashtags: [] };
               if (tf === 'noteTitle') teActIn.graphicNote.title = t.value;
               else if (tf === 'noteCover') teActIn.graphicNote.coverLines = String(t.value || '').split('\n').map(function (s) { return s.trim(); }).filter(Boolean).slice(0, 2);
               else if (tf === 'noteBody') teActIn.graphicNote.body = t.value;
               else if (tf === 'noteTags') teActIn.graphicNote.hashtags = String(t.value || '').split(/[\s,，、#]+/).map(function (s) { return s.trim(); }).filter(Boolean).slice(0, 12);
-              else if (tf === 'noteAfterSearch') teActIn.graphicNote.afterSearchKeywords = String(t.value || '').split(/[\s,，、]+/).map(function (s) { return s.trim(); }).filter(Boolean).slice(0, 3);
-              else if (tf === 'notePinned') teActIn.graphicNote.pinnedComment = t.value;
-            } else if (tf === 'videoTitle' || tf === 'videoCover' || tf === 'videoScript' || tf === 'videoTags' || tf === 'videoPinned') {
-              teActIn.shortVideo = teActIn.shortVideo || { title: '', coverLines: [], script: '', hashtags: [], pinnedComment: '' };
+            } else if (tf === 'videoTitle' || tf === 'videoCover' || tf === 'videoScript' || tf === 'videoTags') {
+              teActIn.shortVideo = teActIn.shortVideo || { title: '', coverLines: [], script: '', hashtags: [] };
               if (tf === 'videoTitle') teActIn.shortVideo.title = t.value;
               else if (tf === 'videoCover') teActIn.shortVideo.coverLines = String(t.value || '').split('\n').map(function (s) { return s.trim(); }).filter(Boolean).slice(0, 2);
               else if (tf === 'videoScript') { teActIn.shortVideo.script = t.value; teActIn.shortVideo.body = t.value; }
               else if (tf === 'videoTags') teActIn.shortVideo.hashtags = String(t.value || '').split(/[\s,，、#]+/).map(function (s) { return s.trim(); }).filter(Boolean).slice(0, 12);
-              else if (tf === 'videoPinned') teActIn.shortVideo.pinnedComment = t.value;
             }
           }
           return;
@@ -12961,7 +12990,6 @@
         if (t.id === 'eaWizCopyBody') { ui.taskModal.wizCopy = ui.taskModal.wizCopy || {}; ui.taskModal.wizCopy.body = t.value; return; }
         if (t.id === 'eaWizCopyScript') { ui.taskModal.wizCopy = ui.taskModal.wizCopy || {}; ui.taskModal.wizCopy.script = t.value; return; }
         if (t.id === 'eaWizCopyTags') { ui.taskModal.wizCopy = ui.taskModal.wizCopy || {}; ui.taskModal.wizCopy.hashtagsText = t.value; return; }
-        if (t.id === 'eaWizCopySearch') { ui.taskModal.wizCopy = ui.taskModal.wizCopy || {}; ui.taskModal.wizCopy.afterSearchText = t.value; return; }
         if (t.id === 'eaRepSlideCopyInput') {
           var rCopyIdx = Math.max(0, Number(t.dataset.repCopyIdx || ui.taskModal.wizPreviewIdx || 0));
           ui.taskModal.wizCopy = ui.taskModal.wizCopy || {};
@@ -12969,7 +12997,6 @@
           ui.taskModal.wizCopy.slideCopies[rCopyIdx] = t.value;
           return;
         }
-        if (t.id === 'eaWizCopyPinned') { ui.taskModal.wizCopy = ui.taskModal.wizCopy || {}; ui.taskModal.wizCopy.pinnedComment = t.value; return; }
       }
       if (t.id === 'eaModalTitleInput' && ui.taskModal) {
         ui.taskModal.contextRefs = ui.taskModal.contextRefs || {};
@@ -12993,7 +13020,6 @@
       if (ui.veDraft) {
         if (t.id === 'eaVeTitle') { ui.veDraft.title = t.value; return; }
         if (t.id === 'eaVeBody') { ui.veDraft.body = t.value; return; }
-        if (t.id === 'eaVePinnedComment') { ui.veDraft.pinnedComment = t.value; return; }
         if (t.id === 'eaVePrompt') { ui.veDraft.videoPrompt = t.value; return; }
         if (t.id === 'eaVeHashtags') {
           ui.veDraft.hashtags = String(t.value || '')
@@ -13016,15 +13042,6 @@
           return;
         }
         if (t.id === 'eaNeBody') { ui.neDraft.body = t.value; return; }
-        if (t.id === 'eaNePinnedComment') { ui.neDraft.pinnedComment = t.value; return; }
-        if (t.id === 'eaNeAfterSearch') {
-          ui.neDraft.afterSearchKeywords = String(t.value || '')
-            .split(/[\s,，、#]+/)
-            .map(function (x) { return x.trim().slice(0, 12); })
-            .filter(function (x) { return x.length >= 2; })
-            .slice(0, 3);
-          return;
-        }
         if (t.id === 'eaNeHashtags') {
           ui.neDraft.hashtags = String(t.value || '')
             .split(/[\s,，、#]+/)
