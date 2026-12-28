@@ -679,14 +679,15 @@ export function createHttpHandler({ store, service, runner = null, selectorsStor
       };
 
       // Direct 1-click import of Live Photos into macOS Photos.app (creates per-note album via AppleScript -> iCloud syncs to iPhone without mixing)
-      const importItemsToMacPhotos = async (rawItems = [], { albumName = '' } = {}) => {
+      const importItemsToMacPhotos = async (rawItems = [], { albumName = '', forceVideo = false } = {}) => {
         const outDir = path.join(os.tmpdir(), 'ecom-autopilot-photos', `${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 5)}`);
         fs.mkdirSync(outDir, { recursive: true });
         const pathsToOpen = [];
         for (const it of rawItems) {
           if (!it) continue;
+          const treatAsPlainVideo = Boolean(forceVideo || it.isLive === false || it.mediaType === 'video');
           let pvtPath = '';
-          if (it.pvtZip) {
+          if (!treatAsPlainVideo && it.pvtZip) {
             const zipPath = path.join(store.uploadsDir, path.basename(it.pvtZip));
             if (fs.existsSync(zipPath)) {
               const beforeSet = new Set(fs.readdirSync(outDir));
@@ -697,7 +698,7 @@ export function createHttpHandler({ store, service, runner = null, selectorsStor
               if (created) pvtPath = path.join(outDir, created);
             }
           }
-          if (!pvtPath && it.isLive !== false && it.video && it.image && runner && typeof runner.runLocalLivePhoto === 'function') {
+          if (!treatAsPlainVideo && !pvtPath && it.isLive !== false && it.video && it.image && runner && typeof runner.runLocalLivePhoto === 'function') {
             const imgPath = store.resolveMediaFile(it.image);
             const vidPath = store.resolveVideoFile(it.video);
             if (imgPath && vidPath) {
@@ -792,10 +793,14 @@ export function createHttpHandler({ store, service, runner = null, selectorsStor
         const st = store.read();
         const note = (st.graphicNotes || []).find((n) => n && n.id === id);
         if (!note) throw new GuardError('NOT_FOUND', `未找到图文：${id}`);
+        const isVideoNote = Boolean(
+          note.paradigm === '主图视频笔记'
+          || (!note.hasLivePhoto && Array.isArray(note.liveMedia) && note.liveMedia.some((m) => m && m.video)),
+        );
         const liveList = (Array.isArray(note.liveMedia) ? note.liveMedia : []).filter((m) => m && (m.pvtZip || m.video || m.image));
         const fallbackList = liveList.length > 0 ? liveList : (note.images || []).map((im) => ({ image: im }));
         const targetAlbum = sanitizePhotosAlbumName(note.title, note.id);
-        const out = await importItemsToMacPhotos(fallbackList, { albumName: targetAlbum });
+        const out = await importItemsToMacPhotos(fallbackList, { albumName: targetAlbum, forceVideo: isVideoNote });
         if (typeof service.recordNoteImplicitFeedback === 'function') {
           try { service.recordNoteImplicitFeedback(id, 'win', '确认入相册准备发布'); } catch {}
         }
