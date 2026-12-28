@@ -32,15 +32,32 @@ export function apply(ctx) {
   const { store, selectorsStore, service, runner } = getSharedRuntime();
   const handleHttp = createHttpHandler({ store, service, runner, selectorsStore, base: API_BASE });
   if (!ctx.webServer || typeof ctx.webServer.register !== 'function') {
-    return () => { activeDshCtx = null; };
+    const noop = () => { if (activeDshCtx === ctx) activeDshCtx = null; };
+    if (typeof ctx.on === 'function') ctx.on('dispose', noop);
+    return noop;
+  }
+  // 先清理任何上一次热重载残留的路由句柄，彻底杜绝热更新报 duplicate prefix route
+  if (typeof globalThis.__eapDisposeRoute === 'function') {
+    try { globalThis.__eapDisposeRoute(); } catch { /* ignore */ }
+    globalThis.__eapDisposeRoute = null;
   }
   const disposeRoute = ctx.webServer.register({
     kind: 'prefix',
     path: API_BASE,
     handler: (req, res) => { handleHttp(req, res); },
   });
-  return () => {
+  let disposed = false;
+  const cleanup = () => {
+    if (disposed) return;
+    disposed = true;
     if (activeDshCtx === ctx) activeDshCtx = null;
+    if (globalThis.__eapDisposeRoute === cleanup) globalThis.__eapDisposeRoute = null;
     try { if (typeof disposeRoute === 'function') disposeRoute(); } catch { /* ignore */ }
   };
+  globalThis.__eapDisposeRoute = cleanup;
+  // Cordis 卸载/热更新通过 ctx.on('dispose') 释放路由，绝不能只依赖 return 函数
+  if (typeof ctx.on === 'function') {
+    ctx.on('dispose', cleanup);
+  }
+  return cleanup;
 }
