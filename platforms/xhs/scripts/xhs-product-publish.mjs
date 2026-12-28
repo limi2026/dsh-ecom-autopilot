@@ -1135,7 +1135,7 @@ async function main() {
 
   // 无论成功提示是否一闪而过、也无论商品落在「售卖中 / 审核中 / 已下架」，只要未拿到真实 ID 就先按标题反查千帆列表
   if (!productId) {
-    const matchTargetTitle = String(arkTitle || title || '').trim();
+    const matchTargetTitle = String(title || rawTitle || '').trim();
     const lookupViaApi = async () => page.evaluate(async (rawTitle) => {
       const norm = (s) => String(s || '').replace(/\s+/g, '').toLowerCase();
       const target = norm(rawTitle);
