@@ -1,6 +1,7 @@
 // Lightweight atomic JSON store for dsh-ecom-autopilot.
 // Strictly imports ONLY 001.jpg, 002.jpg, 003.jpg from 素材/ on first seed (ignores all .MP4 videos).
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
@@ -35,8 +36,14 @@ function resolveDefaultMediaRoot() {
 }
 
 export const DEFAULT_MEDIA_ROOT = resolveDefaultMediaRoot();
+const IS_NODE_MODULES_INSTALL = DEFAULT_PLUGIN_ROOT.includes(`${path.sep}node_modules${path.sep}`);
+// 在线安装/更新（位于 node_modules 内）时，数据目录固定落在 ~/.dsh/ecom-autopilot/plugin/data，
+// 确保每次点击 DeepSeek Harness 在线更新绝不覆盖或丢失用户商品、笔记与素材。
+export const DEFAULT_DATA_DIR = IS_NODE_MODULES_INSTALL
+  ? path.join(os.homedir(), '.dsh', 'ecom-autopilot', 'plugin', 'data')
+  : path.join(DEFAULT_PLUGIN_ROOT, 'data');
 export const DEFAULT_DATA_FILE = process.env.ECOM_AUTOPILOT_DATA
-  || path.join(DEFAULT_PLUGIN_ROOT, 'data', 'store.json');
+  || path.join(DEFAULT_DATA_DIR, 'store.json');
 
 export function scanSeedImages(mediaRoot = DEFAULT_MEDIA_ROOT) {
   const imported = [];
@@ -105,7 +112,7 @@ export function buildSeedState(mediaRoot = DEFAULT_MEDIA_ROOT) {
         { name: '功能', value: '防摔 / 抗黄变 / 高透' },
         { name: '工艺', value: '一体注塑 / 德国拜耳TPU' },
         { name: '镜头防护设计', value: '全包加高镜头框' },
-        { name: '生产厂家', value: '深圳华强北精密智造厂' },
+        { name: '生产厂家', value: '厘米科技' },
       ],
       specs: [
         { color: '高透经典版', model: 'iPhone 18 Pro Max', price: 19.9, stock: 999, skuCode: '61092146552231153118', previewImg: img1 },
@@ -131,7 +138,7 @@ export function buildSeedState(mediaRoot = DEFAULT_MEDIA_ROOT) {
         { name: '功能', value: '防指纹 / 防手汗 / 抗摔' },
         { name: '工艺', value: '微磨砂AG工艺' },
         { name: '镜头防护设计', value: '开孔式镜头防护' },
-        { name: '生产厂家', value: '深圳华强北精密智造厂' },
+        { name: '生产厂家', value: '厘米科技' },
       ],
       specs: [
         { color: '磨砂防指纹版', model: 'iPhone 18 Pro Max', price: 22.9, stock: 500, skuCode: '61092146552231153211', previewImg: img2 },
@@ -291,7 +298,6 @@ export function buildSeedState(mediaRoot = DEFAULT_MEDIA_ROOT) {
     baseProfiles,
     graphicNotes: [],
     shortVideos: [],
-    copyPacks: [],
     sceneLibrary: [],
     viralRefs,
     queue,
@@ -412,16 +418,13 @@ export function migrateSubCardsToImageSets(state) {
     const hit = remapped.get(v.baseProfileId);
     if (hit) v.baseProfileId = hit.parentId;
   }
-  for (const cp of (state.copyPacks || [])) {
-    const hit = remapped.get(cp.baseProfileId);
-    if (hit) cp.baseProfileId = hit.parentId;
-  }
   return true;
 }
 
 export class Store {
   constructor(options = {}) {
-    this.dataFile = options.dataFile || DEFAULT_DATA_FILE;
+    this.dataFile = options.dataFile
+      || (options.pluginRoot ? path.join(options.pluginRoot, 'data', 'store.json') : DEFAULT_DATA_FILE);
     this.mediaRoot = options.mediaRoot || DEFAULT_MEDIA_ROOT;
     this.uploadsDir = options.uploadsDir || path.join(path.dirname(this.dataFile), 'uploads');
     this._state = null;
@@ -441,8 +444,9 @@ export class Store {
           this._state = JSON.parse(raw);
           if (!Array.isArray(this._state.graphicNotes)) this._state.graphicNotes = [];
           if (!Array.isArray(this._state.shortVideos)) this._state.shortVideos = [];
-          if (!Array.isArray(this._state.copyPacks)) this._state.copyPacks = [];
+          delete this._state.copyPacks;
           if (!Array.isArray(this._state.complianceRedlines)) this._state.complianceRedlines = [];
+          if (!Array.isArray(this._state.promptFactors)) this._state.promptFactors = [];
           let sceneLibBootstrapped = false;
           if (!Array.isArray(this._state.sceneLibrary)) {
             this._state.sceneLibrary = [];

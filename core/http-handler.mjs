@@ -5,6 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { GuardError } from './guards.mjs';
 import { createAutopilotRunner } from './autopilot.mjs';
+import { createPhotosSharedWatcher } from './photos-watcher.mjs';
 import { scopeStateByPlatforms } from './platforms/visibility.mjs';
 import { buildDailyPackQrPayload, buildNotePublishQrPayload } from './mobile-publish.mjs';
 
@@ -81,12 +82,132 @@ function sniffImageMime(filePath) {
 
 export function createHttpHandler({ store, service, runner = null, selectorsStore = null, base = API_BASE }) {
   let autopilotTimer = null;
+  let autopilotChainTimer = null;
   const { runAutopilotTick, previewAutopilotTick } = createAutopilotRunner({ store, service, runner });
+  const autoPublishedProfileIds = new Set();
+  function triggerAutoPublishAssembledCard(profileId, sourceTaskId = '') {
+    const pid = String(profileId || '').trim();
+    if (!pid || !runner || typeof runner.executeTask !== 'function') return null;
+    if (autoPublishedProfileIds.has(pid)) return null;
+    autoPublishedProfileIds.add(pid);
+    try {
+      const st = store.read();
+      const prof = (st.baseProfiles || []).find((p) => p && p.id === pid);
+      if (!prof || prof.publishStatus === 'published' || prof.xhsProductId || prof.douyinProductId) return null;
+      const enabledPlats = service.listPlatforms().filter((p) => p && p.enabled);
+      const targetPlat = enabledPlats.find((p) => p.id === (prof.platform || 'xhs'))
+        || enabledPlats.find((p) => p.id === 'xhs')
+        || enabledPlats[0];
+      if (!targetPlat) return null;
+      if (sourceTaskId) {
+        store.mutate((s) => {
+          const tk = (s.tasks || []).find((t) => t && t.taskId === sourceTaskId);
+          if (tk) tk.autoPublishPending = false;
+        });
+      }
+      const qItem = service.prepareRepublish({ profileId: pid });
+      const titleLabel = prof.shortTitle || prof.title || pid;
+      const pubTask = service.dispatchTask({
+        command: 'publish_product',
+        prompt: `自动上架新组装商品卡「${titleLabel}」至${targetPlat.label || targetPlat.id}`,
+        contextRefs: {
+          queueIds: [qItem.id],
+          publishPlatform: targetPlat.id,
+          isProductListing: true,
+        },
+      });
+      if (pubTask && pubTask.taskId) {
+        try {
+          service.appendAutopilotFeed({
+            stage: 'publish',
+            status: 'ok',
+            msg: `已自动发起商品卡上架「${titleLabel}」（${targetPlat.label || targetPlat.id}）`,
+          });
+        } catch {}
+        runner.executeTask(pubTask.taskId).catch((execErr) => {
+          try {
+            service.appendAutopilotFeed({
+              stage: 'publish',
+              status: 'warn',
+              msg: `自动上架「${titleLabel}」失败：${String(execErr?.message || execErr).slice(0, 120)}`,
+            });
+          } catch {}
+        });
+        return pubTask;
+      }
+    } catch (err) {
+      autoPublishedProfileIds.delete(pid);
+      try {
+        service.appendAutopilotFeed({
+          stage: 'publish',
+          status: 'warn',
+          msg: `自动上架商品卡派发失败：${String(err?.message || err).slice(0, 120)}`,
+        });
+      } catch {}
+    }
+    return null;
+  }
+
+  function scanAndTriggerAutoPublishCards() {
+    if (!runner || typeof runner.executeTask !== 'function') return;
+    if (process.env.NODE_TEST_CONTEXT) return;
+    try {
+      const st = store.read();
+      for (const tk of (st.tasks || [])) {
+        if (tk && tk.command === 'edit_product_video' && tk.status === 'done' && tk.autoPublishPending && tk.autoPublishProfileId) {
+          triggerAutoPublishAssembledCard(tk.autoPublishProfileId, tk.taskId);
+        }
+      }
+    } catch {}
+  }
+
+  const photosWatcher = createPhotosSharedWatcher({ store, service });
+  photosWatcher.syncScheduler();
+  if (process.platform === 'darwin' && !process.env.NODE_TEST_CONTEXT && process.env.EAP_DISABLE_PHOTOS_WATCH !== '1') {
+    const bootWatchTimer = setTimeout(() => {
+      photosWatcher.checkAndImport({ force: false }).catch(() => {});
+    }, 8000);
+    if (typeof bootWatchTimer.unref === 'function') bootWatchTimer.unref();
+  }
+  // 后台 15s 巡检待自动上架的新组装商品卡（即使关闭/最小化插件页面也能第一时间发起 0-Token 上架）
+  if (!process.env.NODE_TEST_CONTEXT) {
+    const autoPubScanTimer = setInterval(() => {
+      scanAndTriggerAutoPublishCards();
+    }, 15000);
+    if (typeof autoPubScanTimer.unref === 'function') autoPubScanTimer.unref();
+  }
+
+  function scheduleAutopilotChainTick(delayMs = 5000) {
+    if (autopilotChainTimer) {
+      clearTimeout(autopilotChainTimer);
+      autopilotChainTimer = null;
+    }
+    const ap = service.getAutopilotState();
+    if (!ap || !ap.enabled) return;
+    autopilotChainTimer = setTimeout(() => {
+      autopilotChainTimer = null;
+      const curAp = service.getAutopilotState();
+      if (!curAp || !curAp.enabled) return;
+      runAutopilotTick({ manual: false }).catch(() => {});
+    }, delayMs);
+    if (typeof autopilotChainTimer.unref === 'function') autopilotChainTimer.unref();
+  }
+
+  if (runner && typeof runner.setOnTaskDone === 'function') {
+    runner.setOnTaskDone((doneTask) => {
+      if (!doneTask || !['generate_image', 'fetch_metrics'].includes(doneTask.command)) return;
+      scheduleAutopilotChainTick(5000);
+    });
+  }
 
   function syncAutopilotScheduler() {
     if (autopilotTimer) {
       clearInterval(autopilotTimer);
       autopilotTimer = null;
+    }
+    if (autopilotChainTimer) {
+      clearTimeout(autopilotChainTimer);
+      autopilotChainTimer = null;
     }
     const ap = service.getAutopilotState();
     if (ap.enabled) {
@@ -115,8 +236,10 @@ export function createHttpHandler({ store, service, runner = null, selectorsStor
           return;
         }
         const stat = fs.statSync(filePath);
+        // Re-screenshot targets may have a .png name but contain encoded image bytes.
+        const mime = sniffImageMime(filePath);
         res.writeHead(200, {
-          'content-type': sniffImageMime(filePath),
+          'content-type': mime,
           'content-length': stat.size,
           'cache-control': 'private, max-age=3600',
           'x-content-type-options': 'nosniff',
@@ -218,6 +341,7 @@ export function createHttpHandler({ store, service, runner = null, selectorsStor
 
       // Full workbench state snapshot
       if (method === 'GET' && route === '/state') {
+        scanAndTriggerAutoPublishCards();
         const since = String(query.since || '').trim();
         if (since) {
           const cur = store.read();
@@ -253,6 +377,12 @@ export function createHttpHandler({ store, service, runner = null, selectorsStor
       if (method === 'POST' && route === '/profiles') {
         const body = await readJson(req);
         sendJson(res, 200, { ok: true, data: service.upsertProfile(body) });
+        return;
+      }
+      if (method === 'POST' && route.startsWith('/profiles/') && route.endsWith('/template')) {
+        const id = decodeURIComponent(route.slice('/profiles/'.length, -'/template'.length));
+        const body = await readJson(req);
+        sendJson(res, 200, { ok: true, data: service.setProfileTemplate(id, body.isTemplate !== false) });
         return;
       }
       if (method === 'PATCH' && route.startsWith('/profiles/') && route.endsWith('/code')) {
@@ -487,6 +617,23 @@ export function createHttpHandler({ store, service, runner = null, selectorsStor
         }
         throw new GuardError('RUNNER_UNAVAILABLE', '任务执行器未就绪，无法 AI 润色文案');
       }
+      if (method === 'POST' && route === '/profiles/polish-copy') {
+        const body = await readJson(req);
+        if (runner && typeof runner.polishProductCopy === 'function') {
+          const out = await runner.polishProductCopy({
+            field: body.field || 'title',
+            title: body.title || '',
+            tags: body.tags,
+            profileId: body.profileId || '',
+            profileOverride: body.profileOverride || null,
+            modelKey: body.modelKey || '',
+            thinkingLevel: body.thinkingLevel || 'auto',
+          });
+          sendJson(res, 200, { ok: true, data: out });
+          return;
+        }
+        throw new GuardError('RUNNER_UNAVAILABLE', '任务执行器未就绪，无法 AI 生成商品标题/标签');
+      }
       if (method === 'POST' && route === '/notes') {
         const body = await readJson(req);
         sendJson(res, 200, { ok: true, data: service.upsertGraphicNote(body) });
@@ -496,6 +643,15 @@ export function createHttpHandler({ store, service, runner = null, selectorsStor
         const body = await readJson(req);
         sendJson(res, 200, { ok: true, data: service.restoreGraphicNote(body.item, body.index) });
         return;
+      }
+      if (method === 'POST' && route.startsWith('/notes/') && route.endsWith('/reassemble')) {
+        const id = decodeURIComponent(route.slice('/notes/'.length, -'/reassemble'.length));
+        if (runner && typeof runner.reassembleNote === 'function') {
+          const out = await runner.reassembleNote({ noteId: id });
+          sendJson(res, 200, { ok: true, data: out });
+          return;
+        }
+        throw new GuardError('RUNNER_UNAVAILABLE', '任务执行器未就绪，无法重新组装笔记');
       }
       if (method === 'POST' && route.startsWith('/notes/') && route.endsWith('/live-photos')) {
         const id = decodeURIComponent(route.slice('/notes/'.length, -'/live-photos'.length));
@@ -541,7 +697,7 @@ export function createHttpHandler({ store, service, runner = null, selectorsStor
               if (created) pvtPath = path.join(outDir, created);
             }
           }
-          if (!pvtPath && it.video && it.image && runner && typeof runner.runLocalLivePhoto === 'function') {
+          if (!pvtPath && it.isLive !== false && it.video && it.image && runner && typeof runner.runLocalLivePhoto === 'function') {
             const imgPath = store.resolveMediaFile(it.image);
             const vidPath = store.resolveVideoFile(it.video);
             if (imgPath && vidPath) {
@@ -640,6 +796,9 @@ export function createHttpHandler({ store, service, runner = null, selectorsStor
         const fallbackList = liveList.length > 0 ? liveList : (note.images || []).map((im) => ({ image: im }));
         const targetAlbum = sanitizePhotosAlbumName(note.title, note.id);
         const out = await importItemsToMacPhotos(fallbackList, { albumName: targetAlbum });
+        if (typeof service.recordNoteImplicitFeedback === 'function') {
+          try { service.recordNoteImplicitFeedback(id, 'win', '确认入相册准备发布'); } catch {}
+        }
         store.mutate((cur) => {
           const hit = (cur.graphicNotes || []).find((n) => n && n.id === id);
           if (hit) {
@@ -823,38 +982,12 @@ export function createHttpHandler({ store, service, runner = null, selectorsStor
         return;
       }
 
-      // Selling-Point Copy Packs (赛马榜 -> 卖点文案)
-      if (method === 'POST' && route === '/copy-packs/generate') {
-        const body = await readJson(req);
-        if (runner && typeof runner.generateCopyPack === 'function') {
-          const pack = await runner.generateCopyPack(body);
-          sendJson(res, 200, { ok: true, data: pack });
-          return;
-        }
-        throw new GuardError('RUNNER_UNAVAILABLE', '任务执行器未就绪，无法生成卖点文案');
-      }
-      if (method === 'POST' && route === '/copy-packs/restore') {
-        const body = await readJson(req);
-        sendJson(res, 200, { ok: true, data: service.restoreCopyPack(body.item, body.index) });
-        return;
-      }
-      if (method === 'PATCH' && route.startsWith('/copy-packs/')) {
-        const id = decodeURIComponent(route.slice('/copy-packs/'.length));
-        const body = await readJson(req);
-        sendJson(res, 200, { ok: true, data: service.updateCopyPack(id, body) });
-        return;
-      }
-      if (method === 'DELETE' && route.startsWith('/copy-packs/')) {
-        const id = decodeURIComponent(route.slice('/copy-packs/'.length));
-        sendJson(res, 200, { ok: true, data: service.deleteCopyPack(id) });
-        return;
-      }
-
       // Viral refs CRUD & light task (deconstruct / import-url)
       if (method === 'POST' && route === '/viral-refs/import-url') {
         const body = await readJson(req);
         if (runner && typeof runner.importViralCaseByUrl === 'function') {
           const out = await runner.importViralCaseByUrl({ rawInput: body.rawInput || body.url || '' });
+          if (out && out.ok) scheduleAutopilotChainTick(3000);
           sendJson(res, 200, { ok: true, data: out });
           return;
         }
@@ -862,7 +995,9 @@ export function createHttpHandler({ store, service, runner = null, selectorsStor
       }
       if (method === 'POST' && route === '/viral-refs') {
         const body = await readJson(req);
-        sendJson(res, 200, { ok: true, data: service.createViralRef(body) });
+        const created = service.createViralRef(body);
+        scheduleAutopilotChainTick(3000);
+        sendJson(res, 200, { ok: true, data: created });
         return;
       }
       if (method === 'PATCH' && route.startsWith('/viral-refs/') && !route.endsWith('/deconstruct')) {
@@ -915,7 +1050,11 @@ export function createHttpHandler({ store, service, runner = null, selectorsStor
       if (method === 'PATCH' && route.startsWith('/queue/')) {
         const id = decodeURIComponent(route.slice('/queue/'.length));
         const body = await readJson(req);
-        sendJson(res, 200, { ok: true, data: service.updateQueueItem(id, body) });
+        const updated = service.updateQueueItem(id, body);
+        if (body && body.checked === false && updated && updated.noteId && typeof service.recordNoteImplicitFeedback === 'function') {
+          try { service.recordNoteImplicitFeedback(updated.noteId, 'loss', '首页移出待发清单'); } catch {}
+        }
+        sendJson(res, 200, { ok: true, data: updated });
         return;
       }
       if (method === 'DELETE' && route.startsWith('/queue/')) {
@@ -983,8 +1122,70 @@ export function createHttpHandler({ store, service, runner = null, selectorsStor
       }
       if (method === 'POST' && route === '/media-assets/assemble-note') {
         const body = await readJson(req);
-        const out = service.assembleNoteFromMedia(body);
+        const out = (runner && typeof runner.composeAndAssembleLiveNote === 'function')
+          ? await runner.composeAndAssembleLiveNote(body)
+          : service.assembleNoteFromMedia(body);
         sendJson(res, 200, { ok: true, data: out });
+        return;
+      }
+      if (method === 'POST' && route === '/media-assets/prepare-product-card-task') {
+        const body = await readJson(req);
+        const host = String(req.headers.host || '127.0.0.1:18799');
+        const apiBase = body.apiBase || `http://${host}`;
+        sendJson(res, 200, { ok: true, data: service.prepareProductVideoEditTask({ ...body, apiBase }) });
+        return;
+      }
+      if (method === 'POST' && route === '/media-assets/assemble-product-card') {
+        const body = await readJson(req);
+        const cardOut = service.assembleProductCardFromMedia(body);
+        if (body.assembleNoteAfterCard && cardOut && cardOut.profile && cardOut.profile.id && Array.isArray(body.ids) && body.ids.length > 0) {
+          try {
+            const allMedia = service.listMediaAssets();
+            const byId = new Map(allMedia.map((m) => [m.id, m]));
+            const imgMeta = (cardOut.profile.imageMeta && typeof cardOut.profile.imageMeta === 'object') ? cardOut.profile.imageMeta : {};
+            const roleOf = (id) => {
+              const m = byId.get(id);
+              return String((m && m.image && imgMeta[m.image] && imgMeta[m.image].role) || '').trim();
+            };
+            const filteredIds = body.ids.filter((id) => roleOf(id) !== '音量键侧面');
+            const poolIds = (filteredIds.length > 0 ? filteredIds : body.ids).slice(0, 5);
+            const coverIds = [
+              poolIds.find((id) => roleOf(id) === '上机背面'),
+              poolIds.find((id) => roleOf(id) === '裸壳图'),
+            ].filter(Boolean);
+            if (coverIds.length === 0 && poolIds[0]) coverIds.push(poolIds[0]);
+            const assembledNotes = [];
+            for (const coverId of coverIds.slice(0, 2)) {
+              const orderedIds = [coverId, ...poolIds.filter((id) => id !== coverId)].slice(0, 5);
+              const noteOut = (runner && typeof runner.composeAndAssembleLiveNote === 'function')
+                ? await runner.composeAndAssembleLiveNote({ ids: orderedIds, profileId: cardOut.profile.id, preferredCoverId: coverId })
+                : service.assembleNoteFromMedia({ ids: orderedIds, profileId: cardOut.profile.id });
+              if (noteOut) assembledNotes.push(noteOut);
+            }
+            cardOut.assembledNote = assembledNotes[0] || null;
+            cardOut.assembledNotes = assembledNotes;
+          } catch {}
+        }
+        if (body.assembleVideoNoteAfterCard !== false && cardOut && cardOut.profile && cardOut.profile.id && cardOut.mainVideo) {
+          try {
+            const vidCopy = (runner && typeof runner.composeVideoNoteCopy === 'function')
+              ? await runner.composeVideoNoteCopy({ profileId: cardOut.profile.id })
+              : null;
+            cardOut.assembledVideoNote = service.assembleVideoNoteFromMainVideo({
+              profileId: cardOut.profile.id,
+              mainVideo: cardOut.mainVideo,
+              coverImage: (Array.isArray(cardOut.mainImages) && cardOut.mainImages[0]) || '',
+              title: vidCopy?.title || '',
+              body: vidCopy?.body || '',
+              hashtags: Array.isArray(vidCopy?.hashtags) ? vidCopy.hashtags : [],
+            });
+          } catch {}
+        }
+        if (body.autoPublishAfterAssemble !== false && cardOut && cardOut.profile && cardOut.profile.id) {
+          const pubTask = triggerAutoPublishAssembledCard(cardOut.profile.id, body.taskId || '');
+          if (pubTask) cardOut.autoPublishTaskId = pubTask.taskId;
+        }
+        sendJson(res, 200, { ok: true, data: cardOut });
         return;
       }
       if (method === 'POST' && route === '/media-assets/stitch-video') {
@@ -1206,6 +1407,24 @@ export function createHttpHandler({ store, service, runner = null, selectorsStor
         return;
       }
 
+      // Prompt Factors (带置信度的正负向进化因子库：人工锁定/禁用/删除/手工新增)
+      if (method === 'POST' && route === '/prompt-factors') {
+        const body = await readJson(req);
+        sendJson(res, 200, { ok: true, data: service.addPromptFactor(body || {}) });
+        return;
+      }
+      if (method === 'PATCH' && route.startsWith('/prompt-factors/') && route.endsWith('/lock')) {
+        const id = decodeURIComponent(route.slice('/prompt-factors/'.length, -'/lock'.length));
+        const body = await readJson(req);
+        sendJson(res, 200, { ok: true, data: service.lockPromptFactor(id, body?.mode || 'none') });
+        return;
+      }
+      if (method === 'DELETE' && route.startsWith('/prompt-factors/')) {
+        const id = decodeURIComponent(route.slice('/prompt-factors/'.length));
+        sendJson(res, 200, { ok: true, data: service.deletePromptFactor(id) });
+        return;
+      }
+
       if (method === 'POST' && route === '/prompts/preview') {
         const body = await readJson(req);
         if (runner && typeof runner.previewPrompt === 'function') {
@@ -1283,6 +1502,28 @@ export function createHttpHandler({ store, service, runner = null, selectorsStor
       if (method === 'GET' && route === '/mobile/daily-pack/qr') {
         const payload = await buildDailyPackQrPayload(store, { service, runner });
         sendJson(res, 200, { ok: true, data: payload });
+        return;
+      }
+      if (method === 'GET' && route === '/photos-watch') {
+        sendJson(res, 200, { ok: true, data: photosWatcher.getWatchState() });
+        return;
+      }
+      if (method === 'PATCH' && route === '/photos-watch') {
+        const body = await readJson(req);
+        const updated = photosWatcher.updateWatchConfig(body || {});
+        photosWatcher.syncScheduler();
+        sendJson(res, 200, { ok: true, data: updated });
+        return;
+      }
+      if (method === 'POST' && route === '/photos-watch/check') {
+        const out = await photosWatcher.checkAndImport({ force: true });
+        sendJson(res, 200, { ok: true, data: { ...out, watch: photosWatcher.getWatchState() } });
+        return;
+      }
+      const claimWatchMatch = route.match(/^\/photos-watch\/claim\/([^/]+)$/);
+      if (method === 'POST' && claimWatchMatch) {
+        const out = photosWatcher.claimAutoLaunchTask(decodeURIComponent(claimWatchMatch[1]));
+        sendJson(res, 200, { ok: true, data: out });
         return;
       }
       if (method === 'GET' && route === '/autopilot/preview') {
@@ -1437,6 +1678,7 @@ export function createHttpHandler({ store, service, runner = null, selectorsStor
         return;
       }
       if (method === 'GET' && route.startsWith('/tasks/') && !route.endsWith('/resume') && !route.endsWith('/session') && !route.endsWith('/run')) {
+        scanAndTriggerAutoPublishCards();
         const id = decodeURIComponent(route.slice('/tasks/'.length));
         const task = service.getTask(id);
         if (!task) {

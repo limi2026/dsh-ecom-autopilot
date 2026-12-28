@@ -93,3 +93,48 @@ test('预设 persona 按已装平台包生成，不再写死抖店站点', async
   assert.ok(text.includes('xhsArkNote'), '已装小红书包必须渲染站点');
   assert.ok(text.includes('douyinNote') && text.includes('douyinVideo'), '已装抖音包必须渲染图文/视频站点');
 });
+
+test('停用抖音后历史抖店同步任务与前端默认抖店文案/按钮彻底剥离，且运行中自动驾驶点击打开管理弹窗', async () => {
+  const { taskPlatform } = await import('../core/platforms/visibility.mjs');
+  const { describePlannedActions } = await import('../core/autopilot.mjs');
+  const { renderMobileDailyPackPage } = await import('../core/mobile-publish.mjs');
+
+  assert.equal(taskPlatform({
+    command: 'fetch_metrics',
+    prompt: '连接 Ego (Lite) 分页扫描抖店「售卖中」商品',
+    contextRefs: { mode: 'sync_products' },
+  }), 'douyin', '未标 syncPlatform 的历史抖店商品同步任务应归属 douyin');
+  assert.equal(taskPlatform({
+    command: 'fetch_metrics',
+    prompt: '连接 Ego (Lite) 抓取已上架商品卡最新曝光与出单数据',
+    contextRefs: {},
+  }), 'douyin', '历史商品卡取数任务应归属 douyin');
+  assert.equal(taskPlatform({
+    command: 'fetch_metrics',
+    prompt: '自动驾驶定时抓取小红书图文曝光与出单数据',
+    contextRefs: { contentType: 'note' },
+  }), 'xhs', '仅含小红书的同步任务应归属 xhs');
+
+  const xhsOnlyState = {
+    platforms: { xhs: { enabled: true }, douyin: { enabled: false } },
+    baseProfiles: [],
+    viralRefs: [],
+  };
+  const syncDesc = describePlannedActions(xhsOnlyState, [{ type: 'sync_metrics' }]);
+  assert.equal(syncDesc[0].detail.includes('抖店'), false, '仅启用小红书时同步预览文案不得出现抖店');
+  assert.equal(syncDesc[0].detail.includes('小红书'), true);
+
+  const dailyHtml = renderMobileDailyPackPage(
+    [{ id: 'n1', title: '勃艮第红实况', hasLivePhoto: true, images: ['001.jpg'] }],
+    { baseOrigin: 'http://192.168.1.2:18932', enabledPlatforms: ['xhs'] },
+  );
+  assert.equal(dailyHtml.includes('发小红书'), true);
+  assert.equal(dailyHtml.includes('发抖音'), false, '停用抖音后手机日清单不渲染发抖音按钮');
+
+  const clientSrc = fs.readFileSync(new URL('../client.js', import.meta.url), 'utf8');
+  assert.equal(clientSrc.includes("? '小红书' : '抖店'"), false, '前端不得硬编码将空 platform 同步任务显示为抖店');
+  assert.equal(clientSrc.includes("openApConfirmModal(curApEn ? 'manage' : 'enable')"), true, '运行中点击顶栏自动驾驶按钮应打开管理弹窗');
+  assert.equal(clientSrc.includes('id="eaApPauseBtn"'), true, '管理弹窗须提供暂停自动驾驶按钮');
+  assert.equal(clientSrc.includes("['auto', 'product_only'].map("), true, '首页 Composer 模式应精简为智能指令与换产品');
+  assert.equal(clientSrc.includes("if (!hasPlatform('douyin') && imageSets.length <= 1) return '';"), true, '仅启用小红书且单套底图时隐藏多套图切换栏');
+});

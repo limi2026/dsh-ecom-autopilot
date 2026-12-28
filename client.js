@@ -259,6 +259,16 @@
     var queue = (data && Array.isArray(data.queue)) ? data.queue : [];
     var race = (data && Array.isArray(data.raceMetrics)) ? data.raceMetrics : [];
 
+    if (command === 'edit_product_video') {
+      return {
+        cmd: 'edit_product_video',
+        skillName: 'product-video-edit',
+        skill: 'Skill: 电商主图视频剪辑与组装商品卡',
+        rule: '审片抽帧 → Ken Burns 运镜调色 → 原创配乐 → 验收落库并按默认模版组装商品卡',
+        steps: ['审片抽帧', '运镜配乐', '验收成片', '组装商品卡'],
+      };
+    }
+
     if (command === 'publish_product') {
       if (refs.mode === 'relist') {
         return actionMeta('card.relist', pickPlatform(data, 'card.relist', refs.publishPlatform), base);
@@ -305,11 +315,20 @@
         ? 'video'
         : (refs.mode === 'regenerate_note_slot' ? 'note' : (refs.contentType || 'card'));
       if (genCt === 'note') {
+        if (refs.mode === 'assemble_note') {
+          return {
+            cmd: 'assemble_note',
+            skillName: 'publish-note',
+            skill: 'Skill: 组装实况图文',
+            rule: '锁定同案例同源实况素材，由大模型创作极简高转化小红书文案并推入待发布。',
+            steps: ['1. 锁定同源实况', '2. 创作爆款文案', '3. 组装推入待发布'],
+          };
+        }
         return {
           cmd: refs.mode === 'regenerate_note_slot' ? 'regenerate_note_slot' : (refs.imageMode === 'cover_only' ? 'generate_note_cover' : 'generate_note'),
           skillName: 'publish-note',
           skill: refs.imageMode === 'cover_only' ? 'Skill: 图文封面生成' : 'Skill: 图文生成',
-          rule: '遵循抖音好内容准则（强电商意图 + 真人手机实拍 UGC），支持仅生成 3:4 封面（按主题自动选垫图，其余沿用旧图）、全部生图或 0 积分复用套图。',
+          rule: '遵循高转化实拍图文准则（强审美氛围 + 真人手机实拍 UGC），支持生成 3:4 封面、实况复刻或 0 积分复用套图。',
           steps: ['1. 选图与读取档案', '2. 策划标题正文与话题', '3. 生成封面/组图素材', '4. 本地硬锁校验并入队'],
         };
       }
@@ -1286,7 +1305,7 @@
       peSkuIdx: 0,
       peSpecsExpanded: false,
       pePreviewSource: 'main', // main | sku | video
-      peSubTab: 'selling',     // selling | scenes | detail
+      peSubTab: 'detail',     // detail | selling | scenes
       peScenePlanning: false,
       peAddingVariantSceneId: '',
       peSceneCarrierMap: {},   // sceneId -> 'card' | 'note' | 'video'
@@ -1329,7 +1348,9 @@
       mediaExporting: false,
       mediaPhotosImporting: false,
       nePhotosImporting: false,
+      neReassembling: false,
       noteQrModal: null,
+      mediaImportModal: null,
       dailyPackQrModal: null,
       apCommandText: '',
       apCommandSending: false,
@@ -1456,6 +1477,15 @@
         });
     }
 
+    function fmtLocalTime(iso, withSec) {
+      var s = String(iso || '').trim();
+      if (!s) return withSec ? '--:--:--' : '--:--';
+      var d = new Date(s);
+      if (isNaN(d.getTime())) return s.slice(11, withSec ? 19 : 16) || '--:--';
+      var pad = function (n) { return n < 10 ? ('0' + n) : String(n); };
+      return pad(d.getHours()) + ':' + pad(d.getMinutes()) + (withSec ? (':' + pad(d.getSeconds())) : '');
+    }
+
     function showToast(msg, onUndo) {
       if (ui.toastTimer) clearTimeout(ui.toastTimer);
       ui.toast = { msg: msg, onUndo: onUndo || null };
@@ -1466,6 +1496,36 @@
       }, onUndo ? 5000 : 2800);
     }
 
+    var claimedAutoLaunchIds = {};
+    function maybeAutoLaunchPhotosTask(data) {
+      if (!data || !dshBridge || !dshBridge.canRunAgent()) return;
+      var pw = data.photosSharedWatch || null;
+      var pendingId = pw && pw.pendingAutoLaunchTaskId ? String(pw.pendingAutoLaunchTaskId).trim() : '';
+      if (!pendingId || claimedAutoLaunchIds[pendingId]) return;
+      var tk = (Array.isArray(data.tasks) ? data.tasks : []).find(function (t) { return t && t.taskId === pendingId; });
+      if (!tk || !tk.autoLaunchPending || tk.sessionId || !tk.autoLaunchAgentPrompt) return;
+      claimedAutoLaunchIds[pendingId] = true;
+      api('/photos-watch/claim/' + encodeURIComponent(pendingId), { method: 'POST', body: {} }).then(function (res) {
+        if (!res || !res.ok) return;
+        showToast('检测到照片「' + (pw.albumName || '产品图') + '」新增实况图，已自动导入并启动剪辑组装…');
+        dshBridge.launchTaskSession({
+          task: tk,
+          command: 'edit_product_video',
+          cleanSession: true,
+          heading: '共享相册「' + (pw.albumName || '产品图') + '」· 自动组装商品卡与图文',
+          badge: String((tk.contextRefs && Array.isArray(tk.contextRefs.ids) ? tk.contextRefs.ids.length : 0)) + ' 组实况',
+          agentPrompt: tk.autoLaunchAgentPrompt,
+          onStateChange: loadState,
+          onNavigateTab: function (targetTab) { ui.page = 'tabs'; ui.tab = targetTab; loadState(); },
+          onOpenProfile: function (pid) { openProductDetail(pid, 'assets'); },
+        }).catch(function (err) {
+          showToast('自动拉起剪辑 Agent 失败：' + (err && err.message ? err.message : String(err)));
+        });
+      }).catch(function () {
+        delete claimedAutoLaunchIds[pendingId];
+      });
+    }
+
     function loadState(opts) {
       var silent = Boolean(opts && opts.silent);
       var since = (silent && ui.data && ui.data.updatedAt) ? ('?since=' + encodeURIComponent(ui.data.updatedAt)) : '';
@@ -1474,6 +1534,7 @@
         ui.data = data;
         ui.loading = false;
         render();
+        maybeAutoLaunchPhotosTask(data);
         return data;
       }).catch(function (err) {
         if (silent) return ui.data;
@@ -1505,6 +1566,20 @@
     function channelText(sep) {
       var labels = platformList().map(function (p) { return p && p.label; }).filter(Boolean);
       return labels.length ? labels.join(sep || ' / ') : '平台';
+    }
+    // 任务平台文案：优先显式平台；未指定时按当前启用平台推导（单平台显示该平台名，多平台显示「全渠道」），绝不硬编码回退抖店。
+    function taskPlatformLabel(rawPlat, shopMode) {
+      var p = String(rawPlat || '').trim().toLowerCase();
+      if (p === 'xhs' || p === 'xiaohongshu') return shopMode ? '小红书店铺' : '小红书';
+      if (p === 'douyin') return shopMode ? '抖店' : '抖音';
+      var list = platformList();
+      if (list.length === 1 && list[0]) {
+        var onlyId = String(list[0].id || '').toLowerCase();
+        if (onlyId === 'xhs') return shopMode ? '小红书店铺' : '小红书';
+        if (onlyId === 'douyin') return shopMode ? '抖店' : '抖音';
+        return String(list[0].label || '平台');
+      }
+      return shopMode ? (channelText(' / ') + '店铺') : '全渠道';
     }
     // 平台徽标：图标取自 /state.platforms[].icon（平台包清单声明），未装平台查不到即不渲染。
     function platformBadgeHtml(pid, kindLabel) {
@@ -1941,6 +2016,9 @@
       ui.activeProfileId = p.id;
       ui.returnTab = returnTab || ui.tab || 'assets';
       ui.peDraft = JSON.parse(JSON.stringify(p));
+      if (!Array.isArray(ui.peDraft.styles)) {
+        ui.peDraft.styles = ['极简风', '小众', '气质'];
+      }
       if (targetSetId && Array.isArray(ui.peDraft.imageSets) && ui.peDraft.imageSets.some(function (s) { return s.id === targetSetId; })) {
         ui.peDraft.activeImageSetId = targetSetId;
       }
@@ -1949,7 +2027,7 @@
       ui.peSkuIdx = 0;
       ui.peSpecsExpanded = false;
       ui.pePreviewSource = 'main';
-      ui.peSubTab = 'selling';
+      ui.peSubTab = 'detail';
       ui.peSetPanelOpen = false;
       ui.peRenamingSetId = null;
       ui.page = 'product_detail';
@@ -2018,12 +2096,6 @@
     }
 
 
-    function getCopyPack(id) {
-      return ((ui.data && ui.data.copyPacks) || []).find(function (c) { return c.id === id; }) || null;
-    }
-
-
-
     function getMatchingCopyOptions(d, profileId, carrierType) {
       var out = [];
       var prof = profileId ? getProfile(profileId) : null;
@@ -2084,90 +2156,7 @@
       return out;
     }
 
-    function syncModalCopySelection(m) {
-      if (!m || !ui.data || m.command !== 'generate_image') return;
-      m.contextRefs = m.contextRefs || {};
-      var ct = m.contextRefs.contentType === 'video' ? 'video' : (m.contextRefs.contentType === 'note' ? 'note' : 'card');
-      var profChip = (m.chips || []).find(function (c) { return c.type === 'profile' && c.id; });
-      var pid = m.contextRefs.profileId || (profChip && profChip.id) || '';
-      var opts = getMatchingCopyOptions(ui.data, pid, ct);
-      if (!m.contextRefs.copyPackId) return;
-      if (ct === 'card') {
-        var hasCard = opts.some(function (o) { return o.packId === m.contextRefs.copyPackId; });
-        m.contextRefs.copyAssetId = '';
-        if (!hasCard) m.contextRefs.copyPackId = '';
-      } else {
-        var exact = opts.find(function (o) {
-          return o.packId === m.contextRefs.copyPackId && o.assetId === m.contextRefs.copyAssetId;
-        });
-        if (!exact) {
-          var samePack = opts.find(function (o) { return o.packId === m.contextRefs.copyPackId; });
-          if (samePack) {
-            m.contextRefs.copyAssetId = samePack.assetId;
-          } else {
-            m.contextRefs.copyPackId = '';
-            m.contextRefs.copyAssetId = '';
-          }
-        }
-      }
-    }
-
-    function runGenerateCopyPack(opts) {
-      if (ui.copyGenerating) return;
-      var profileId = (opts && opts.profileId) || '';
-      var product = String((opts && opts.product) || '').trim();
-      var sellingPoints = (opts && opts.sellingPoints) !== undefined ? opts.sellingPoints : '';
-      if (!product && profileId) {
-        var p = getProfile(profileId);
-        if (p) product = p.shortTitle || p.title || '';
-      }
-      if (!product) {
-        showToast('请先输入产品名称或选择商品');
-        return;
-      }
-      var pointsList = Array.isArray(sellingPoints)
-        ? sellingPoints.filter(Boolean)
-        : String(sellingPoints || '').split(/[,，、/\n;；|]+/).map(function (s) { return s.trim(); }).filter(Boolean);
-      if (!pointsList.length && profileId) {
-        var profObj = getProfile(profileId);
-        if (profObj && Array.isArray(profObj.sellingPoints)) pointsList = profObj.sellingPoints.filter(Boolean);
-      }
-      if (!pointsList.length) {
-        showToast('请至少输入 1 个卖点');
-        return;
-      }
-      ui.copyGenerating = true;
-      render();
-      api('/copy-packs/generate', {
-        method: 'POST',
-        body: {
-          id: (opts && opts.id) || '',
-          profileId: profileId,
-          product: product,
-          sellingPoints: pointsList,
-        },
-      }).then(function (created) {
-        ui.copyGenerating = false;
-        return loadState().then(function () {
-          if (opts && opts.fromModal && ui.taskModal && created && created.id) {
-            ui.taskModal.contextRefs = ui.taskModal.contextRefs || {};
-            ui.taskModal.contextRefs.copyPackId = created.id;
-            ui.taskModal.contextRefs.copyAssetId = '';
-            syncModalCopySelection(ui.taskModal);
-            render();
-          }
-          var isLlm = created && created.engine && String(created.engine).indexOf('llm') >= 0;
-          showToast(
-            (isLlm ? '已生成卖点文案（1 商品卡 + ' : '已生成卖点文案（兜底模板 · 1 商品卡 + ')
-            + ((created && created.content_assets && created.content_assets.length) || 0) + ' 条内容）',
-          );
-        });
-      }).catch(function (err) {
-        ui.copyGenerating = false;
-        showToast('生成失败：' + err.message);
-        render();
-      });
-    }
+    function syncModalCopySelection() {}
 
     function openTaskModal(opts) {
       var cmd = opts.command || 'generate_image';
@@ -3041,7 +3030,8 @@
       };
     }
 
-    function openConfigModal() {
+    function ensureCfgDraft() {
+      if (ui.cfgDraft && ui.cfgDraft.modelConfig) return ui.cfgDraft;
       var d = ui.data || {};
       var q = d.quota || {};
       var mc = d.modelConfig || {};
@@ -3049,7 +3039,6 @@
       ui.cfgDraft = {
         tab: 'model',
         modelTab: 'copy',
-        subNavTab: 'assets',
         quota: {
           dailyCardLimit: Number(q.dailyCardLimit || 3),
           cleanDays: Number(q.cleanDays || 7),
@@ -3071,7 +3060,19 @@
         },
         uiConfig: uc,
       };
-      ui.quotaOpen = true;
+      return ui.cfgDraft;
+    }
+
+    function openConfigPage(subTab) {
+      ui.page = 'tabs';
+      ui.tab = 'assets';
+      ui.quotaOpen = false;
+      if (subTab) {
+        ui.assetsSubTab = (subTab === 'model' || subTab === 'platform') ? 'system' : subTab;
+      } else if (!['products', 'cases', 'media', 'system'].includes(ui.assetsSubTab)) {
+        ui.assetsSubTab = (ui.assetsSubTab === 'model' || ui.assetsSubTab === 'platform') ? 'system' : 'products';
+      }
+      ensureCfgDraft();
       ensureLlmMeta();
       loadJimengMeta(false);
       ensurePlatformRows();
@@ -3101,19 +3102,65 @@
     }
 
     function runAiPolishCopy(scope, field) {
-      var safeScope = scope === 'note' ? 'note' : 'wizard';
+      var safeScope = scope === 'note' ? 'note' : (scope === 'product' ? 'product' : 'wizard');
+      if (ui.aiPolishLoading) return;
+      var globalMc = (ui.data && ui.data.modelConfig) || {};
+      var modelKey = globalMc.copyModelKey || '';
+      var thinkingLevel = globalMc.copyThinkingLevel || 'auto';
+
+      if (safeScope === 'product') {
+        var pd = ui.peDraft;
+        if (!pd) return;
+        var prodField = field === 'tags' ? 'tags' : 'title';
+        var prodLoadKey = 'product:' + prodField;
+        ui.aiPolishLoading = prodLoadKey;
+        render();
+        api('/profiles/polish-copy', {
+          method: 'POST',
+          body: {
+            field: prodField,
+            title: String(pd.title || ''),
+            tags: Array.isArray(pd.sellingPoints) ? pd.sellingPoints : [],
+            profileId: pd.id || '',
+            profileOverride: {
+              category: pd.category || '',
+              specs: Array.isArray(pd.specs) ? pd.specs : [],
+              styles: Array.isArray(pd.styles) ? pd.styles : [],
+              attributes: Array.isArray(pd.attributes) ? pd.attributes : [],
+            },
+            modelKey: modelKey,
+            thinkingLevel: thinkingLevel,
+          },
+        }).then(function (res) {
+          ui.aiPolishLoading = '';
+          if (!res || !ui.peDraft) { render(); return; }
+          if (prodField === 'title' && res.title) ui.peDraft.title = res.title;
+          if (prodField === 'tags' && Array.isArray(res.tags) && res.tags.length > 0) ui.peDraft.sellingPoints = res.tags;
+          ui.aiPolishFlash = prodLoadKey;
+          showToast(prodField === 'title' ? '已重新生成商品标题' : ('已重新生成 ' + (ui.peDraft.sellingPoints || []).length + ' 个分层标签'));
+          render();
+          setTimeout(function () {
+            if (ui.aiPolishFlash === prodLoadKey) {
+              ui.aiPolishFlash = '';
+              render();
+            }
+          }, 1200);
+        }).catch(function (err) {
+          ui.aiPolishLoading = '';
+          showToast('AI 生成失败：' + (err && err.message ? err.message : String(err)), true);
+          render();
+        });
+        return;
+      }
+
       var safeField = (field === 'title' || field === 'body' || field === 'hashtags') ? field : 'all';
       var loadKey = safeScope + ':' + safeField;
-      if (ui.aiPolishLoading) return;
 
       var title = '';
       var body = '';
       var hashtags = [];
       var noteType = 'cart';
       var profileId = '';
-      var globalMc = (ui.data && ui.data.modelConfig) || {};
-      var modelKey = globalMc.copyModelKey || '';
-      var thinkingLevel = globalMc.copyThinkingLevel || 'auto';
 
       if (safeScope === 'note') {
         var nd = ui.neDraft;
@@ -3672,12 +3719,18 @@
           : '')
         + '</div>';
 
-      // Layer 2: Single focal card — Pending Live notes strip (7 cards + side arrows + hover delete)
-      var livePendingList = pendingNotes.filter(function (q) {
-        return Boolean(q.hasLivePhoto || (q.noteId && (getNote(q.noteId) || {}).hasLivePhoto));
+      // Layer 2: Single focal card — Pending Live notes strip (only checked items for today's batch; × removes from today's list without deleting)
+      var checkedPendingNotes = pendingNotes.filter(function (q) { return q && q.checked !== false; });
+      var isQueueVideoNote = function (q) {
+        var nObj = q && q.noteId ? getNote(q.noteId) : null;
+        return Boolean(nObj && (nObj.paradigm === '主图视频笔记' || (!nObj.hasLivePhoto && Array.isArray(nObj.liveMedia) && nObj.liveMedia.some(function (m) { return m && m.video; }))));
+      };
+      var livePendingList = checkedPendingNotes.filter(function (q) {
+        return Boolean(q.hasLivePhoto || (q.noteId && (getNote(q.noteId) || {}).hasLivePhoto) || isQueueVideoNote(q));
       });
-      var stripQueueList = livePendingList.length > 0 ? livePendingList : pendingNotes;
-      var stripItems = stripQueueList.map(function (q) {
+      var stripQueueList = livePendingList.length > 0 ? livePendingList : checkedPendingNotes;
+      var HOME_PENDING_NOTE_LIMIT = 9;
+      var stripItems = stripQueueList.slice(0, HOME_PENDING_NOTE_LIMIT).map(function (q) {
         var nObj = q.noteId ? getNote(q.noteId) : null;
         return {
           queueId: q.id,
@@ -3685,6 +3738,7 @@
           title: (nObj && nObj.title) || q.title || '',
           image: (nObj && nObj.images && nObj.images[0]) || q.image || '001.jpg',
           hasLivePhoto: Boolean(q.hasLivePhoto || (nObj && nObj.hasLivePhoto)),
+          isVideoNote: isQueueVideoNote(q),
         };
       });
       var heroCardHtml = '';
@@ -3707,14 +3761,14 @@
           + '<button type="button" class="ea-btn primary" data-goto-assets-sub="products">传产品图</button>'
           + '</div></div>';
       } else if (stripItems.length > 0 || bnKey === 'data') {
-        var liveStripIds = stripItems.filter(function (it) { return Boolean(it.hasLivePhoto); }).map(function (it) { return it.noteId; }).filter(Boolean);
+        var liveStripIds = stripItems.filter(function (it) { return Boolean(it.hasLivePhoto || it.isVideoNote); }).map(function (it) { return it.noteId; }).filter(Boolean);
         var leftArrowSvg = '<svg width="14" height="44" viewBox="0 0 14 44" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="11 4 3 22 11 40"/></svg>';
         var rightArrowSvg = '<svg width="14" height="44" viewBox="0 0 14 44" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="3 4 11 22 3 40"/></svg>';
         heroCardHtml = '<div id="eaDashTodoCard" class="ea-zen-hero">'
           + '<div class="ea-zen-hero-top">'
           + '<div class="ea-zen-hero-head">'
           + '<button type="button" class="ea-zen-hero-link" data-goto-launch-stage="pending">'
-          + '<div class="ea-zen-hero-title">待发布实况 <span class="ea-mono" style="color:#059669">' + stripItems.length + '</span> 篇 ›</div>'
+          + '<div class="ea-zen-hero-title">待发布笔记 <span class="ea-mono" style="color:#059669">' + stripItems.length + '</span> 篇' + (stripQueueList.length > stripItems.length ? ' <span style="font-size:11px;font-weight:400;color:#71717a">/ 共 ' + stripQueueList.length + '</span>' : '') + ' ›</div>'
           + '</button>'
           + '</div>'
           + '<div style="display:flex;align-items:center;gap:8px">'
@@ -3722,9 +3776,9 @@
             ? '<button type="button" id="eaDashSyncBtn" class="ea-btn" title="拉取全渠道最新曝光与出单数据">同步</button>'
             : '')
           + (liveStripIds.length > 0
-            ? '<button type="button" id="eaDashBatchPhotosBtn" class="ea-btn" ' + (ui.dashBatchPhotosImporting ? 'disabled' : '') + ' title="将当前待发实况同步至 iPhone 相簿">' + (ui.dashBatchPhotosImporting ? '入库中…' : '入相册') + '</button>'
+            ? '<button type="button" id="eaDashBatchPhotosBtn" class="ea-btn" ' + (ui.dashBatchPhotosImporting ? 'disabled' : '') + ' title="将当前待发笔记同步至 iPhone 相簿">' + (ui.dashBatchPhotosImporting ? '入库中…' : '入相册') + '</button>'
             : '')
-          + '<button type="button" id="eaDashDailyPackQrBtn" class="ea-btn primary" title="手机扫码连续发布当前实况清单">扫码发</button>'
+          + '<button type="button" id="eaDashDailyPackQrBtn" class="ea-btn primary" title="手机扫码连续发布当前笔记清单">扫码发</button>'
           + '</div></div>'
           + (stripItems.length > 0
             ? '<div class="ea-zen-thumbs-wrap">'
@@ -3735,7 +3789,7 @@
                 return '<div class="ea-zen-thumb-box" data-open-note="' + esc(it.noteId || '') + '" aria-label="' + esc(it.title || '') + '">'
                   + '<img src="' + esc(mediaUrl(img)) + '" alt="" />'
                   + (it.title ? '<span class="ea-zen-thumb-cap">' + esc(it.title) + '</span>' : '')
-                  + '<button type="button" class="ea-zen-thumb-del" data-del-queue="' + esc(it.queueId || '') + '" title="移出待发布">×</button>'
+                  + '<button type="button" class="ea-zen-thumb-del" data-dash-uncheck-queue="' + esc(it.queueId || '') + '" title="移出今日清单（保留在待发布列表）">×</button>'
                   + '</div>';
               }).join('')
               + '</div>'
@@ -3754,42 +3808,49 @@
       var describeFeedTask = function (tk) {
         var r = tk.contextRefs || {};
         var ck = tk.checkpoints || {};
-        var isGen = tk.command === 'generate_image';
+        var isAssemble = tk.command === 'generate_image' && r.mode === 'assemble_note';
+        var isGen = tk.command === 'generate_image' && !isAssemble;
         var isPub = tk.command === 'publish_product';
         var isSyncProd = tk.command === 'fetch_metrics' && r.mode === 'sync_products';
         var isSyncData = tk.command === 'fetch_metrics' && r.mode !== 'sync_products';
         var isDelist = tk.command === 'delist_product';
-        var runningTxt = isPub ? '发布中' : (isSyncProd ? '同步商品' : (isSyncData ? '同步数据' : (isDelist ? '清理中' : '生成中')));
+        var runningTxt = isAssemble ? '组装中' : (isPub ? '发布中' : (isSyncProd ? '同步商品' : (isSyncData ? '同步数据' : (isDelist ? '清理中' : '生成中'))));
         var isActive = tk.status === 'pending' || tk.status === 'running' || tk.status === 'waiting_auth';
         var hasAgentSess = Boolean(tk.sessionId);
+        var isCancelledTask = tk.status === 'failed' && /已取消/.test(String(tk.error || ''));
         var stTag = tk.status === 'done'
           ? { txt: hasAgentSess ? 'Agent完成' : '已完成', cls: 'ok' }
           : (tk.status === 'needs_fallback' && hasAgentSess
             ? { txt: 'Agent自愈', cls: 'warn' }
-            : (tk.status === 'failed' || tk.status === 'needs_fallback'
-              ? { txt: '失败', cls: 'err' }
-              : (tk.status === 'waiting_auth'
-                ? { txt: '待登录', cls: 'warn' }
-                : (ck.waitingInLiveQueue
-                  ? { txt: '排队中', cls: '' }
-                  : (ck.rateLimitRetry
-                    ? { txt: '退避重试', cls: 'warn' }
-                    : (ck.pendingLiveVideo && ck.pendingLiveVideo.historyId ? { txt: '即梦渲染', cls: 'ok' } : { txt: hasAgentSess ? 'Agent执行' : runningTxt, cls: 'ok' }))))));
+            : (isCancelledTask
+              ? { txt: '已取消', cls: '' }
+              : (tk.status === 'failed' || tk.status === 'needs_fallback'
+                ? { txt: '失败', cls: 'err' }
+                : (tk.status === 'waiting_auth'
+                  ? { txt: '待登录', cls: 'warn' }
+                  : (ck.waitingInLiveQueue
+                    ? { txt: '排队中', cls: '' }
+                    : (ck.rateLimitRetry
+                      ? { txt: '退避重试', cls: 'warn' }
+                      : (ck.pendingLiveVideo && ck.pendingLiveVideo.historyId ? { txt: '即梦渲染', cls: 'ok' } : { txt: hasAgentSess ? 'Agent执行' : runningTxt, cls: 'ok' })))))));
         var titleLbl = '';
-        if (isGen) {
+        if (isAssemble) {
+          var asmStrat = r.assemblyStrategy === 'case_cover_rotation' ? '换封面' : '原序';
+          titleLbl = '组装 · 实况图文（' + asmStrat + '）';
+        } else if (isGen) {
           var actLbl = r.liveReplicateEditMode === 'bg_only' || r.liveReplicateEditMode === 'swap_background' ? '换背景' : (r.liveReplicateEditMode === 'swap_hand' ? '换手模' : (r.liveReplicateEditMode === 'add_text' ? '加文案' : '换产品'));
           titleLbl = r.mode === 'regenerate_note_slot'
             ? ('生成 · 第 ' + (Number(r.slotIndex || 0) + 1) + ' 张 · ' + actLbl)
             : ('生成 · ' + (r.customTitle || '实况复刻').slice(0, 18) + ' · ' + actLbl);
         } else if (isPub) {
-          var pubPlat = String(r.publishPlatform || 'douyin').toLowerCase() === 'xhs' ? '小红书' : '抖音';
+          var pubPlat = taskPlatformLabel(r.publishPlatform || r.platform, false);
           var pubCnt = Array.isArray(r.queueIds) ? r.queueIds.length : 1;
           titleLbl = r.isProductListing ? ('上架 · ' + pubPlat + '店铺') : ('发布 · ' + pubPlat + '图文（' + pubCnt + '篇）');
         } else if (isSyncProd) {
-          var spPlat = String(r.syncPlatform || 'douyin').toLowerCase() === 'xhs' ? '小红书店铺' : '抖店';
+          var spPlat = taskPlatformLabel(r.syncPlatform || r.platform, true);
           titleLbl = '同步商品 · ' + spPlat;
         } else if (isSyncData) {
-          var sdPlat = String(r.platform || '').toLowerCase() === 'xhs' ? '小红书' : '抖店';
+          var sdPlat = taskPlatformLabel(r.platform || r.syncPlatform, false);
           titleLbl = '同步数据 · ' + sdPlat;
         } else if (isDelist) {
           titleLbl = '清理 · 零曝光图文';
@@ -3803,6 +3864,7 @@
           kind: 'task',
           ts: String(tk.updatedAt || tk.createdAt || ''),
           isActive: isActive,
+          canRetry: Boolean((tk.status === 'failed' || tk.status === 'needs_fallback') && !isCancelledTask),
           taskId: tk.taskId,
           sessionId: String(tk.sessionId || '').trim(),
           stTag: stTag,
@@ -3824,7 +3886,7 @@
       var latestPulse = activeTasks.length > 0
         ? ('执行中：' + describeFeedTask(activeTasks[0]).title + (describeFeedTask(activeTasks[0]).msg ? (' · ' + describeFeedTask(activeTasks[0]).msg) : ''))
         : (firstTimeline
-          ? ((firstTimeline.ts ? firstTimeline.ts.slice(11, 16) + ' ' : '') + (firstTimeline.kind === 'task' ? (firstTimeline.title + '（' + firstTimeline.stTag.txt + '）') : firstTimeline.msg))
+          ? ((firstTimeline.ts ? fmtLocalTime(firstTimeline.ts, false) + ' ' : '') + (firstTimeline.kind === 'task' ? (firstTimeline.title + '（' + firstTimeline.stTag.txt + '）') : firstTimeline.msg))
           : (ap.currentStatusText || 'Agent 待命中'));
 
       // Layer 3: DeepSeek Harness-style Multimodal Composer + 1-line quiet Agent pulse
@@ -3950,8 +4012,6 @@
         { key: 'assemble', label: '/自动组图文', desc: '0积分用现有 Live 资产组装新图文', action: 'cmd:帮我用现有素材组一篇图文' },
         { key: 'quota', label: '/每天造6条Live', desc: '设置自动驾驶每日 Live 生成目标', action: 'cmd:每天造 6 条 Live' },
         { key: 'mode_prod', label: '/换产品造Live', desc: '切到换产品模式快捷生成 Live', action: 'mode:product_only' },
-        { key: 'mode_bg', label: '/换背景造Live', desc: '切到换背景模式快捷生成 Live', action: 'mode:bg_only' },
-        { key: 'mode_hand', label: '/换手模造Live', desc: '切到换手模模式快捷生成 Live', action: 'mode:hand_only' },
       ];
       var inlineAutoPopHtml = '';
       if (slashMatch !== null) {
@@ -3977,11 +4037,6 @@
         prodImgPool.slice(0, 12).forEach(function (pi) {
           if (!mentionMatch || String(pi.profileName || '').toLowerCase().includes(mentionMatch)) {
             mCandidates.push({ kind: 'prod', id: pi.profileId + '::' + pi.image, title: pi.profileName, image: pi.image, tag: '产品图' });
-          }
-        });
-        bgPool.slice(0, 10).forEach(function (bg) {
-          if (!mentionMatch || String(bg.name || '').toLowerCase().includes(mentionMatch)) {
-            mCandidates.push({ kind: 'bg', id: bg.id, title: bg.name || '实拍背景', image: bg.image, tag: '背景图' });
           }
         });
         if (mCandidates.length > 0) {
@@ -4021,8 +4076,6 @@
           + '<div class="ea-dsh-pal-sec">添加</div>'
           + palRow('data-dash-add-action="live"', palIcons.live, '参考 Live', 'live', '上传或导入实况图 / 视频到素材库')
           + palRow('data-dash-add-action="product"', palIcons.product, '产品', 'product', '上传产品实拍图用于换产品参考')
-          + palRow('data-dash-add-action="bg"', palIcons.bg, '背景', 'background', '上传实拍空场景图到背景库')
-          + palRow('data-dash-add-action="hand"', palIcons.hand, '手模', 'hand', '上传手部参考图到手模库')
           + '<div class="ea-dsh-pal-sec">指令</div>'
           + palRow('data-dash-slash="cmd:立即巡航"', palIcons.patrol, '巡航', 'patrol', '立即执行一轮自动驾驶巡航')
           + palRow('data-dash-slash="cmd:同步数据"', palIcons.sync, '同步', 'sync', '抓取' + channelText('与') + '最新曝光与出单')
@@ -4139,10 +4192,10 @@
           + swBodyHtml + '</div>';
       }
 
-      // Mode dropdown menu
+      // Mode dropdown menu (极简主义：首屏仅保留「智能指令 | 换产品」两条最高 ROI 模式)
       var modeMenuHtml = dc.modeMenuOpen
         ? '<div id="eaDashModeMenu" class="ea-dsh-menu" style="left:38px">'
-          + ['auto', 'product_only', 'bg_only', 'hand_only'].map(function (mk) {
+          + ['auto', 'product_only'].map(function (mk) {
             var mm = modeMetaMap[mk];
             return '<button type="button" class="ea-dsh-menu-item' + (dc.mode === mk ? ' active' : '') + '" data-dash-set-mode="' + mk + '">'
               + '<span style="display:inline-flex;align-items:center;gap:7px">' + mm.icon + '<span>' + mm.label + '</span></span>'
@@ -4265,7 +4318,7 @@
               : '')
             + (timelineItems.length > 0
               ? timelineItems.map(function (it) {
-                var timeStr = it.ts ? it.ts.slice(11, 19) : '--:--';
+                var timeStr = it.ts ? fmtLocalTime(it.ts, true) : '--:--';
                 if (it.kind === 'task') {
                   return '<div style="display:flex;align-items:center;justify-content:space-between;gap:10px;padding:9px 14px;border-bottom:1px solid #f4f4f5;font-size:12px">'
                     + '<div style="display:flex;align-items:center;gap:8px;min-width:0;flex:1">'
@@ -4276,6 +4329,7 @@
                     + (it.msg ? '<span style="color:#71717a;font-size:11.5px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">' + esc(it.msg) + '</span>' : '')
                     + '</div></div>'
                     + '<div style="display:flex;align-items:center;gap:4px;flex-shrink:0">'
+                    + (it.canRetry ? '<button type="button" class="ea-btn ghost xs" data-retry-failed-task="' + esc(it.taskId) + '" title="从断点重试">重试</button>' : '')
                     + '<button type="button" class="ea-btn ghost xs" data-open-task-session="' + esc(it.taskId) + '">查看</button>'
                     + (it.isActive ? '<button type="button" class="ea-btn ghost xs" data-cancel-gen-task="' + esc(it.taskId) + '" title="取消任务">×</button>' : '')
                     + '</div></div>';
@@ -4350,8 +4404,9 @@
             }
             var staticCoverImg = (linkedNote && Array.isArray(linkedNote.images) && linkedNote.images[0]) || q.image || '001.jpg';
             var showCoverVid = Boolean(coverVid && !isStaticFilterView);
-            var isLiveNote = Boolean(coverVid);
-            var typeLabel = isLiveNote ? '实况' : '图文';
+            var isVideoNote = Boolean(linkedNote && (linkedNote.paradigm === '主图视频笔记' || (!linkedNote.hasLivePhoto && coverVid)));
+            var isLiveNote = Boolean(coverVid && !isVideoNote);
+            var typeLabel = isVideoNote ? '视频' : (isLiveNote ? '实况' : '图文');
             var noteKindLabel = (linkedNote && linkedNote.noteType === 'organic') ? '非挂车' : '挂车';
 
             var hoverSecondary = '';
@@ -4373,6 +4428,7 @@
             else if (q.publishStatus === 'waiting_auth') abnormalBadge = '<span class="ea-case-live-badge" style="left:auto;right:10px;top:auto;bottom:10px;background:rgba(180,83,9,.88)">待验证</span>';
             else if (q.publishStatus === 'failed') abnormalBadge = '<span class="ea-case-live-badge" style="left:auto;right:10px;top:auto;bottom:10px;background:rgba(220,38,38,.88)" title="' + esc(q.publishError || '失败') + '">失败</span>';
             else if (!q.qcPassed) abnormalBadge = '<span class="ea-case-live-badge" style="left:auto;right:10px;top:auto;bottom:10px;background:rgba(220,38,38,.88)" title="' + esc(q.qcError || '校验未通过') + '">未过检</span>';
+            else if (isVideoNote) abnormalBadge = '<span class="ea-case-live-badge" style="left:auto;right:10px;top:auto;bottom:10px;background:rgba(24,24,27,.76)">视频</span>';
 
             return '<div class="ea-case-card" ' + openAttr + ' style="' + (q.checked ? 'outline:2px solid #18181b;outline-offset:1px' : '') + '">'
               + '<div class="ea-case-cover">'
@@ -4381,7 +4437,7 @@
                 : '<img src="' + esc(mediaUrl(staticCoverImg)) + '" alt="" />')
               + abnormalBadge
               + (q.publishStatus === 'pending_claim' ? '' : '<button type="button" class="ea-media-chk' + (q.checked ? ' checked' : '') + '" data-chk-queue-btn="' + esc(q.id) + '">' + (q.checked ? '✓' : '') + '</button>')
-              + (q.publishStatus !== 'publishing' ? '<button type="button" class="ea-case-del" data-del-queue="' + esc(q.id) + '" title="移出">' + ICONS.x + '</button>' : '')
+              + (q.publishStatus !== 'publishing' ? '<button type="button" class="ea-case-del" data-del-queue="' + esc(q.id) + '" title="删除">' + ICONS.x + '</button>' : '')
               + '<div class="ea-case-hover">'
               + '<button type="button" class="ea-case-pill detail" ' + openAttr + '>详情</button>'
               + hoverSecondary
@@ -4517,6 +4573,9 @@
           }).join('')
           : '<div class="ea-empty">暂无赢家记录（出单且 GPM ≥ 账号基准后自动入榜，输家自然淘汰不建黑名单）</div>');
       } else if (ui.raceView === 'redlines') {
+        var factors = Array.isArray(d.promptFactors) ? d.promptFactors : [];
+        var scopeLblMap = { copy: '文案', live_gen: '生图', assemble: '组装' };
+        var statusLblMap = { hard: '已生效', soft: '软注入', observing: '观察中' };
         bodyHtml = '<div style="padding:16px 20px;display:flex;flex-direction:column;gap:14px">'
           + '<div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">'
           + '<input id="eaRedlinePhraseInput" type="text" class="ea-input" style="width:220px" maxlength="40" placeholder="输入平台违规处罚表达（永久禁用）" />'
@@ -4537,7 +4596,45 @@
                   + '</div>';
               }).join('')
               + '</div>'
-            : '<div class="ea-empty" style="padding:20px 0">暂无自定义红线词（系统内置广告法极限词已默认全局拦截）</div>')
+            : '<div class="ea-empty" style="padding:14px 0">暂无自定义红线词（系统内置广告法极限词已默认全局拦截）</div>')
+          + '<div style="border-top:1px solid #f4f4f5;padding-top:14px;display:flex;flex-direction:column;gap:10px">'
+          + '<div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap">'
+          + '<span style="font-size:12px;font-weight:600;color:#18181b">提示词进化因子 <span class="ea-mono" style="font-weight:400;color:#a1a1aa">(' + factors.length + ')</span></span>'
+          + '<span style="font-size:11px;color:#71717a">由 CTR/GPM 与人工操作自动沉淀（n≥3 软注入，n≥8 硬生效；每次仅注入 Top3 正/负向）</span>'
+          + '</div>'
+          + '<div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">'
+          + '<select id="eaFactorScopeSel" class="ea-input" style="width:76px;height:30px;padding:0 6px;font-size:12px"><option value="copy">文案</option><option value="live_gen">生图</option><option value="assemble">组装</option></select>'
+          + '<select id="eaFactorLockSel" class="ea-input" style="width:76px;height:30px;padding:0 6px;font-size:12px"><option value="pin">正向</option><option value="ban">负向</option></select>'
+          + '<input id="eaFactorDirectiveInput" type="text" class="ea-input" style="flex:1;min-width:200px;height:30px;font-size:12px" maxlength="48" placeholder="手工新增提示词因子（如：标题带实测二字 / 严禁写复古滤镜）" />'
+          + '<button type="button" id="eaAddFactorBtn" class="ea-btn primary xs" style="height:30px">添加</button>'
+          + '</div>'
+          + (factors.length
+            ? '<div style="display:flex;flex-direction:column;gap:6px">'
+              + factors.slice(0, 24).map(function (f) {
+                var isPos = f.locked === 'pin' || (f.locked !== 'ban' && f.polarity === 'positive');
+                var stTxt = f.locked === 'pin' ? '已锁定' : (f.locked === 'ban' ? '已禁用' : (statusLblMap[f.status] || '观察中'));
+                var metricBits = ['样本 ' + Number(f.trials || 0).toFixed(1), '置信 ' + Math.round(Number(f.confidence || 0) * 100) + '%'];
+                if (Number(f.avgCtr || 0) > 0) metricBits.push('CTR ' + Number(f.avgCtr).toFixed(1) + '%');
+                if (Number(f.avgCes || 0) > 0) metricBits.push('CES ' + Math.round(Number(f.avgCes)));
+                if (Number(f.avgGpm || 0) > 0) metricBits.push('GPM ¥' + Number(f.avgGpm).toFixed(0));
+                return '<div style="display:flex;align-items:center;justify-content:space-between;gap:10px;padding:7px 10px;border:1px solid ' + (isPos ? '#d1fae5' : '#fee2e2') + ';background:' + (isPos ? '#f0fdf4' : '#fef2f2') + ';border-radius:8px;font-size:12px">'
+                  + '<div style="display:flex;flex-direction:column;gap:2px;min-width:0;flex:1">'
+                  + '<div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">'
+                  + '<span class="ea-tag ' + (isPos ? 'ok' : 'err') + '">' + (isPos ? '正向' : '负向') + ' · ' + esc(stTxt) + '</span>'
+                  + '<span class="ea-tag sub">' + esc(scopeLblMap[f.scope] || '文案') + '</span>'
+                  + '<strong style="color:#18181b">' + esc(f.directive || f.label) + '</strong>'
+                  + '</div>'
+                  + '<div class="ea-mono" style="font-size:11px;color:#71717a">' + esc(metricBits.join(' · ')) + (f.lastReason ? (' · ' + esc(f.lastReason)) : '') + '</div>'
+                  + '</div>'
+                  + '<div style="display:flex;align-items:center;gap:4px;flex-shrink:0">'
+                  + '<button type="button" class="ea-btn ghost xs" data-lock-factor="' + esc(f.id) + '" data-lock-mode="' + (f.locked === 'pin' ? 'none' : 'pin') + '" title="锁定为正向必用">' + (f.locked === 'pin' ? '解锁' : '锁定') + '</button>'
+                  + '<button type="button" class="ea-btn ghost xs" data-lock-factor="' + esc(f.id) + '" data-lock-mode="' + (f.locked === 'ban' ? 'none' : 'ban') + '" title="禁用为负向避坑">' + (f.locked === 'ban' ? '解禁' : '禁用') + '</button>'
+                  + '<button type="button" class="ea-btn ghost xs" data-del-factor="' + esc(f.id) + '" title="删除因子">×</button>'
+                  + '</div></div>';
+              }).join('')
+              + '</div>'
+            : '<div class="ea-empty" style="padding:14px 0">暂无沉淀因子（同步 CTR/GPM 数据或使用移出/重组装/入相册后自动积累）</div>')
+          + '</div>'
           + '</div>';
       } else {
         var list = d.raceMetrics.filter(function (r) {
@@ -4642,15 +4739,25 @@
             } else if (isOrphan) {
               metaParts.push('<span style="color:#b45309">档案已删</span>');
             }
+            var cesScoreVal = Math.round(Number(r.likes || 0) * 1 + Number(r.saves || 0) * 1 + Number(r.comments || 0) * 4 + Number(r.shares || 0) * 4);
+            if (cesScoreVal > 0) {
+              metaParts.push('<span class="ea-mono" style="color:#059669" title="小红书 CES 互动分 = 赞×1 + 藏×1 + 评×4 + 转×4">CES ' + cesScoreVal + '</span>');
+            }
             metaParts.push('<span class="ea-mono" style="color:#a1a1aa">T+' + Number(r.daysOnline || 0) + '</span>');
 
             var expNum = Number(r.exposure || 0);
             var browseNum = Number(r.browse || 0);
+            var ctrRawNum = Number(r.ctr || 0);
+            var ctrNum = ctrRawNum > 0
+              ? (ctrRawNum <= 1 ? Math.round(ctrRawNum * 10000) / 100 : ctrRawNum)
+              : (expNum > 0 && browseNum > 0 ? Math.min(100, Math.round((browseNum / expNum) * 10000) / 100) : 0);
             var proxyView = !isVideo && expNum <= 0 && browseNum > 0;
             var statReachNum = proxyView ? browseNum : expNum;
             var gmvNum = Number(r.gmv || 0);
             var gpmNum = Number(r.gpm || 0);
             var expText = statReachNum.toLocaleString();
+            var ctrText = ctrNum > 0 ? (ctrNum.toFixed(1) + '%') : '—';
+            var ctrTitle = ctrRawNum > 0 ? '封面点击率（CTR）' : (ctrNum > 0 ? '封面点击率（按 观看 ÷ 曝光 计算）' : '暂无封面点击率（需同步曝光/点击率）');
             var gmvText = gmvNum > 0 ? ('¥' + (gmvNum >= 100 ? Math.round(gmvNum) : gmvNum.toFixed(1))) : '—';
             var gpmText = gpmNum > 0 ? ('¥' + gpmNum.toFixed(1)) : '—';
             var isProxyGpm = Boolean(gv.reachIsProxy) || proxyView;
@@ -4665,6 +4772,7 @@
               + '</div>'
               + '<div class="ea-race-stats">'
               + '<div class="ea-race-stat"><span class="ea-mono ea-race-stat-val' + (statReachNum > 0 ? '' : ' muted') + '"' + (proxyView ? ' title="代理指标：千帆 browse_num（观看），非曝光"' : '') + '>' + expText + '</span><span class="ea-race-stat-lbl">' + (isVideo ? '播放' : (proxyView ? '观看*' : '曝光')) + '</span></div>'
+              + '<div class="ea-race-stat"><span class="ea-mono ea-race-stat-val' + (ctrNum >= 10 ? ' win' : (ctrNum > 0 ? '' : ' muted')) + '" title="' + esc(ctrTitle) + '">' + ctrText + '</span><span class="ea-race-stat-lbl" title="' + esc(ctrTitle) + '">CTR</span></div>'
               + '<div class="ea-race-stat"><span class="ea-mono ea-race-stat-val' + (gmvNum > 0 ? '' : ' muted') + '">' + gmvText + '</span><span class="ea-race-stat-lbl">成交</span></div>'
               + '<div class="ea-race-stat"><span class="ea-mono ea-race-stat-val' + (isWinnerRow ? ' win' : (gpmNum > 0 ? '' : ' muted')) + '"' + (gpmProxyTitle ? ' title="' + esc(gpmProxyTitle) + '"' : '') + '>' + gpmText + '</span><span class="ea-race-stat-lbl"' + (gpmProxyTitle ? ' title="' + esc(gpmProxyTitle) + '"' : '') + '>GPM' + (isProxyGpm ? '*' : '') + '</span></div>'
               + '</div>'
@@ -4706,16 +4814,31 @@
     function renderAssetsTab(d) {
       var viralCases = Array.isArray(d.viralRefs) ? d.viralRefs : [];
       var mediaAssetsList = Array.isArray(d.mediaAssets) ? d.mediaAssets : [];
-      var isMediaTab = ui.assetsSubTab === 'media';
-      var isCasesTab = ui.assetsSubTab === 'cases' || ui.assetsSubTab === 'scenes';
-      var assetsSubNavs = getUiCfg(d).subNavs.assets;
+      var curSub = ui.assetsSubTab || 'products';
+      if (curSub === 'scenes') curSub = 'cases';
+      if (curSub === 'model' || curSub === 'platform') curSub = 'system';
+      var isMediaTab = curSub === 'media';
+      var isCasesTab = curSub === 'cases';
+      var isSystemTab = curSub === 'system';
+      var cfgNavItems = [
+        { key: 'products', label: '产品', count: d.baseProfiles.length },
+        { key: 'cases', label: '案例', count: viralCases.length },
+        { key: 'media', label: '素材', count: mediaAssetsList.length },
+        { key: 'system', label: '系统', count: null },
+      ];
       var subSegHtml = '<div class="ea-seg">'
-        + assetsSubNavs.map(function (sn) {
-          var isAct = sn.key === 'media' ? isMediaTab : (sn.key === 'cases' ? isCasesTab : (!isMediaTab && !isCasesTab));
-          var cnt = sn.key === 'media' ? mediaAssetsList.length : (sn.key === 'cases' ? viralCases.length : d.baseProfiles.length);
-          return '<button type="button" class="ea-seg-btn ' + (isAct ? 'active' : '') + '" data-assets-sub="' + esc(sn.key) + '">' + esc(sn.label) + ' <span class="ea-mono" style="opacity:.7">' + cnt + '</span></button>';
+        + cfgNavItems.map(function (sn) {
+          var isAct = sn.key === curSub || (sn.key === 'products' && !isMediaTab && !isCasesTab && !isSystemTab);
+          return '<button type="button" class="ea-seg-btn ' + (isAct ? 'active' : '') + '" data-assets-sub="' + esc(sn.key) + '">'
+            + esc(sn.label)
+            + (sn.count !== null ? (' <span class="ea-mono" style="opacity:.7">' + sn.count + '</span>') : '')
+            + '</button>';
         }).join('')
         + '</div>';
+
+      if (isSystemTab) {
+        return renderInlineConfigSection(d, 'system', subSegHtml);
+      }
 
       if (isMediaTab) {
         var mTypeF = ui.mediaTypeFilter || 'all';
@@ -4752,14 +4875,13 @@
         var assembleBarHtml = allSelectedIds.length > 0
           ? '<div id="eaMediaAssembleBar" class="ea-float-dock">'
             + '<span style="font-size:12px;font-weight:600;color:#fff;padding-right:2px">已选 ' + allSelectedIds.length + '</span>'
-            + '<button type="button" id="eaMediaAssembleNoteBtn" class="ea-dock-btn primary" ' + (ui.mediaAssembling ? 'disabled' : '') + ' title="0积分组图文">组图文</button>'
-            + '<button type="button" id="eaMediaStitchVideoBtn" class="ea-dock-btn" ' + (ui.mediaAssembling || selectedVideoCount < 2 ? 'disabled' : '') + ' title="0积分拼视频">拼视频</button>'
-            + '<button type="button" id="eaMediaApplyProductBtn" class="ea-dock-btn" ' + (ui.mediaAssembling || !inferredPid ? 'disabled' : '') + ' title="装入产品主图">装主图</button>'
+            + '<button type="button" id="eaMediaAssembleNoteBtn" class="ea-dock-btn primary" ' + (ui.mediaAssembling ? 'disabled' : '') + ' title="AI 爆款文案组装本品实况图文">组图文</button>'
             + '<button type="button" id="eaMediaImportPhotosBtn" class="ea-dock-btn" ' + (ui.mediaPhotosImporting ? 'disabled' : '') + ' title="导入照片 App">'
             + (ui.mediaPhotosImporting ? '入库中' : '入相册')
             + '</button>'
+            + '<button type="button" id="eaMediaBatchDelBtn" class="ea-dock-btn danger" title="删除已选素材">删除</button>'
             + '<div class="ea-dock-more-wrap">'
-            + '<button type="button" id="eaMediaDockMoreBtn" class="ea-dock-btn" style="padding:6px 10px" title="更多操作（切换产品 / 导出 / 删除）">···</button>'
+            + '<button type="button" id="eaMediaDockMoreBtn" class="ea-dock-btn" style="padding:6px 10px" title="更多操作（切换产品 / 拼视频 / 装主图 / 导出）">···</button>'
             + (ui.mediaDockMoreOpen
               ? '<div class="ea-dock-pop">'
                 + ((d.baseProfiles || []).length > 0
@@ -4771,8 +4893,9 @@
                     + '</select>'
                   : '')
                 + '<div class="ea-dock-pop-row">'
+                + '<button type="button" id="eaMediaStitchVideoBtn" class="ea-dock-btn" ' + (ui.mediaAssembling || selectedVideoCount < 2 ? 'disabled' : '') + ' title="0积分拼视频">拼视频</button>'
+                + '<button type="button" id="eaMediaApplyProductBtn" class="ea-dock-btn" ' + (ui.mediaAssembling || !inferredPid ? 'disabled' : '') + ' title="装入产品主图">装主图</button>'
                 + '<button type="button" id="eaMediaExportBtn" class="ea-dock-btn" ' + (ui.mediaExporting ? 'disabled' : '') + '>' + (ui.mediaExporting ? '导出中' : '导出') + '</button>'
-                + '<button type="button" id="eaMediaBatchDelBtn" class="ea-dock-btn danger">删除</button>'
                 + '</div>'
                 + '</div>'
               : '')
@@ -4915,7 +5038,7 @@
                 + '</div>';
             }).join('')
             + '</div>'
-          : '<div class="ea-card"><div class="ea-empty">暂无图文案例 — 在上方粘贴抖音或小红书图文分享口令/链接，点「添加」即可经 Ego Lite 抓取</div></div>';
+          : '<div class="ea-card"><div class="ea-empty">暂无图文案例 — 在上方粘贴' + (hasPlatform('douyin') ? '抖音或小红书' : '小红书') + '图文分享口令/链接，点「添加」即可经 Ego Lite 抓取</div></div>';
 
         return '<section style="display:flex;flex-direction:column;gap:16px">'
           + '<div class="ea-toolbar">'
@@ -4926,7 +5049,7 @@
           + '<button type="button" class="ea-case-filter-tab ' + (mediaF === 'image' ? 'active' : '') + '" data-case-media="image">图片</button>'
           + '<button type="button" class="ea-case-filter-tab ' + (mediaF === 'live' ? 'active' : '') + '" data-case-media="live">实况图</button>'
           + '</div>'
-          + '<input id="eaCaseUrlInput" type="text" class="ea-input" style="flex:1;min-width:200px;max-width:420px" placeholder="粘贴抖音或小红书图文分享口令 / 链接…" value="' + esc(ui.caseImportInput || '') + '" ' + (ui.caseImporting ? 'disabled' : '') + ' />'
+          + '<input id="eaCaseUrlInput" type="text" class="ea-input" style="flex:1;min-width:200px;max-width:420px" placeholder="粘贴' + (hasPlatform('douyin') ? '抖音或小红书' : '小红书') + '图文分享口令 / 链接…" value="' + esc(ui.caseImportInput || '') + '" ' + (ui.caseImporting ? 'disabled' : '') + ' />'
           + '</div>'
           + '<div class="ea-toolbar-r">'
           + '<button type="button" id="eaPatrolCasesBtn" class="ea-btn" ' + (ui.casePatrolling ? 'disabled' : '') + ' title="自动巡检小红书案例">'
@@ -4971,6 +5094,7 @@
               + '</div>'
               + '<div class="ea-case-foot">'
               + '<div class="ea-case-chip-row">'
+              + (p.isTemplate ? '<span class="ea-case-chip" style="background:#eef2ff;color:#4338ca;border-color:#c7d2fe">模版</span>' : '')
               + platformBadgeHtml(p.platform, '商品')
               + '<span class="ea-case-chip">' + esc(pubText) + '</span>'
               + (priceChip ? '<span class="ea-case-chip">' + esc(priceChip) + '</span>' : '')
@@ -4990,7 +5114,7 @@
         + '<input id="eaProdSearch" type="text" class="ea-input" style="width:220px" placeholder="搜索产品编码 / 商品标题..." value="' + esc(ui.prodSearch) + '" />'
         + '</div>'
         + '<div class="ea-toolbar-r">'
-        + '<button type="button" id="eaSyncShopProductsBtn" class="ea-btn" title="从抖店或小红书千帆店铺同步商品档案">' + ICONS.refresh + '<span>同步</span></button>'
+        + '<button type="button" id="eaSyncShopProductsBtn" class="ea-btn" title="从' + esc(channelText('或')) + '店铺同步商品档案">' + ICONS.refresh + '<span>同步</span></button>'
         + '<button type="button" id="eaAddProfileBtn" class="ea-btn primary" title="上传本地实拍图新建产品档案">' + ICONS.plus + '<span>新增</span></button>'
         + '</div>'
         + '</div>'
@@ -5009,6 +5133,17 @@
       var baseName = (baseSet && baseSet.name) || '套图1';
       var mainImgs = resolved.mainImages;
       var detailImgs = resolved.detailImages;
+      // SKU 默认优先展示主图中的「裸壳图」，若未标注裸壳图则回退到首图
+      var defaultSkuImg = (function () {
+        var metaMap = (p && p.imageMeta && typeof p.imageMeta === 'object') ? p.imageMeta : {};
+        for (var mi = 0; mi < mainImgs.length; mi += 1) {
+          var f = mainImgs[mi];
+          var m = metaMap[f] || {};
+          var desc = [m.role || '', Array.isArray(m.tags) ? m.tags.join(' ') : '', String(f || '')].join(' ');
+          if (/裸壳|单壳|空壳|裸机壳|白底/i.test(desc)) return f;
+        }
+        return mainImgs[0] || '001.jpg';
+      }());
       var effVideo = resolved.mainVideo;
       var effVideoCover = resolved.mainVideoCover;
       var specs = p.specs || [];
@@ -5021,7 +5156,7 @@
       if (isVideoPreview) {
         heroBadge = resolved.inheritVideo ? ('主图视频 · 沿用' + baseName) : '主图视频';
       } else if (ui.pePreviewSource === 'sku' && selSpec) {
-        heroSrc = selSpec.previewImg || mainImgs[0] || '';
+        heroSrc = selSpec.previewImg || defaultSkuImg;
         heroBadge = 'SKU · ' + selSpec.color;
       } else {
         heroSrc = mainImgs[heroIdx] || '';
@@ -5051,6 +5186,8 @@
       var ownSpecCount = uniqueSpecColors.filter(function (c) { return Boolean(c.ownImg); }).length;
 
       function renderSetPillsHtml(barScope) {
+        // 仅启用小红书单平台且商品只有 1 套底图时，隐藏多套图切换/新建栏，减少心智负担（底层 imageSets 保持兼容）
+        if (!hasPlatform('douyin') && imageSets.length <= 1) return '';
         return '<div class="ea-set-bar">'
           + imageSets.map(function (s) {
             var isAct = activeSet && s.id === activeSet.id;
@@ -5213,12 +5350,9 @@
             : '<span class="ea-tag">未发布</span>')
         + '</div>'
         + '<div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;font-size:12px">'
-        + '<span style="color:#a1a1aa">编码</span>'
-        + '<input id="eaPeCode" type="text" class="ea-inline-input ea-mono" style="width:150px" value="' + esc(p.code) + '" />'
-        + '<span style="color:#a1a1aa">底价 ¥</span>'
-        + '<input id="eaPeMinPrice" type="number" step="0.5" min="1" class="ea-inline-input ea-mono" style="width:62px" value="' + esc(p.minPrice) + '" />'
+        + '<button type="button" id="eaToggleTemplateBtn" class="ea-btn" style="' + (p.isTemplate ? 'border-color:#c7d2fe;background:#eef2ff;color:#4338ca' : '') + '" title="' + (p.isTemplate ? '已设为默认模版（点击取消）' : '设为新增商品默认模版') + '">' + (p.isTemplate ? '已模版' : '设模版') + '</button>'
         + '<button type="button" class="ea-btn" data-replicate-profile="' + esc(p.id) + '" title="基于当前产品打开实况图文复刻窗口">' + ICONS.sparkles + '<span>复刻</span></button>'
-        + '<button type="button" id="eaListProductBtn" class="ea-btn" data-list-profile="' + esc(p.id) + '" title="将当前商品上架到小红书店铺或抖店">' + ICONS.send + '<span>上架</span></button>'
+        + '<button type="button" id="eaListProductBtn" class="ea-btn" data-list-profile="' + esc(p.id) + '" title="将当前商品上架到' + esc(channelText('或')) + '店铺">' + ICONS.send + '<span>上架</span></button>'
         + '<button type="button" id="eaSavePdpBtn" class="ea-btn primary">保存</button>'
         + '</div></div>'
         + '<input id="eaPeMainImgInput" type="file" accept="image/*" multiple style="display:none" />'
@@ -5290,7 +5424,7 @@
           var activeHeroFile = (!isVideoPreview && ui.pePreviewSource !== 'sku' && mainImgs[heroIdx]) ? mainImgs[heroIdx] : '';
           if (!activeHeroFile) return '';
           var curMeta = (p.imageMeta && p.imageMeta[activeHeroFile]) || { role: '', tags: [] };
-          var roleOpts = ['细节特写', '结构防护', '上机实拍', '配色展示', '手持场景', '对比实拍'];
+          var roleOpts = ['上机背面', '音量键侧面', '相机键侧面', '底部孔位', '上机正面', '裸壳图'];
           return '<div style="margin-top:8px;padding:8px 10px;border-radius:8px;background:#fafafa;border:1px solid #f4f4f5;display:flex;flex-direction:column;gap:6px">'
             + '<div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">'
             + '<span style="font-size:11px;color:#71717a">图' + (heroIdx + 1) + '角色</span>'
@@ -5306,19 +5440,21 @@
 
         + '<div style="display:flex;flex-direction:column;gap:18px;font-size:12px">'
         + '<div>'
-        + '<div style="position:relative">'
-        + '<textarea id="eaPeTitle" rows="2" maxlength="60" class="ea-pdp-title">' + esc(p.title) + '</textarea>'
-        + '<span id="eaPeTitleCnt" class="ea-mono" style="position:absolute;right:4px;bottom:6px;font-size:10px;color:#a1a1aa">' + (p.title || '').length + '/60</span>'
-        + '</div>'
+        + '<div class="ea-ai-input-wrap">'
+        + '<textarea id="eaPeTitle" rows="2" maxlength="60" class="ea-pdp-title ' + (ui.aiPolishFlash === 'product:title' ? 'ea-ai-flash' : '') + '" style="padding-right:76px">' + esc(p.title) + '</textarea>'
+        + '<span class="ea-ai-input-tools ta" style="right:6px;bottom:6px">'
+        + '<span id="eaPeTitleCnt" class="ea-ai-char-cnt">' + (p.title || '').length + '/60</span>'
+        + '<button type="button" class="ea-ai-orb-btn" data-ai-polish-scope="product" data-ai-polish-field="title" ' + (ui.aiPolishLoading ? 'disabled' : '') + ' title="AI 重新生成商品标题（颜色+产品+适用机型+风格+材质工艺+款式）">' + (ui.aiPolishLoading === 'product:title' ? ICONS.loader : 'AI') + '</button>'
+        + '</span></div>'
         + '<div style="font-size:11px;color:#a1a1aa;display:flex;gap:8px">'
         + '<span>' + esc(p.category) + '</span><span>·</span><span>点击标题、价格或库存可直接修改</span>'
         + '</div></div>'
 
         + '<div class="ea-price-bar">'
-        + '<div style="display:flex;align-items:baseline;gap:4px">'
+        + '<div style="display:flex;align-items:baseline;gap:4px;flex-wrap:wrap">'
         + '<span style="font-size:12px;font-weight:600;color:#e11d48">¥</span>'
         + '<span class="ea-mono ea-price-big">' + displayPrice.toFixed(2) + '</span>'
-        + '<span style="font-size:11px;color:#a1a1aa;margin-left:4px">起 · 底价保护 ¥' + Number(p.minPrice || 0).toFixed(1) + '</span>'
+        + '<span style="font-size:11px;color:#a1a1aa;margin-left:4px;display:inline-flex;align-items:center;gap:2px">起 · 底价保护 ¥<input id="eaPeMinPrice" type="number" step="0.5" min="1" class="ea-inline-input ea-mono" style="width:58px;font-size:11px;color:#52525b;padding:1px 4px" value="' + esc(p.minPrice) + '" title="点击直接修改底价保护" /></span>'
         + '</div>'
         + '<span class="ea-mono" style="font-size:11px;color:#71717a">总库存 ' + totalStock.toLocaleString() + ' 件</span>'
         + '</div>'
@@ -5347,7 +5483,7 @@
             + '</div>'
             + '<div class="ea-sku-chips">'
             + visibleColors.map(function (item) {
-              var skuSrc = item.previewImg || mainImgs[0] || '001.jpg';
+              var skuSrc = item.previewImg || defaultSkuImg;
               var isAct = activeColor ? (item.color === activeColor) : (item.firstIdx === selSkuIdx);
               return '<button type="button" class="ea-sku-chip ' + (isAct ? 'active' : '') + '" data-pick-sku="' + item.firstIdx + '">'
                 + '<span class="ea-sku-chip-img"><img src="' + esc(mediaUrl(skuSrc)) + '" alt="" /></span>'
@@ -5373,7 +5509,7 @@
             + '</div></div>'
             + '<div class="ea-spec-list">'
             + visibleSpecs.map(function (sp, idx) {
-              var skuSrc = sp.previewImg || mainImgs[0] || '001.jpg';
+              var skuSrc = sp.previewImg || defaultSkuImg;
               var lowPrice = Number(sp.price) < Number(p.minPrice);
               return '<div class="ea-spec-row ' + (idx === selSkuIdx ? 'active' : '') + '">'
                 + '<div style="display:flex;align-items:center;gap:10px;min-width:0;flex:1">'
@@ -5393,12 +5529,12 @@
         + '</div></div>'
 
         + (function () {
-          var activePeTab = ui.peSubTab === 'detail' ? 'detail' : 'selling';
+          var activePeTab = ui.peSubTab === 'selling' ? 'selling' : 'detail';
           return '<div class="ea-card" style="border-radius:12px">'
             + '<div class="ea-subtabs">'
             + '<div style="display:flex;gap:24px">'
-            + '<button type="button" class="ea-subtab ' + (activePeTab === 'selling' ? 'active' : '') + '" data-pe-tab="selling">卖点<span class="ea-mono ea-tab-cnt">' + ((p.sellingPoints || []).length) + '</span></button>'
             + '<button type="button" class="ea-subtab ' + (activePeTab === 'detail' ? 'active' : '') + '" data-pe-tab="detail">详情</button>'
+            + '<button type="button" class="ea-subtab ' + (activePeTab === 'selling' ? 'active' : '') + '" data-pe-tab="selling">标签<span class="ea-mono ea-tab-cnt">' + ((p.sellingPoints || []).length) + '</span></button>'
             + '</div>'
             + (activePeTab === 'detail'
               ? '<div style="display:flex;align-items:center;gap:8px">'
@@ -5408,47 +5544,58 @@
                 + '<button type="button" id="eaAutoFillAttrsBtn" class="ea-btn xs" ' + (ui.peAutoFilling ? 'disabled' : '') + '>'
                 + (ui.peAutoFilling ? ICONS.loader + '<span>填写中</span>' : ICONS.sparkles + '<span>自动填</span>')
                 + '</button></div>'
-              : '')
+              : '<div style="display:flex;align-items:center;gap:8px">'
+                + '<button type="button" class="ea-btn xs" data-ai-polish-scope="product" data-ai-polish-field="tags" ' + (ui.aiPolishLoading ? 'disabled' : '') + ' title="AI 重新生成分层商品标签（机型/颜色/材质工艺/风格/其他）">'
+                + (ui.aiPolishLoading === 'product:tags' ? ICONS.loader + '<span>生成中</span>' : ICONS.sparkles + '<span>自动标</span>')
+                + '</button></div>')
             + '</div>'
             + (activePeTab === 'selling'
-              ? '<div style="padding:24px;display:flex;flex-direction:column;gap:14px">'
-                + '<div style="display:flex;flex-wrap:wrap;gap:10px">'
-                + ((p.sellingPoints || []).length
-                  ? (p.sellingPoints || []).map(function (sp, idx) {
-                    return '<div class="ea-attr-card" style="display:inline-flex;align-items:center;gap:6px;padding:6px 10px;min-width:160px">'
-                      + '<input type="text" data-selling-idx="' + idx + '" maxlength="24" value="' + esc(sp) + '" style="margin-left:0;width:132px" />'
-                      + '<button type="button" class="ea-btn ghost xs" style="padding:2px 4px;color:#a1a1aa" data-del-selling="' + idx + '" title="删除卖点">×</button>'
-                      + '</div>';
-                  }).join('')
-                  : '<span style="font-size:12px;color:#a1a1aa">暂无卖点标签，请在下方添加</span>')
-                + '</div>'
-                + '<div style="display:flex;align-items:center;gap:8px;max-width:440px">'
-                + '<input id="eaNewSellingInput" type="text" class="ea-input" style="flex:1" maxlength="24" placeholder="输入卖点标签（如：镜头全包、高透耐黄变）" />'
-                + '<button type="button" id="eaAddSellingBtn" class="ea-btn primary xs">+ 添加</button>'
-                + '</div>'
-                + (function () {
-                  var aud = p.audienceProfile || null;
-                  var audTags = aud && Array.isArray(aud.audienceTags) && aud.audienceTags.length > 0
-                    ? aud.audienceTags
-                    : (aud && Array.isArray(aud.interestTopics) && aud.interestTopics.length > 0 ? aud.interestTopics : []);
-                  return '<div style="border-top:1px solid #f4f4f5;padding-top:14px;display:flex;flex-direction:column;gap:8px">'
-                    + '<div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">'
-                    + '<span class="ea-tag ok">人群标签</span>'
-                    + (audTags.length > 0
-                      ? audTags.map(function (tg, ti) {
-                        return '<span style="display:inline-flex;align-items:center;gap:4px;padding:2px 8px;border-radius:999px;background:#fafafa;border:1px solid #e4e4e7;font-size:12px;color:#18181b;font-weight:500">'
-                          + '<span>' + esc(tg) + '</span>'
-                          + '<button type="button" data-del-audience-tag="' + ti + '" style="border:0;background:none;padding:0;color:#a1a1aa;cursor:pointer;font-size:13px;line-height:1" title="移除标签">×</button>'
-                          + '</span>';
+              ? (function () {
+                var curTags = Array.isArray(p.sellingPoints) ? p.sellingPoints : [];
+                var curSet = {};
+                curTags.forEach(function (t) { curSet[String(t || '').trim()] = true; });
+                var tagLayers = [
+                  { key: 'model', label: '机型', presets: ['苹果18promax', '苹果18pm', 'iphone18promax'] },
+                  { key: 'color', label: '颜色', presets: ['勃艮第红', '酒红色', '透黑'] },
+                  { key: 'craft', label: '材质工艺', presets: ['软边硬背', '软壳', '硅胶', '全包防摔', '裸机感', '肤感', '镜头加高'] },
+                  { key: 'style', label: '风格', presets: ['高级感', '高颜值', '简约干净'] },
+                  { key: 'other', label: '其他', presets: ['手机壳推荐', '超薄', '高透', '不发黄'] },
+                ];
+                return '<div style="padding:20px 24px;display:flex;flex-direction:column;gap:16px">'
+                  + '<div style="display:flex;flex-direction:column;gap:8px">'
+                  + '<div style="display:flex;align-items:center;justify-content:space-between;gap:8px">'
+                  + '<span style="font-size:12px;font-weight:600;color:#18181b">已选标签 <span style="font-weight:400;color:#a1a1aa">(' + curTags.length + '/12)</span></span>'
+                  + '<div style="display:flex;align-items:center;gap:6px;width:280px;max-width:60%">'
+                  + '<input id="eaNewSellingInput" type="text" class="ea-input" style="flex:1;height:28px;font-size:12px;padding:0 10px" maxlength="60" placeholder="自定义标签（逗号分隔）" />'
+                  + '<button type="button" id="eaAddSellingBtn" class="ea-btn primary xs" style="height:28px;padding:0 10px">添加</button>'
+                  + '</div></div>'
+                  + '<div class="' + (ui.aiPolishFlash === 'product:tags' ? 'ea-ai-flash' : '') + '" style="display:flex;flex-wrap:wrap;gap:6px;min-height:26px;padding:4px 6px;margin:-4px -6px;border-radius:8px;border:1px solid transparent">'
+                  + (curTags.length
+                    ? curTags.map(function (sp, idx) {
+                      var wCh = Math.min(18, Math.max(4, String(sp || '').length + 2));
+                      return '<span style="display:inline-flex;align-items:center;gap:2px;height:25px;padding:0 7px 0 8px;border-radius:999px;background:#f4f4f5;border:1px solid #e4e4e7;font-size:11.5px;color:#18181b">'
+                        + '<span style="color:#a1a1aa;font-size:11px">#</span>'
+                        + '<input type="text" data-selling-idx="' + idx + '" maxlength="24" value="' + esc(sp) + '" style="border:0;background:transparent;outline:none;padding:0;margin:0;font-size:11.5px;color:#18181b;font-weight:500;font-family:inherit;width:' + wCh + 'ch" />'
+                        + '<button type="button" data-del-selling="' + idx + '" title="删除标签" style="border:0;background:none;padding:0 1px;color:#a1a1aa;cursor:pointer;font-size:13px;line-height:1">×</button>'
+                        + '</span>';
+                    }).join('')
+                    : '<span style="font-size:11.5px;color:#a1a1aa;line-height:25px">点击下方分层标签一键添加，或在右上角自定义输入</span>')
+                  + '</div></div>'
+                  + '<div style="border-top:1px solid #f4f4f5;padding-top:14px;display:flex;flex-direction:column;gap:10px">'
+                  + tagLayers.map(function (layer) {
+                    return '<div style="display:flex;align-items:center;gap:10px">'
+                      + '<span style="width:54px;flex-shrink:0;font-size:11.5px;font-weight:500;color:#71717a">' + esc(layer.label) + '</span>'
+                      + '<div style="display:flex;flex-wrap:wrap;gap:6px;flex:1">'
+                      + layer.presets.map(function (preset) {
+                        var on = Boolean(curSet[preset]);
+                        return '<button type="button" data-toggle-layered-tag="' + esc(preset) + '" style="height:24px;padding:0 9px;border-radius:999px;border:1px solid ' + (on ? '#18181b' : '#ececef') + ';background:' + (on ? '#18181b' : '#fafafa') + ';color:' + (on ? '#fff' : '#52525b') + ';font-size:11.5px;font-weight:' + (on ? '500' : '400') + ';cursor:pointer;font-family:inherit;display:inline-flex;align-items:center;gap:2px;transition:all .1s">'
+                          + '<span style="opacity:' + (on ? '.75' : '.55') + '">#</span>'
+                          + '<span>' + esc(preset) + '</span></button>';
                       }).join('')
-                      : '<span style="font-size:11px;color:#a1a1aa">生成时自动提炼，也可直接添加</span>')
-                    + '</div>'
-                    + '<div style="display:flex;align-items:center;gap:8px;max-width:440px">'
-                    + '<input id="eaAddAudienceTagInput" type="text" class="ea-input" style="flex:1" maxlength="60" placeholder="添加人群标签，逗号分隔（如：对镜拍、穿搭）" />'
-                    + '<button type="button" id="eaAddAudienceTagBtn" class="ea-btn xs">+ 标签</button>'
-                    + '</div></div>';
-                }())
-                + '</div>'
+                      + '</div></div>';
+                  }).join('')
+                  + '</div></div>';
+              }())
               : '<div style="padding:24px;display:flex;flex-direction:column;gap:20px">'
                   + '<div style="display:flex;flex-direction:column;gap:10px">'
                   + '<div style="display:flex;align-items:center;justify-content:space-between;gap:8px">'
@@ -5480,6 +5627,22 @@
                   + '<div class="ea-attr-card"><label>生产厂家</label><input class="' + flashCls + '" data-attr-name="生产厂家" value="' + esc(attrMap['生产厂家'] || '') + '" /></div>'
                   + '<div class="ea-attr-card"><label>品牌</label><input id="eaAttrBrand" value="' + esc(p.brand) + '" /></div>'
                   + '<div class="ea-attr-card"><label>短标题</label><input id="eaAttrShortTitle" maxlength="24" value="' + esc(p.shortTitle) + '" /></div>'
+                  + '<div class="ea-attr-card" style="grid-column:1 / -1;flex-direction:column;align-items:stretch;gap:8px;padding:10px 12px">'
+                  + '<div style="display:flex;align-items:center;justify-content:space-between;gap:8px">'
+                  + '<label style="margin:0">风格 <span style="font-weight:400;color:#a1a1aa">（上架同步填写，支持多个）</span></label>'
+                  + '</div>'
+                  + '<div style="display:flex;flex-wrap:wrap;gap:6px">'
+                  + ((Array.isArray(p.styles) && p.styles.length > 0 ? p.styles : []).map(function (st, si) {
+                    return '<span style="display:inline-flex;align-items:center;gap:4px;padding:3px 9px;border-radius:999px;background:#fafafa;border:1px solid #e4e4e7;font-size:12px;color:#18181b">'
+                      + '<span>' + esc(st) + '</span>'
+                      + '<button type="button" data-del-style-idx="' + si + '" style="border:0;background:none;padding:0;color:#a1a1aa;cursor:pointer;font-size:13px;line-height:1" title="移除风格">×</button>'
+                      + '</span>';
+                  }).join('') || '<span style="font-size:11px;color:#a1a1aa">暂无风格，请在下方添加</span>')
+                  + '</div>'
+                  + '<div style="display:flex;align-items:center;gap:8px;max-width:440px">'
+                  + '<input id="eaAddStyleInput" type="text" class="ea-input" style="flex:1;margin-left:0" maxlength="60" placeholder="添加风格，逗号分隔（如：极简风、小众、气质）" />'
+                  + '<button type="button" id="eaAddStyleBtn" class="ea-btn xs">+ 添加</button>'
+                  + '</div></div>'
                   + '</div></div>'
                   + '</div>')
             + '</div>';
@@ -5527,8 +5690,8 @@
         + '<div class="ea-pdp-top">'
         + '<div style="display:flex;align-items:center;gap:10px">'
         + '<button type="button" id="eaBackFromNote" class="ea-btn">' + ICONS.arrowLeft + '<span>返回</span></button>'
-        + '<span style="font-size:12px;font-weight:600">图文详情</span>'
-        + '<span class="ea-tag sub">带货图文 · 3:4</span>'
+        + '<span style="font-size:12px;font-weight:600">笔记详情</span>'
+        + '<span class="ea-tag sub">带货笔记 · 3:4</span>'
         + (n.publishStatus === 'published'
           ? '<span class="ea-tag ok">已发布' + ((n.xhsNoteId || n.douyinNoteId) ? ' · 作品ID ' + esc(n.xhsNoteId || n.douyinNoteId) : '') + '</span>'
           : n.publishStatus === 'delisted'
@@ -5546,6 +5709,9 @@
             + '</button>'
             + '<button type="button" class="ea-btn" data-promote-note-case="' + esc(n.id) + '" title="加入参考案例库">设为案例</button>'
           : '')
+        + '<button type="button" id="eaReassembleNoteBtn" class="ea-btn" ' + (ui.neReassembling ? 'disabled' : '') + ' title="基于关联商品与本品素材重新组装配图与文案">'
+        + (ui.neReassembling ? (ICONS.loader + '<span>组装中</span>') : (ICONS.sparkles + '<span>重组装</span>'))
+        + '</button>'
         + '<button type="button" id="eaNotePublishQrBtn" class="ea-btn" style="border-color:#fecdd3;background:#fff1f2;color:#e11d48;font-weight:600" title="手机扫码发布">发布码</button>'
         + '<button type="button" class="ea-btn" data-replicate-note="' + esc(n.id) + '">复刻</button>'
         + '<button type="button" class="ea-btn" data-republish-note="' + esc(n.id) + '">' + (n.publishStatus === 'published' ? '重发' : '发布') + '</button>'
@@ -6303,9 +6469,9 @@
                 + '</div>'
               : '')
             + '<div class="ea-composer-tools" style="flex-wrap:wrap">' + composerToolsHtml.replace(/<button[^>]*id="eaToggleAdvGenBtn"[^>]*>.*?<\/button>/, '')
-            + (!isZeroCreditReuse && curImageEditMode !== 'bg_only'
+            + (!isZeroCreditReuse && curImageEditMode !== 'bg_only' && hasPlatform('douyin')
               ? '<div style="display:inline-flex;align-items:center;gap:6px;margin-left:auto"><span style="font-size:11px;color:#71717a">字效</span><div class="ea-seg" style="padding:1px">'
-                + [['clean', '纯图'], ['xhs_note', '醒图'], ['douyin_punch', '抖音字'], ['douyin_pill', '红条'], ['tier_list', '排行'], ['scrapbook', '手账']].map(function (stOpt) {
+                + [['clean', '纯图'], ['xhs_note', '醒图'], ['douyin_punch', hasPlatform('douyin') ? '抖音字' : '醒目字'], ['douyin_pill', '红条'], ['tier_list', '排行'], ['scrapbook', '手账']].map(function (stOpt) {
                   var activeStyle = wizCopyObj.coverStyle || (m.contextRefs && m.contextRefs.coverStyle) || 'xhs_note';
                   return '<button type="button" class="ea-seg-btn sm ' + (activeStyle === stOpt[0] ? 'active' : '') + '" data-wiz-cover-style="' + stOpt[0] + '">' + stOpt[1] + '</button>';
                 }).join('')
@@ -7163,13 +7329,13 @@
             + (latestLog && !logsExpanded && task.status !== 'done'
               ? '<div class="ea-exec-live">'
                 + '<span class="ea-exec-live-msg" title="' + esc(latestLog.msg) + '">' + esc(latestLog.msg) + '</span>'
-                + '<span class="ea-mono" style="font-size:11px;color:#a1a1aa;flex-shrink:0">' + esc((latestLog.ts || '').slice(11, 19)) + '</span>'
+                + '<span class="ea-mono" style="font-size:11px;color:#a1a1aa;flex-shrink:0">' + esc(fmtLocalTime(latestLog.ts, true)) + '</span>'
                 + '</div>'
               : '')
             + (logs.length > 0 && logsExpanded
               ? '<div id="eaTaskLogBox" class="ea-log-box ea-mono">'
                 + logs.map(function (lg) {
-                  var timePart = (lg.ts || '').slice(11, 19);
+                  var timePart = fmtLocalTime(lg.ts, true);
                   return '<div class="ea-log-line"><span class="ea-log-ts">' + esc(timePart) + '</span><span>' + esc(lg.msg) + '</span></div>';
                 }).join('')
                 + '</div>'
@@ -7328,43 +7494,50 @@
       function renderTaskRow(tk, idx, isActive) {
         var r = tk.contextRefs || {};
         var ck = tk.checkpoints || {};
-        var isGen = tk.command === 'generate_image';
+        var isAssemble = tk.command === 'generate_image' && r.mode === 'assemble_note';
+        var isGen = tk.command === 'generate_image' && !isAssemble;
         var isPub = tk.command === 'publish_product';
         var isSyncProd = tk.command === 'fetch_metrics' && r.mode === 'sync_products';
         var isSyncData = tk.command === 'fetch_metrics' && r.mode !== 'sync_products';
         var isDelist = tk.command === 'delist_product';
-        var runningTxt = isPub ? '发布中' : (isSyncProd ? '同步商品' : (isSyncData ? '同步数据' : (isDelist ? '清理中' : '生成中')));
+        var runningTxt = isAssemble ? '组装中' : (isPub ? '发布中' : (isSyncProd ? '同步商品' : (isSyncData ? '同步数据' : (isDelist ? '清理中' : '生成中'))));
         var hasAgentSess = Boolean(tk.sessionId);
+        var isCancelledTask = tk.status === 'failed' && /已取消/.test(String(tk.error || ''));
         var stTag = tk.status === 'done'
           ? { txt: hasAgentSess ? 'Agent完成' : '已完成', cls: 'ok' }
           : (tk.status === 'needs_fallback' && hasAgentSess
             ? { txt: 'Agent自愈', cls: 'warn' }
-            : (tk.status === 'failed' || tk.status === 'needs_fallback'
-              ? { txt: '失败', cls: 'err' }
-              : (tk.status === 'waiting_auth'
-                ? { txt: '待登录', cls: 'warn' }
-                : (ck.waitingInLiveQueue
-                  ? { txt: '排队中', cls: '' }
-                  : (ck.rateLimitRetry
-                    ? { txt: '退避重试', cls: 'warn' }
-                    : (ck.pendingLiveVideo && ck.pendingLiveVideo.historyId ? { txt: '即梦渲染', cls: 'ok' } : { txt: hasAgentSess ? 'Agent执行' : runningTxt, cls: 'ok' }))))));
+            : (isCancelledTask
+              ? { txt: '已取消', cls: '' }
+              : (tk.status === 'failed' || tk.status === 'needs_fallback'
+                ? { txt: '失败', cls: 'err' }
+                : (tk.status === 'waiting_auth'
+                  ? { txt: '待登录', cls: 'warn' }
+                  : (ck.waitingInLiveQueue
+                    ? { txt: '排队中', cls: '' }
+                    : (ck.rateLimitRetry
+                      ? { txt: '退避重试', cls: 'warn' }
+                      : (ck.pendingLiveVideo && ck.pendingLiveVideo.historyId ? { txt: '即梦渲染', cls: 'ok' } : { txt: hasAgentSess ? 'Agent执行' : runningTxt, cls: 'ok' })))))));
         var titleLbl = '';
-        if (isGen) {
+        if (isAssemble) {
+          var asmStrat = r.assemblyStrategy === 'case_cover_rotation' ? '换封面' : '原序';
+          titleLbl = '组装 · 实况图文（' + asmStrat + '）';
+        } else if (isGen) {
           var actLbl = r.liveReplicateEditMode === 'bg_only' || r.liveReplicateEditMode === 'swap_background' ? '换背景' : (r.liveReplicateEditMode === 'swap_hand' ? '换手模' : (r.liveReplicateEditMode === 'add_text' ? '加文案' : '换产品'));
           titleLbl = r.mode === 'regenerate_note_slot'
             ? ('生成 · 第 ' + (Number(r.slotIndex || 0) + 1) + ' 张 · ' + actLbl)
             : ('生成 · ' + (r.customTitle || '实况复刻').slice(0, 20) + ' · ' + actLbl);
         } else if (isPub) {
-          var pubPlat = String(r.publishPlatform || 'douyin').toLowerCase() === 'xhs' ? '小红书' : '抖音';
+          var pubPlat = taskPlatformLabel(r.publishPlatform || r.platform, false);
           var pubCnt = Array.isArray(r.queueIds) ? r.queueIds.length : 1;
           titleLbl = r.isProductListing
             ? ('上架 · ' + pubPlat + '店铺')
             : ('发布 · ' + pubPlat + '图文（' + pubCnt + '篇）');
         } else if (isSyncProd) {
-          var spPlat = String(r.syncPlatform || 'douyin').toLowerCase() === 'xhs' ? '小红书店铺' : '抖店';
+          var spPlat = taskPlatformLabel(r.syncPlatform || r.platform, true);
           titleLbl = '同步商品 · ' + spPlat;
         } else if (isSyncData) {
-          var sdPlat = String(r.platform || '').toLowerCase() === 'xhs' ? '小红书' : '抖店';
+          var sdPlat = taskPlatformLabel(r.platform || r.syncPlatform, false);
           titleLbl = '同步数据 · ' + sdPlat;
         } else if (isDelist) {
           titleLbl = '清理 · 零曝光图文';
@@ -7384,6 +7557,9 @@
           + '</div>'
           + '</div>'
           + '<div style="display:flex;align-items:center;gap:6px;flex-shrink:0">'
+          + ((tk.status === 'failed' || tk.status === 'needs_fallback') && !/已取消/.test(String(tk.error || ''))
+            ? '<button type="button" class="ea-btn xs" data-retry-failed-task="' + esc(tk.taskId) + '" title="从断点重新执行">重试</button>'
+            : '')
           + '<button type="button" class="ea-btn xs" data-open-task-session="' + esc(tk.taskId) + '">查看</button>'
           + (isActive ? '<button type="button" class="ea-btn ghost xs" data-cancel-gen-task="' + esc(tk.taskId) + '" title="取消该后台任务">×</button>' : '')
           + '</div>'
@@ -7416,20 +7592,9 @@
         + '</div></div></div>';
     }
 
-    function renderQuotaModal(d) {
-      if (!ui.quotaOpen) return '';
-      var cfg = ui.cfgDraft || {
-        tab: 'model',
-        modelTab: 'copy',
-        subNavTab: 'assets',
-        quota: d.quota || {},
-        modelConfig: d.modelConfig || {},
-        uiConfig: getUiCfg(d),
-      };
-      var q = d.quota || {};
-      var qd = cfg.quota || q;
+    function renderInlineConfigSection(d, subKey, subSegHtml) {
+      var cfg = ensureCfgDraft();
       var mc = cfg.modelConfig || {};
-      var uc = cfg.uiConfig || getUiCfg(d);
       var llmList = (ui.llmMeta && Array.isArray(ui.llmMeta.models) && ui.llmMeta.models.length > 0)
         ? ui.llmMeta.models
         : [{ key: '', label: ui.llmMetaLoading ? '加载模型中…' : '跟随 DSH 当前默认模型' }];
@@ -7454,7 +7619,6 @@
         ['dreamina_seedance_40_mini', 'Seedance 2.0 mini'],
         ['dreamina_seedance_45_flash', 'Seedance 2.5 Flash'],
       ];
-
       var findLlmLbl = function (k) {
         if (!k) return 'DSH 默认';
         var hit = llmList.find(function (x) { return x && x.key === k; });
@@ -7470,250 +7634,167 @@
         return hit ? hit[1].split(' · ')[0] : (k || 'Seedance 2.0 Fast VIP');
       };
 
-      var activeTab = cfg.tab || 'model';
       var activeModelTab = cfg.modelTab || 'copy';
-      var activeSubTab = cfg.subNavTab || 'assets';
-      var tabBodyHtml = '';
-
-      if (activeTab === 'model') {
-        var linkedFieldsHtml = '';
-        if (activeModelTab === 'copy') {
-          linkedFieldsHtml = '<div class="ea-cfg-row">'
-            + '<div class="ea-quota-field"><label>文案默认模型（标题 / 正文 / 话题 AI 优化）</label>'
-            + '<select id="eaCfgCopyModel" class="ea-select">'
-            + '<option value="" ' + (!mc.copyModelKey ? 'selected' : '') + '>跟随 DSH 当前默认模型</option>'
-            + llmList.filter(function (lm) { return lm && lm.key; }).map(function (lm) {
-              return '<option value="' + esc(lm.key) + '" ' + (mc.copyModelKey === lm.key ? 'selected' : '') + '>' + esc(lm.label || lm.model) + '</option>';
-            }).join('')
-            + '</select></div>'
-            + '<div class="ea-quota-field"><label>思考档位</label>'
-            + '<select id="eaCfgCopyThinking" class="ea-select">'
-            + thinkingOpts.map(function (to) {
-              return '<option value="' + to[0] + '" ' + ((mc.copyThinkingLevel || 'auto') === to[0] ? 'selected' : '') + '>' + to[1] + '</option>';
-            }).join('')
-            + '</select></div></div>';
-        } else if (activeModelTab === 'tag') {
-          linkedFieldsHtml = '<div class="ea-cfg-row">'
-            + '<div class="ea-quota-field"><label>打标签默认模型（素材视觉识别打标，建议选支持看图模型）</label>'
-            + '<select id="eaCfgTagModel" class="ea-select">'
-            + '<option value="" ' + (!mc.tagModelKey ? 'selected' : '') + '>跟随 DSH 当前默认模型</option>'
-            + llmList.filter(function (lm) { return lm && lm.key; }).map(function (lm) {
-              return '<option value="' + esc(lm.key) + '" ' + (mc.tagModelKey === lm.key ? 'selected' : '') + '>' + esc(lm.label || lm.model) + '</option>';
-            }).join('')
-            + '</select></div>'
-            + '<div class="ea-quota-field"><label>思考档位</label>'
-            + '<select id="eaCfgTagThinking" class="ea-select">'
-            + thinkingOpts.map(function (to) {
-              return '<option value="' + to[0] + '" ' + ((mc.tagThinkingLevel || 'auto') === to[0] ? 'selected' : '') + '>' + to[1] + '</option>';
-            }).join('')
-            + '</select></div></div>';
-        } else if (activeModelTab === 'image') {
-          linkedFieldsHtml = '<div class="ea-cfg-row three">'
-            + '<div class="ea-quota-field"><label>生图默认模型（复刻图片 / 商品卡）</label>'
-            + '<select id="eaCfgImgModel" class="ea-select">'
-            + '<option value="" ' + (!mc.imageModel ? 'selected' : '') + '>自动 · Seedream 5.5</option>'
-            + jmModels.filter(function (im) { return im && (im.key || im.id); }).map(function (im) {
-              var mk = im.key || im.id;
-              return '<option value="' + esc(mk) + '" ' + (mc.imageModel === mk ? 'selected' : '') + '>' + esc(im.name || mk) + '</option>';
-            }).join('')
-            + '</select></div>'
-            + '<div class="ea-quota-field"><label>默认分辨率</label>'
-            + '<select id="eaCfgImgRes" class="ea-select">'
-            + ['1.5k', '2k', '1k'].map(function (ir) {
-              return '<option value="' + ir + '" ' + ((mc.imageResolution || '1.5k') === ir ? 'selected' : '') + '>' + ir.toUpperCase() + '</option>';
-            }).join('')
-            + '</select></div>'
-            + '<div class="ea-quota-field"><label>默认比例</label>'
-            + '<select id="eaCfgImgRatio" class="ea-select">'
-            + ['3:4', '1:1', '9:16', '4:3'].map(function (ar) {
-              return '<option value="' + ar + '" ' + ((mc.imageAspectRatio || '3:4') === ar ? 'selected' : '') + '>' + ar + '</option>';
-            }).join('')
-            + '</select></div></div>'
-            + '<div class="ea-cfg-row" style="margin-top:8px">'
-            + '<div class="ea-quota-field"><label>即梦生图计费</label>'
-            + '<select id="eaCfgImgUnlimited" class="ea-select">'
-            + '<option value="unlimited" ' + (mc.imageUnlimited !== false ? 'selected' : '') + '>0积分畅用（默认 · 扣费自动熔断）</option>'
-            + '<option value="paid" ' + (mc.imageUnlimited === false ? 'selected' : '') + '>标准积分（允许消耗即梦积分）</option>'
-            + '</select></div></div>'
-            + (mc.imageUnlimitedGuard
-              ? '<div class="ea-box err" style="margin-top:8px;font-size:12px">⚠ 上次 0积分畅用异常扣除了 ' + Math.abs(Number(mc.imageUnlimitedGuard.delta || 0)) + ' 积分，已自动熔断保护。保存计费设置即可解除熔断。</div>'
-              : '');
-        } else {
-          linkedFieldsHtml = '<div class="ea-cfg-row">'
-            + '<div class="ea-quota-field"><label>生视频 / 实况默认模型</label>'
-            + '<select id="eaCfgVidModel" class="ea-select">'
-            + vidModels.map(function (vm) {
-              return '<option value="' + esc(vm[0]) + '" ' + ((mc.videoModel || 'dreamina_seedance_40_vision') === vm[0] ? 'selected' : '') + '>' + esc(vm[1]) + '</option>';
-            }).join('')
-            + '</select></div>'
-            + '<div class="ea-quota-field"><label>默认分辨率</label>'
-            + '<select id="eaCfgVidRes" class="ea-select">'
-            + ['720p', '480p'].map(function (vr) {
-              return '<option value="' + vr + '" ' + ((mc.videoResolution || '720p') === vr ? 'selected' : '') + '>' + vr.toUpperCase() + '</option>';
-            }).join('')
-            + '</select></div></div>';
-        }
-
-        tabBodyHtml = '<div class="ea-cfg-sec" style="background:#fff;padding:16px">'
-          + '<div class="ea-cfg-sec-hd" style="margin-bottom:4px">'
-          + '<div class="ea-seg" style="padding:2px">'
-          + '<button type="button" class="ea-seg-btn sm ' + (activeModelTab === 'copy' ? 'active' : '') + '" data-cfg-model-tab="copy">文案</button>'
-          + '<button type="button" class="ea-seg-btn sm ' + (activeModelTab === 'tag' ? 'active' : '') + '" data-cfg-model-tab="tag">打标签</button>'
-          + '<button type="button" class="ea-seg-btn sm ' + (activeModelTab === 'image' ? 'active' : '') + '" data-cfg-model-tab="image">生图</button>'
-          + '<button type="button" class="ea-seg-btn sm ' + (activeModelTab === 'video' ? 'active' : '') + '" data-cfg-model-tab="video">视频</button>'
-          + '</div>'
-          + '<span class="ea-cfg-sec-sub"></span>'
-          + '</div>'
-          + linkedFieldsHtml
-          + '<div class="ea-cfg-summary">'
-          + '<span>文案：<strong>' + esc(findLlmLbl(mc.copyModelKey)) + '</strong></span>'
-          + '<span>打标签：<strong>' + esc(findLlmLbl(mc.tagModelKey)) + '</strong></span>'
-          + '<span>生图：<strong>' + esc(findImgLbl(mc.imageModel)) + ' · ' + esc((mc.imageResolution || '1.5k').toUpperCase()) + '</strong></span>'
-          + '<span>视频：<strong>' + esc(findVidLbl(mc.videoModel)) + ' · ' + esc((mc.videoResolution || '720p').toUpperCase()) + '</strong></span>'
-          + '</div>'
-          + '</div>';
-      } else if (activeTab === 'ui') {
-        var l1List = Array.isArray(uc.navTabs) ? uc.navTabs : [];
-        var l2List = (uc.subNavs && Array.isArray(uc.subNavs[activeSubTab])) ? uc.subNavs[activeSubTab] : [];
-        tabBodyHtml = '<div class="ea-cfg-sec" style="background:#fff;padding:16px">'
-          + '<div class="ea-cfg-sec-hd">'
-          + '<span class="ea-cfg-sec-title">插件标题</span>'
-          + '<button type="button" id="eaCfgResetUiBtn" class="ea-btn xs">恢复默认</button>'
-          + '</div>'
-          + '<div class="ea-quota-field">'
-          + '<input id="eaCfgBrandTitle" type="text" maxlength="48" class="ea-input" value="' + esc(uc.brandTitle || '') + '" placeholder="输入左上角显示的插件标题…" />'
-          + '</div>'
-          + '</div>'
-          + '<div class="ea-quota-grid">'
-          + '<div class="ea-cfg-sec" style="background:#fff;padding:16px">'
-          + '<div class="ea-cfg-sec-hd"><span class="ea-cfg-sec-title">一级导航（名称与排序）</span></div>'
-          + l1List.map(function (item, idx) {
-            return '<div class="ea-cfg-nav-row">'
-              + '<span class="ea-tag" style="width:52px;justify-content:center;font-size:10.5px">' + esc(item.key) + '</span>'
-              + '<input type="text" maxlength="10" class="ea-input" data-cfg-nav-l1="' + esc(item.key) + '" value="' + esc(item.label) + '" />'
-              + '<button type="button" class="ea-cfg-move-btn" data-cfg-move="l1:' + idx + ':-1" ' + (idx === 0 ? 'disabled' : '') + ' title="上移">↑</button>'
-              + '<button type="button" class="ea-cfg-move-btn" data-cfg-move="l1:' + idx + ':1" ' + (idx === l1List.length - 1 ? 'disabled' : '') + ' title="下移">↓</button>'
-              + '</div>';
+      var linkedFieldsHtml = '';
+      if (activeModelTab === 'copy') {
+        linkedFieldsHtml = '<div class="ea-cfg-row">'
+          + '<div class="ea-quota-field"><label>文案默认模型（标题 / 正文 / 话题 AI 优化）</label>'
+          + '<select id="eaCfgCopyModel" class="ea-select">'
+          + '<option value="" ' + (!mc.copyModelKey ? 'selected' : '') + '>跟随 DSH 当前默认模型</option>'
+          + llmList.filter(function (lm) { return lm && lm.key; }).map(function (lm) {
+            return '<option value="' + esc(lm.key) + '" ' + (mc.copyModelKey === lm.key ? 'selected' : '') + '>' + esc(lm.label || lm.model) + '</option>';
           }).join('')
-          + '</div>'
-          + '<div class="ea-cfg-sec" style="background:#fff;padding:16px">'
-          + '<div class="ea-cfg-sec-hd">'
-          + '<span class="ea-cfg-sec-title">二级导航</span>'
-          + '<div class="ea-seg" style="padding:1px">'
-          + l1List.map(function (it) {
-            return '<button type="button" class="ea-seg-btn sm ' + (activeSubTab === it.key ? 'active' : '') + '" data-cfg-subnav-tab="' + esc(it.key) + '">' + esc(it.label) + '</button>';
+          + '</select></div>'
+          + '<div class="ea-quota-field"><label>思考档位</label>'
+          + '<select id="eaCfgCopyThinking" class="ea-select">'
+          + thinkingOpts.map(function (to) {
+            return '<option value="' + to[0] + '" ' + ((mc.copyThinkingLevel || 'auto') === to[0] ? 'selected' : '') + '>' + to[1] + '</option>';
           }).join('')
-          + '</div></div>'
-          + l2List.map(function (item, idx) {
-            return '<div class="ea-cfg-nav-row">'
-              + '<span class="ea-tag" style="width:56px;justify-content:center;font-size:10.5px">' + esc(item.key) + '</span>'
-              + '<input type="text" maxlength="10" class="ea-input" data-cfg-nav-l2="' + esc(activeSubTab) + ':' + esc(item.key) + '" value="' + esc(item.label) + '" />'
-              + '<button type="button" class="ea-cfg-move-btn" data-cfg-move="l2:' + esc(activeSubTab) + ':' + idx + ':-1" ' + (idx === 0 ? 'disabled' : '') + ' title="上移">↑</button>'
-              + '<button type="button" class="ea-cfg-move-btn" data-cfg-move="l2:' + esc(activeSubTab) + ':' + idx + ':1" ' + (idx === l2List.length - 1 ? 'disabled' : '') + ' title="下移">↓</button>'
-              + '</div>';
+          + '</select></div></div>';
+      } else if (activeModelTab === 'tag') {
+        linkedFieldsHtml = '<div class="ea-cfg-row">'
+          + '<div class="ea-quota-field"><label>打标签默认模型（素材视觉识别打标，建议选支持看图模型）</label>'
+          + '<select id="eaCfgTagModel" class="ea-select">'
+          + '<option value="" ' + (!mc.tagModelKey ? 'selected' : '') + '>跟随 DSH 当前默认模型</option>'
+          + llmList.filter(function (lm) { return lm && lm.key; }).map(function (lm) {
+            return '<option value="' + esc(lm.key) + '" ' + (mc.tagModelKey === lm.key ? 'selected' : '') + '>' + esc(lm.label || lm.model) + '</option>';
           }).join('')
-          + '</div>'
-          + '</div>';
+          + '</select></div>'
+          + '<div class="ea-quota-field"><label>思考档位</label>'
+          + '<select id="eaCfgTagThinking" class="ea-select">'
+          + thinkingOpts.map(function (to) {
+            return '<option value="' + to[0] + '" ' + ((mc.tagThinkingLevel || 'auto') === to[0] ? 'selected' : '') + '>' + to[1] + '</option>';
+          }).join('')
+          + '</select></div></div>';
+      } else if (activeModelTab === 'image') {
+        linkedFieldsHtml = '<div class="ea-cfg-row three">'
+          + '<div class="ea-quota-field"><label>生图默认模型（复刻图片 / 定妆首帧）</label>'
+          + '<select id="eaCfgImgModel" class="ea-select">'
+          + '<option value="" ' + (!mc.imageModel ? 'selected' : '') + '>自动 · Seedream 5.5</option>'
+          + jmModels.filter(function (im) { return im && (im.key || im.id); }).map(function (im) {
+            var mk = im.key || im.id;
+            return '<option value="' + esc(mk) + '" ' + (mc.imageModel === mk ? 'selected' : '') + '>' + esc(im.name || mk) + '</option>';
+          }).join('')
+          + '</select></div>'
+          + '<div class="ea-quota-field"><label>默认分辨率</label>'
+          + '<select id="eaCfgImgRes" class="ea-select">'
+          + ['1.5k', '2k', '1k'].map(function (ir) {
+            return '<option value="' + ir + '" ' + ((mc.imageResolution || '1.5k') === ir ? 'selected' : '') + '>' + ir.toUpperCase() + '</option>';
+          }).join('')
+          + '</select></div>'
+          + '<div class="ea-quota-field"><label>默认比例</label>'
+          + '<select id="eaCfgImgRatio" class="ea-select">'
+          + ['3:4', '1:1', '9:16', '4:3'].map(function (ar) {
+            return '<option value="' + ar + '" ' + ((mc.imageAspectRatio || '3:4') === ar ? 'selected' : '') + '>' + ar + '</option>';
+          }).join('')
+          + '</select></div></div>'
+          + '<div class="ea-cfg-row" style="margin-top:8px">'
+          + '<div class="ea-quota-field"><label>即梦生图计费</label>'
+          + '<select id="eaCfgImgUnlimited" class="ea-select">'
+          + '<option value="unlimited" ' + (mc.imageUnlimited !== false ? 'selected' : '') + '>0积分畅用（默认 · 扣费自动熔断）</option>'
+          + '<option value="paid" ' + (mc.imageUnlimited === false ? 'selected' : '') + '>标准积分（允许消耗即梦积分）</option>'
+          + '</select></div></div>'
+          + (mc.imageUnlimitedGuard
+            ? '<div class="ea-box err" style="margin-top:8px;font-size:12px">⚠ 上次 0积分畅用异常扣除了 ' + Math.abs(Number(mc.imageUnlimitedGuard.delta || 0)) + ' 积分，已自动熔断保护。保存计费设置即可解除熔断。</div>'
+            : '');
       } else {
-        var apCfgM = (d && d.autopilot) || { enabled: false, intervalMin: 30, dailyLiveTarget: 6, dailyNoteTarget: 3, autoPatrol: true, autoGenerateLive: true, autoAssembleNote: true, autoSyncMetrics: true, autoEvolve: true };
-        var curTierM = !apCfgM.enabled ? 'pause' : (Number(apCfgM.dailyLiveTarget || 6) >= 8 ? 'scale' : 'light');
-        var platRows = Array.isArray(ui.platformRows) ? ui.platformRows : [];
-        var platSecHtml = platRows.length > 0
-          ? '<div class="ea-cfg-sec" style="background:#fff;padding:16px">'
-            + '<div class="ea-cfg-sec-hd">'
-            + '<span class="ea-cfg-sec-title">平台</span>'
-            + '<span style="font-size:11.5px;color:#a1a1aa">停用即隐藏数据（保留），装回立即恢复</span>'
-            + '</div>'
-            + platRows.map(function (p) {
-              return '<label style="display:flex;align-items:center;gap:8px;padding:5px 0;font-size:12.5px;color:#27272a;cursor:pointer">'
-                + '<input type="checkbox" class="ea-chk" data-platform-toggle="' + esc(p.id) + '" ' + (p.enabled ? 'checked' : '') + ' />'
-                + '<span>' + esc(p.label || p.id) + '</span>'
-                + '</label>';
-            }).join('')
-            + '</div>'
-          : '';
-        tabBodyHtml = platSecHtml + '<div id="eaRulesPanel" style="display:flex;flex-direction:column;gap:14px">'
-          + '<div class="ea-cfg-sec" style="background:#fff;padding:16px">'
-          + '<div class="ea-cfg-sec-hd">'
-          + '<span class="ea-cfg-sec-title">自动驾驶模式</span>'
-          + '<button type="button" id="eaToggleRulesAdvBtn" class="ea-btn ghost xs">' + (ui.rulesAdvOpen ? '收起节律 ▴' : '自定义节律 ▾') + '</button>'
-          + '</div>'
-          + '<div class="ea-tier-grid">'
-          + '<button type="button" class="ea-tier-card ' + (curTierM === 'light' ? 'active' : '') + '" data-ap-preset="light">'
-          + '<div style="font-size:13.5px;font-weight:600;color:#18181b">省心模式</div>'
-          + '<div style="font-size:11.5px;color:#71717a;margin-top:4px">日产 3 Live · 2 图文 · 每 30 分钟</div>'
-          + '</button>'
-          + '<button type="button" class="ea-tier-card ' + (curTierM === 'scale' ? 'active' : '') + '" data-ap-preset="scale">'
-          + '<div style="font-size:13.5px;font-weight:600;color:#18181b">放量模式</div>'
-          + '<div style="font-size:11.5px;color:#71717a;margin-top:4px">日产 10 Live · 5 图文 · 每 15 分钟</div>'
-          + '</button>'
-          + '<button type="button" class="ea-tier-card ' + (curTierM === 'pause' ? 'active' : '') + '" data-ap-preset="pause">'
-          + '<div style="font-size:13.5px;font-weight:600;color:#18181b">暂停托管</div>'
-          + '<div style="font-size:11.5px;color:#71717a;margin-top:4px">停止自动巡航，仅响应手动指令</div>'
-          + '</button>'
-          + '</div>'
-          + (ui.rulesAdvOpen
-            ? '<div style="display:flex;flex-direction:column;gap:12px;margin-top:12px;padding-top:12px;border-top:1px solid #f4f4f5">'
-              + '<div class="ea-quota-grid">'
-              + '<div class="ea-quota-field"><label>巡航周期（分钟）</label><input id="eaRuleInterval" type="number" min="5" max="240" class="ea-input" value="' + Number(apCfgM.intervalMin || 30) + '" /></div>'
-              + '<div class="ea-quota-field"><label>每日 Live 目标（条）</label><input id="eaRuleLiveTarget" type="number" min="1" max="50" class="ea-input" value="' + Number(apCfgM.dailyLiveTarget || 6) + '" /></div>'
-              + '<div class="ea-quota-field"><label>每日备图文目标（篇）</label><input id="eaRuleNoteTarget" type="number" min="1" max="30" class="ea-input" value="' + Number(apCfgM.dailyNoteTarget || 3) + '" /></div>'
-              + '</div>'
-              + '<div style="display:flex;flex-wrap:wrap;gap:10px">'
-              + [
-                ['eaRuleAutoPatrol', '自动巡检爆款', apCfgM.autoPatrol],
-                ['eaRuleAutoGen', '自动造 Live', apCfgM.autoGenerateLive],
-                ['eaRuleAutoAsm', '自动组图文', apCfgM.autoAssembleNote],
-                ['eaRuleAutoSync', '自动抓数据', apCfgM.autoSyncMetrics],
-                ['eaRuleAutoEvolve', '自动进化赢家', apCfgM.autoEvolve],
-              ].map(function (sw) {
-                return '<label style="display:inline-flex;align-items:center;gap:6px;font-size:12px;color:#27272a;cursor:pointer">'
-                  + '<input id="' + sw[0] + '" type="checkbox" class="ea-chk" ' + (sw[2] ? 'checked' : '') + ' /><span>' + sw[1] + '</span></label>';
-              }).join('')
-              + '</div>'
-              + '<div><button type="button" id="eaSaveApRulesBtn" class="ea-btn primary xs">保存自动驾驶规则</button></div>'
-              + '</div>'
-            : '')
-          + '</div>'
-          + '<div class="ea-cfg-sec" style="background:#fff;padding:16px">'
-          + '<div class="ea-cfg-sec-hd">'
-          + '<span class="ea-cfg-sec-title">配额与风控阈值</span>'
-          + '<span style="font-size:12px;color:#52525b">今日已发布 <strong class="ea-mono" style="color:#18181b">' + (q.publishedToday || 0) + '/' + (qd.dailyPublishLimit || 20) + '</strong> · 今日已下架 <strong class="ea-mono" style="color:#18181b">' + (q.delistedToday || 0) + '/' + (qd.dailyDelistLimit || 20) + '</strong></span>'
-          + '</div>'
-          + '<div class="ea-quota-grid">'
-          + '<div class="ea-quota-field"><label>每日计划上新商品卡</label>'
-          + '<input id="eaQCards" type="number" min="1" max="20" class="ea-input ea-mono" value="' + esc(qd.dailyCardLimit) + '" /></div>'
-          + '<div class="ea-quota-field"><label>零曝光淘汰天数</label>'
-          + '<input id="eaQCleanDays" type="number" min="3" max="30" class="ea-input ea-mono" value="' + esc(qd.cleanDays) + '" /></div>'
-          + '<div class="ea-quota-field"><label>单日上架熔断上限</label>'
-          + '<input id="eaQPubLimit" type="number" min="1" max="100" class="ea-input ea-mono" value="' + esc(qd.dailyPublishLimit) + '" /></div>'
-          + '<div class="ea-quota-field"><label>单日下架熔断上限</label>'
-          + '<input id="eaQDelistLimit" type="number" min="1" max="100" class="ea-input ea-mono" value="' + esc(qd.dailyDelistLimit) + '" /></div>'
-          + '</div></div></div>';
+        linkedFieldsHtml = '<div class="ea-cfg-row">'
+          + '<div class="ea-quota-field"><label>生视频 / 实况默认模型</label>'
+          + '<select id="eaCfgVidModel" class="ea-select">'
+          + vidModels.map(function (vm) {
+            return '<option value="' + esc(vm[0]) + '" ' + ((mc.videoModel || 'dreamina_seedance_40_vision') === vm[0] ? 'selected' : '') + '>' + esc(vm[1]) + '</option>';
+          }).join('')
+          + '</select></div>'
+          + '<div class="ea-quota-field"><label>默认分辨率</label>'
+          + '<select id="eaCfgVidRes" class="ea-select">'
+          + ['720p', '480p'].map(function (vr) {
+            return '<option value="' + vr + '" ' + ((mc.videoResolution || '720p') === vr ? 'selected' : '') + '>' + vr.toUpperCase() + '</option>';
+          }).join('')
+          + '</select></div></div>';
       }
+      var modelCardHtml = '<div class="ea-card" style="padding:18px;display:flex;flex-direction:column;gap:14px">'
+        + '<div class="ea-cfg-sec-hd" style="margin-bottom:0">'
+        + '<div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap">'
+        + '<span class="ea-cfg-sec-title">模型</span>'
+        + '<div class="ea-seg" style="padding:2px">'
+        + '<button type="button" class="ea-seg-btn sm ' + (activeModelTab === 'copy' ? 'active' : '') + '" data-cfg-model-tab="copy">文案</button>'
+        + '<button type="button" class="ea-seg-btn sm ' + (activeModelTab === 'tag' ? 'active' : '') + '" data-cfg-model-tab="tag">打标签</button>'
+        + '<button type="button" class="ea-seg-btn sm ' + (activeModelTab === 'image' ? 'active' : '') + '" data-cfg-model-tab="image">生图</button>'
+        + '<button type="button" class="ea-seg-btn sm ' + (activeModelTab === 'video' ? 'active' : '') + '" data-cfg-model-tab="video">视频</button>'
+        + '</div></div>'
+        + '<button type="button" id="eaSaveQuotaBtn" class="ea-btn primary sm">保存</button>'
+        + '</div>'
+        + linkedFieldsHtml
+        + '<div class="ea-cfg-summary">'
+        + '<span>文案：<strong>' + esc(findLlmLbl(mc.copyModelKey)) + '</strong></span>'
+        + '<span>打标签：<strong>' + esc(findLlmLbl(mc.tagModelKey)) + '</strong></span>'
+        + '<span>生图：<strong>' + esc(findImgLbl(mc.imageModel)) + ' · ' + esc((mc.imageResolution || '1.5k').toUpperCase()) + '</strong></span>'
+        + '<span>视频：<strong>' + esc(findVidLbl(mc.videoModel)) + ' · ' + esc((mc.videoResolution || '720p').toUpperCase()) + '</strong></span>'
+        + '</div>'
+        + '</div>';
 
-      return '<div id="eaQuotaBackdrop" class="ea-backdrop">'
-        + '<div class="ea-modal" style="max-width:860px">'
-        + '<div class="ea-modal-head">'
-        + '<div style="display:flex;align-items:center;gap:12px">'
+      var pw = (d && d.photosSharedWatch) || { enabled: true, autoAssembleCard: true, autoPublishCard: true, albumName: '产品图', minNewLiveCount: 6, importedIds: [], pendingNewCount: 0, totalLiveCount: 0 };
+      var pwImportedCnt = Array.isArray(pw.importedIds) ? pw.importedIds.length : 0;
+      var pwStatusText = pw.lastError
+        ? ('⚠ ' + pw.lastError)
+        : ('已导入 ' + pwImportedCnt + ' 张 · 待达标新增 ' + Number(pw.pendingNewCount || 0) + ' 张' + (pw.lastCheckedAt ? (' · 上次检测 ' + fmtLocalTime(pw.lastCheckedAt, true)) : ''));
+      var photosWatchCardHtml = '<div class="ea-card" style="padding:18px;display:flex;flex-direction:column;gap:12px">'
+        + '<div class="ea-cfg-sec-hd" style="margin-bottom:0">'
+        + '<div style="display:flex;align-items:center;gap:14px;flex-wrap:wrap">'
+        + '<span class="ea-cfg-sec-title">相册导入</span>'
+        + '<label style="display:inline-flex;align-items:center;gap:6px;font-size:12px;color:#52525b;cursor:pointer">'
+        + '<input type="checkbox" id="eaCfgPhotosEnabled" class="ea-chk" ' + (pw.enabled !== false ? 'checked' : '') + ' />'
+        + '<span>自动监听</span></label>'
+        + '<label style="display:inline-flex;align-items:center;gap:6px;font-size:12px;color:#52525b;cursor:pointer">'
+        + '<input type="checkbox" id="eaCfgPhotosAssembleCard" class="ea-chk" ' + (pw.autoAssembleCard !== false ? 'checked' : '') + ' />'
+        + '<span>组装商品卡</span></label>'
+        + '<label style="display:inline-flex;align-items:center;gap:6px;font-size:12px;color:#52525b;cursor:pointer">'
+        + '<input type="checkbox" id="eaCfgPhotosAutoPublish" class="ea-chk" ' + (pw.autoPublishCard !== false ? 'checked' : '') + ' />'
+        + '<span>自动上架</span></label>'
+        + '</div>'
         + '<div style="display:flex;align-items:center;gap:8px">'
-        + ICONS.sparkles
-        + '<span class="ea-modal-title">全局配置</span>'
-        + '</div>'
-        + '<span class="ea-seg" style="padding:2px">'
-        + '<button type="button" class="ea-seg-btn sm ' + (activeTab === 'risk' ? 'active' : '') + '" data-cfg-tab="risk">规则</button>'
-        + '<button type="button" class="ea-seg-btn sm ' + (activeTab === 'model' ? 'active' : '') + '" data-cfg-tab="model">模型</button>'
-        + '<button type="button" class="ea-seg-btn sm ' + (activeTab === 'ui' ? 'active' : '') + '" data-cfg-tab="ui">界面</button>'
-        + '</span>'
-        + '</div>'
-        + '<div style="display:flex;align-items:center;gap:8px">'
-        + '<button type="button" id="eaSaveQuotaBtn" class="ea-btn primary">保存</button>'
-        + '<button type="button" id="eaCloseQuotaBtn" class="ea-btn ghost xs" title="关闭 (Esc)">' + ICONS.x + '</button>'
+        + '<button type="button" id="eaCheckPhotosWatchBtn" class="ea-btn sm" ' + (ui.photosWatchChecking ? 'disabled' : '') + '>' + (ui.photosWatchChecking ? '检测中' : '检测') + '</button>'
+        + '<button type="button" id="eaSavePhotosWatchBtn" class="ea-btn primary sm">保存</button>'
         + '</div>'
         + '</div>'
-        + '<div class="ea-modal-body" style="gap:14px">'
-        + tabBodyHtml
-        + '</div></div></div>';
+        + '<div class="ea-cfg-row">'
+        + '<div class="ea-quota-field"><label>照片 App 相册名称（支持共享相册与普通相册）</label>'
+        + '<input id="eaCfgPhotosAlbum" type="text" class="ea-input" maxlength="40" value="' + esc(pw.albumName || '产品图') + '" placeholder="如：产品图" /></div>'
+        + '<div class="ea-quota-field"><label>每轮导入张数（新增 ≥ N 张时每轮导入 N 张）</label>'
+        + '<input id="eaCfgPhotosMinCount" type="number" min="1" max="30" class="ea-input ea-mono" value="' + esc(String(pw.minNewLiveCount || 6)) + '" /></div>'
+        + '</div>'
+        + '<div style="font-size:11.5px;color:' + (pw.lastError ? '#be123c' : '#71717a') + '">' + esc(pwStatusText) + '</div>'
+        + '</div>';
+
+      var platRows = Array.isArray(ui.platformRows) ? ui.platformRows : [];
+      var platformCardHtml = '<div class="ea-card" style="padding:18px;display:flex;flex-direction:column;gap:10px">'
+        + '<div class="ea-cfg-sec-hd" style="margin-bottom:2px">'
+        + '<span class="ea-cfg-sec-title">平台</span>'
+        + '<span style="font-size:11.5px;color:#a1a1aa">停用即隐藏数据（保留），装回立即恢复</span>'
+        + '</div>'
+        + '<div style="display:flex;align-items:center;gap:20px;flex-wrap:wrap">'
+        + (platRows.length > 0
+          ? platRows.map(function (p) {
+            return '<label style="display:inline-flex;align-items:center;gap:8px;padding:4px 0;font-size:13px;color:#27272a;cursor:pointer">'
+              + '<input type="checkbox" class="ea-chk" data-platform-toggle="' + esc(p.id) + '" ' + (p.enabled ? 'checked' : '') + ' />'
+              + '<span>' + esc(p.label || p.id) + '</span>'
+              + '</label>';
+          }).join('')
+          : '<div class="ea-empty" style="padding:12px 0">暂无已安装平台</div>')
+        + '</div>'
+        + '</div>';
+
+      var bodyHtml = modelCardHtml + photosWatchCardHtml + platformCardHtml;
+      return '<section class="ea-panel" style="display:flex;flex-direction:column;gap:14px">'
+        + '<div class="ea-head-row" style="align-items:center;justify-content:space-between;flex-wrap:wrap;gap:10px">'
+        + subSegHtml
+        + '</div>'
+        + bodyHtml
+        + '</section>';
+    }
+
+    function renderQuotaModal() {
+      return '';
     }
 
     function autoResizeComposer(el) {
@@ -7833,20 +7914,28 @@
     var _lastRenderViewKey = '';
 
     function openApConfirmModal(mode) {
+      var curAp = (ui.data && ui.data.autopilot) || {};
       ui.apConfirmModal = {
-        mode: mode === 'tick' ? 'tick' : 'enable',
+        mode: mode === 'tick' ? 'tick' : (mode === 'manage' ? 'manage' : 'enable'),
         loading: true,
         submitting: false,
         actions: [],
         rules: [],
+        intervalMin: Number(curAp.intervalMin || 30),
+        dailyLiveTarget: Number(curAp.dailyLiveTarget || 3),
+        dailyNoteTarget: Number(curAp.dailyNoteTarget || 2),
         error: '',
       };
       render();
       api('/autopilot/preview').then(function (data) {
         if (!ui.apConfirmModal) return;
+        var apObj = (data && data.autopilot) || {};
         ui.apConfirmModal.loading = false;
         ui.apConfirmModal.actions = Array.isArray(data && data.actions) ? data.actions : [];
         ui.apConfirmModal.rules = Array.isArray(data && data.rules) ? data.rules : [];
+        if (apObj.intervalMin) ui.apConfirmModal.intervalMin = Number(apObj.intervalMin);
+        if (apObj.dailyLiveTarget) ui.apConfirmModal.dailyLiveTarget = Number(apObj.dailyLiveTarget);
+        if (apObj.dailyNoteTarget) ui.apConfirmModal.dailyNoteTarget = Number(apObj.dailyNoteTarget);
         render();
       }).catch(function (err) {
         if (!ui.apConfirmModal) return;
@@ -7860,12 +7949,13 @@
       var cm = ui.apConfirmModal;
       if (!cm) return '';
       var isEnable = cm.mode === 'enable';
+      var isManage = cm.mode === 'manage';
       var selectableActs = (cm.actions || []).filter(function (a) { return a && !a.readonly; });
       var checkedCnt = selectableActs.filter(function (a) { return a.checked !== false; }).length;
       return '<div id="eaApConfirmBackdrop" class="ea-backdrop">'
         + '<div class="ea-modal" style="max-width:min(520px,92vw)">'
         + '<div class="ea-modal-head">'
-        + '<span class="ea-modal-title">' + (isEnable ? '确认开启自动驾驶' : '确认本次巡航操作') + '</span>'
+        + '<span class="ea-modal-title">' + (isManage ? '管理自动驾驶' : (isEnable ? '确认开启自动驾驶' : '确认本次巡航操作')) + '</span>'
         + '<button type="button" id="eaCloseApConfirmBtn" class="ea-btn ghost xs">×</button>'
         + '</div>'
         + '<div class="ea-modal-body" style="padding:16px 20px;display:flex;flex-direction:column;gap:14px">'
@@ -7873,7 +7963,9 @@
           ? '<div class="ea-empty" style="padding:24px 0">正在推演将执行的操作…</div>'
           : (cm.error
             ? '<div class="ea-box err">' + esc(cm.error) + '</div>'
-            : '<div style="font-size:12px;color:#71717a">请勾选本次允许执行的操作（可取消不需要的项；自动驾驶<strong>永不自动发布</strong>，发布仍由你手动确认）：</div>'
+            : '<div style="font-size:12px;color:#71717a">' + (isManage
+                ? '自动驾驶运行中，可修改巡航规则与日目标后点「保存」，或点左下角「暂停」（自动驾驶<strong>永不自动发布</strong>）：'
+                : '请勾选本次允许执行的操作（可取消不需要的项；自动驾驶<strong>永不自动发布</strong>，发布仍由你手动确认）：') + '</div>'
               + (cm.actions.length > 0
                 ? '<div style="display:flex;flex-direction:column;gap:8px">'
                   + '<div style="font-size:12px;font-weight:600;color:#18181b">本轮即将执行</div>'
@@ -7922,9 +8014,14 @@
                   }).join('')
                   + '</div>'
                 : '<div style="padding:12px;border-radius:10px;background:#f4f4f5;font-size:12px;color:#52525b">当前暂无待派发动作，开启后将按设定间隔持续巡航监控。</div>')
-              + (isEnable && cm.rules.length > 0
-                ? '<div style="display:flex;flex-direction:column;gap:6px;padding-top:4px;border-top:1px solid #f4f4f5">'
-                  + '<div style="font-size:12px;font-weight:600;color:#18181b">后续定时巡航允许项</div>'
+              + ((isEnable || isManage) && cm.rules.length > 0
+                ? '<div style="display:flex;flex-direction:column;gap:8px;padding-top:6px;border-top:1px solid #f4f4f5">'
+                  + '<div style="display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px">'
+                  + '<label style="display:flex;flex-direction:column;gap:4px;font-size:11.5px;color:#52525b"><span>巡航间隔(分)</span><input type="number" id="eaApModalInterval" min="5" max="240" value="' + esc(String(cm.intervalMin || 30)) + '" class="ea-input" style="height:30px;padding:0 8px;font-size:12.5px" /></label>'
+                  + '<label style="display:flex;flex-direction:column;gap:4px;font-size:11.5px;color:#52525b"><span>日造 Live</span><input type="number" id="eaApModalLiveTarget" min="1" max="30" value="' + esc(String(cm.dailyLiveTarget || 3)) + '" class="ea-input" style="height:30px;padding:0 8px;font-size:12.5px" /></label>'
+                  + '<label style="display:flex;flex-direction:column;gap:4px;font-size:11.5px;color:#52525b"><span>日组图文</span><input type="number" id="eaApModalNoteTarget" min="1" max="20" value="' + esc(String(cm.dailyNoteTarget || 2)) + '" class="ea-input" style="height:30px;padding:0 8px;font-size:12.5px" /></label>'
+                  + '</div>'
+                  + '<div style="font-size:12px;font-weight:600;color:#18181b">定时巡航允许项</div>'
                   + cm.rules.map(function (rl, rIdx) {
                     return '<label style="display:flex;align-items:center;gap:8px;font-size:12.5px;color:#3f3f46;cursor:pointer;padding:2px 0">'
                       + '<input type="checkbox" data-ap-rule-idx="' + rIdx + '" ' + (rl.enabled ? 'checked' : '') + ' />'
@@ -7934,10 +8031,13 @@
                   + '</div>'
                 : '')))
         + '</div>'
-        + '<div class="ea-modal-foot" style="display:flex;justify-content:flex-end;gap:8px;padding:12px 20px;border-top:1px solid #f4f4f5">'
+        + '<div class="ea-modal-foot" style="display:flex;justify-content:flex-end;align-items:center;gap:8px;padding:12px 20px;border-top:1px solid #f4f4f5">'
+        + (isManage
+          ? '<button type="button" id="eaApPauseBtn" class="ea-btn" style="margin-right:auto;color:#dc2626;border-color:#fecaca" ' + (cm.loading || cm.submitting ? 'disabled' : '') + '>暂停</button>'
+          : '')
         + '<button type="button" id="eaCancelApConfirmBtn" class="ea-btn">取消</button>'
-        + '<button type="button" id="eaApConfirmSubmitBtn" class="ea-btn primary" ' + (cm.loading || cm.submitting || (!isEnable && checkedCnt === 0) ? 'disabled' : '') + '>'
-        + (cm.submitting ? '处理中…' : (isEnable ? '确认开启' : ('确认执行 (' + checkedCnt + ')')))
+        + '<button type="button" id="eaApConfirmSubmitBtn" class="ea-btn primary" ' + (cm.loading || cm.submitting || (!isEnable && !isManage && checkedCnt === 0) ? 'disabled' : '') + '>'
+        + (cm.submitting ? '处理中…' : (isManage ? '保存' : (isEnable ? '确认开启' : ('确认执行 (' + checkedCnt + ')'))))
         + '</button>'
         + '</div></div></div>';
     }
@@ -7974,6 +8074,74 @@
         + '</div></div></div>';
     }
 
+    function renderMediaImportModal() {
+      var mim = ui.mediaImportModal;
+      if (!mim) return '';
+      var profs = (ui.data && Array.isArray(ui.data.baseProfiles)) ? ui.data.baseProfiles : [];
+      var filesArr = Array.isArray(mim.files) ? mim.files : [];
+      var fileCount = filesArr.length;
+      // 预览统计可自动合并为 Live 实况的同名「图片 + 视频」组数
+      var pairPreview = (function () {
+        var map = {};
+        filesArr.forEach(function (f) {
+          var low = String(f && f.name || '').normalize('NFC').trim().toLowerCase();
+          if (low.endsWith('.pvt.zip') || low.endsWith('.zip')) return;
+          var isVid = /\.(mp4|mov|m4v|webm)$/i.test(low);
+          var isImg = /\.(jpg|jpeg|png|webp|gif|heic|heif)$/i.test(low);
+          if (!isVid && !isImg) return;
+          var stem = normalizeMediaStem(low);
+          map[stem] = map[stem] || { img: false, vid: false };
+          if (isImg) map[stem].img = true;
+          if (isVid) map[stem].vid = true;
+        });
+        return Object.keys(map).filter(function (k) { return map[k].img && map[k].vid; }).length;
+      }());
+      var scenePresets = ['窗边光', '桌面', '对镜', '车内', '户外', '棚拍'];
+      return '<div id="eaMediaImportBackdrop" class="ea-backdrop">'
+        + '<div class="ea-modal" style="max-width:min(440px,92vw);border-radius:16px">'
+        + '<div class="ea-modal-head" style="padding:18px 24px">'
+        + '<div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">'
+        + '<span class="ea-modal-title" style="font-size:15px">导入素材</span>'
+        + '<span class="ea-tag sub">' + fileCount + ' 个文件</span>'
+        + (pairPreview > 0 ? '<span class="ea-tag ok">自动合并 ' + pairPreview + ' 组 Live</span>' : '')
+        + '</div>'
+        + '<button type="button" id="eaCloseMediaImportModal" class="ea-btn ghost xs" ' + (mim.importing ? 'disabled' : '') + '>' + ICONS.x + '</button>'
+        + '</div>'
+        + '<div class="ea-modal-body" style="padding:22px 24px;gap:20px">'
+        + '<div style="display:flex;flex-direction:column;gap:8px">'
+        + '<label style="font-size:12px;font-weight:600;color:#3f3f46">' + (mim.assembleCard ? '克隆商品' : '关联商品') + '</label>'
+        + '<select id="eaImportMediaProfile" class="ea-select" style="width:100%;height:38px;border-radius:10px;padding:0 12px;font-size:13px">'
+        + '<option value="">' + (mim.assembleCard ? '使用默认模版' : '不关联') + '</option>'
+        + profs.map(function (p) {
+          var sel = mim.profileId === p.id ? ' selected' : '';
+          return '<option value="' + esc(p.id) + '"' + sel + '>' + esc(p.shortTitle || p.title || p.code) + '</option>';
+        }).join('')
+        + '</select>'
+        + '</div>'
+        + '<div style="display:flex;flex-direction:column;gap:10px">'
+        + '<label style="font-size:12px;font-weight:600;color:#3f3f46">拍摄场景</label>'
+        + '<div style="display:grid;grid-template-columns:repeat(3,1fr);gap:8px">'
+        + scenePresets.map(function (sc) {
+          var on = mim.scene === sc;
+          return '<button type="button" data-pick-import-scene="' + esc(sc) + '" style="height:34px;border-radius:10px;border:1px solid ' + (on ? '#18181b' : '#e4e4e7') + ';background:' + (on ? '#18181b' : '#fff') + ';color:' + (on ? '#fff' : '#3f3f46') + ';font-size:12.5px;font-weight:' + (on ? '600' : '500') + ';cursor:pointer;font-family:inherit;transition:all .12s">' + esc(sc) + '</button>';
+        }).join('')
+        + '</div>'
+        + '<input id="eaImportMediaSceneInput" type="text" class="ea-input" style="width:100%;height:38px;border-radius:10px;padding:0 12px;font-size:13px" maxlength="24" placeholder="其他场景（可选）" value="' + esc(mim.customScene || '') + '" />'
+        + '</div>'
+        + '<div style="display:flex;flex-direction:column;gap:8px">'
+        + '<label style="font-size:12px;font-weight:600;color:#3f3f46">导入后动作</label>'
+        + '<button type="button" data-toggle-import-opt="assembleCard" style="height:38px;border-radius:10px;border:1px solid ' + (mim.assembleCard ? '#18181b' : '#e4e4e7') + ';background:' + (mim.assembleCard ? '#fafafa' : '#fff') + ';color:#18181b;font-size:13px;font-weight:' + (mim.assembleCard ? '600' : '500') + ';display:flex;align-items:center;justify-content:center;gap:8px;cursor:pointer;font-family:inherit">'
+        + '<span style="width:15px;height:15px;border-radius:4px;border:1.5px solid ' + (mim.assembleCard ? '#18181b' : '#d4d4d8') + ';background:' + (mim.assembleCard ? '#18181b' : '#fff') + ';color:#fff;font-size:11px;display:inline-flex;align-items:center;justify-content:center">' + (mim.assembleCard ? '✓' : '') + '</span>'
+        + '<span>组装商品卡</span></button>'
+        + '</div>'
+        + '</div>'
+        + '<div style="display:flex;align-items:center;justify-content:flex-end;gap:10px;padding:16px 24px 20px;border-top:1px solid #f4f4f5">'
+        + '<button type="button" id="eaCloseMediaImportModalFoot" class="ea-btn" style="height:36px;padding:0 18px;border-radius:10px" ' + (mim.importing ? 'disabled' : '') + '>取消</button>'
+        + '<button type="button" id="eaConfirmMediaImportBtn" class="ea-btn primary" style="height:36px;padding:0 22px;border-radius:10px" ' + (mim.importing ? 'disabled' : '') + '>' + (mim.importing ? (ICONS.loader + '<span>导入中</span>') : '导入') + '</button>'
+        + '</div>'
+        + '</div></div>';
+    }
+
     function renderNoteQrModal() {
       var qm = ui.noteQrModal;
       if (!qm) return '';
@@ -8001,15 +8169,19 @@
                     + '<span>未同步相簿</span>'
                     + '<button type="button" class="ea-btn xs" data-qr-import-photos="' + esc(data.noteId) + '" ' + (ui.nePhotosImporting ? 'disabled' : '') + ' title="免解压一键导入 Mac 照片 App 并建立独立相簿，防止 iPhone 选图混图">' + (ui.nePhotosImporting ? '入库中' : '入相册') + '</button>'
                     + '</div>')
-                + '<div style="display:grid;grid-template-columns:1fr 1fr;gap:14px">'
-                + '<div style="border:1px solid #fecdd3;background:#fff5f6;border-radius:14px;padding:14px;display:flex;flex-direction:column;align-items:center;gap:10px" title="iPhone 相机扫码自动复制文案并直达小红书发布页">'
-                + '<span style="display:inline-flex;align-items:center;gap:6px;font-size:13px;font-weight:700;color:#ff2442">小红书</span>'
-                + '<div style="background:#fff;padding:8px;border-radius:10px;border:1px solid #ffe4e6;line-height:0">' + data.xhs.qrSvg + '</div>'
-                + '</div>'
-                + '<div style="border:1px solid #e4e4e7;background:#fafafa;border-radius:14px;padding:14px;display:flex;flex-direction:column;align-items:center;gap:10px" title="iPhone 相机扫码自动复制文案并直达抖音发布页">'
-                + '<span style="display:inline-flex;align-items:center;gap:6px;font-size:13px;font-weight:700;color:#18181b">抖音</span>'
-                + '<div style="background:#fff;padding:8px;border-radius:10px;border:1px solid #e4e4e7;line-height:0">' + data.douyin.qrSvg + '</div>'
-                + '</div>'
+                + '<div style="display:grid;grid-template-columns:' + (hasPlatform('xhs') && hasPlatform('douyin') ? '1fr 1fr' : '1fr') + ';gap:14px">'
+                + (hasPlatform('xhs')
+                  ? '<div style="border:1px solid #fecdd3;background:#fff5f6;border-radius:14px;padding:14px;display:flex;flex-direction:column;align-items:center;gap:10px" title="iPhone 相机扫码自动复制文案并直达小红书发布页">'
+                    + '<span style="display:inline-flex;align-items:center;gap:6px;font-size:13px;font-weight:700;color:#ff2442">小红书</span>'
+                    + '<div style="background:#fff;padding:8px;border-radius:10px;border:1px solid #ffe4e6;line-height:0">' + data.xhs.qrSvg + '</div>'
+                    + '</div>'
+                  : '')
+                + (hasPlatform('douyin')
+                  ? '<div style="border:1px solid #e4e4e7;background:#fafafa;border-radius:14px;padding:14px;display:flex;flex-direction:column;align-items:center;gap:10px" title="iPhone 相机扫码自动复制文案并直达抖音发布页">'
+                    + '<span style="display:inline-flex;align-items:center;gap:6px;font-size:13px;font-weight:700;color:#18181b">抖音</span>'
+                    + '<div style="background:#fff;padding:8px;border-radius:10px;border:1px solid #e4e4e7;line-height:0">' + data.douyin.qrSvg + '</div>'
+                    + '</div>'
+                  : '')
                 + '</div>'
               : '')))
         + '</div></div></div>';
@@ -8105,43 +8277,88 @@
         + '</div>';
     }
 
+    function openCaseDetailModalById(id) {
+      var vr = getViral(id);
+      if (!vr) return;
+      var rawLive = (Array.isArray(vr.liveMedia) && vr.liveMedia.length > 0)
+        ? vr.liveMedia.map(function (m) {
+          return {
+            image: String(m.image || '').trim(),
+            video: String(m.video || '').trim(),
+            pvtZip: String(m.pvtZip || '').trim(),
+            isLive: Boolean(m.isLive || m.video),
+          };
+        })
+        : (Array.isArray(vr.images) && vr.images.length > 0
+          ? vr.images.map(function (img) { return { image: String(img || '').trim(), video: '', pvtZip: '', isLive: false }; })
+          : (vr.imageUrl ? [{ image: String(vr.imageUrl).trim(), video: '', pvtZip: '', isLive: false }] : []));
+      ui.caseDetailModal = {
+        id: vr.id,
+        slideIdx: 0,
+        showRepInfo: false,
+        mediaMode: 'live',
+        saving: false,
+        dirty: false,
+        draft: {
+          title: String(vr.title || ''),
+          body: String(vr.body || ''),
+          hashtagsText: (Array.isArray(vr.hashtags) ? vr.hashtags : []).map(function (h) { return '#' + String(h).replace(/^#/, ''); }).join(' '),
+          deconstructedPrompt: String(vr.deconstructedPrompt || vr.sourceText || ''),
+          liveMedia: rawLive,
+        },
+      };
+      render();
+    }
+
     function renderCaseDetailModal() {
       var cm = ui.caseDetailModal;
       if (!cm || !cm.id) return '';
       var vr = getViral(cm.id);
       if (!vr) return '';
-      var liveArr = Array.isArray(vr.liveMedia) && vr.liveMedia.length > 0
-        ? vr.liveMedia
-        : (Array.isArray(vr.images) && vr.images.length > 0
-          ? vr.images.map(function (img) { return { image: img, video: '', isLive: false }; })
-          : (vr.imageUrl ? [{ image: vr.imageUrl, video: '', isLive: false }] : [{ image: '001.jpg', video: '', isLive: false }]));
+      var draft = cm.draft || {
+        title: String(vr.title || ''),
+        body: String(vr.body || ''),
+        hashtagsText: (Array.isArray(vr.hashtags) ? vr.hashtags : []).map(function (h) { return '#' + String(h).replace(/^#/, ''); }).join(' '),
+        deconstructedPrompt: String(vr.deconstructedPrompt || vr.sourceText || ''),
+        liveMedia: Array.isArray(vr.liveMedia) && vr.liveMedia.length > 0
+          ? vr.liveMedia.slice()
+          : (Array.isArray(vr.images) && vr.images.length > 0
+            ? vr.images.map(function (img) { return { image: img, video: '', pvtZip: '', isLive: false }; })
+            : (vr.imageUrl ? [{ image: vr.imageUrl, video: '', pvtZip: '', isLive: false }] : [])),
+      };
+      var liveArr = Array.isArray(draft.liveMedia) && draft.liveMedia.length > 0
+        ? draft.liveMedia
+        : [{ image: '001.jpg', video: '', pvtZip: '', isLive: false }];
       var safeIdx = Math.min(Math.max(0, Number(cm.slideIdx || 0)), Math.max(0, liveArr.length - 1));
       var curMedia = liveArr[safeIdx] || { image: '001.jpg', video: '', isLive: false };
       var isLiveSlide = Boolean(curMedia.isLive || curMedia.video);
       var canPlayLive = Boolean(curMedia.video);
       var curMediaMode = cm.mediaMode === 'image' ? 'image' : 'live';
       var showLiveVideo = canPlayLive && curMediaMode === 'live';
-      var hasLiveAny = Boolean(vr.hasLivePhoto || liveArr.some(function (m) { return m && (m.isLive || m.video); }));
+      var hasLiveAny = liveArr.some(function (m) { return Boolean(m && (m.isLive || m.video)); });
       var subParts = [liveArr.length + ' 张' + (hasLiveAny ? '实况/图片' : '图片')];
       if (vr.refStats) subParts.push(vr.refStats);
-      subParts.push('复刻将自动关联当前商品档案');
-      var tagsList = Array.isArray(vr.hashtags) ? vr.hashtags : [];
+      subParts.push('支持删减/替换/导入/拖拽调序');
       var showRep = Boolean(cm.showRepInfo);
 
       return '<div id="eaCaseModalBackdrop" class="ea-backdrop">'
         + '<div class="ea-cd-modal" role="dialog" aria-modal="true">'
+        + '<input id="eaCaseAddSlideInput" type="file" accept="image/*,video/*,.heic,.heif,.zip,.pvt.zip" multiple style="display:none" />'
+        + '<input id="eaCaseReplaceSlideInput" type="file" accept="image/*,video/*,.heic,.heif,.zip,.pvt.zip" style="display:none" />'
         + '<div class="ea-cd-hd">'
         + '<div style="min-width:0;flex:1">'
-        + '<div class="ea-cd-hd-title">' + esc(vr.title || '未命名案例') + '</div>'
+        + '<div class="ea-cd-hd-title">' + esc(draft.title || '未命名案例') + (cm.dirty ? '<span style="margin-left:6px;font-size:11px;font-weight:500;color:#d97706">未保存</span>' : '') + '</div>'
         + '<div class="ea-cd-hd-sub">' + esc(subParts.join(' · ')) + '</div>'
         + '</div>'
-        + '<div style="display:flex;align-items:center;gap:12px;flex-shrink:0">'
-        + '<button type="button" class="ea-cd-rep-btn" data-replicate-case="' + esc(vr.id) + '">复刻</button>'
+        + '<div style="display:flex;align-items:center;gap:8px;flex-shrink:0">'
+        + '<button type="button" id="eaSaveCaseBtn" class="ea-btn primary xs" ' + (cm.saving ? 'disabled' : '') + '>' + (cm.saving ? '保存中' : '保存') + '</button>'
+        + '<button type="button" class="ea-btn xs" data-replicate-case="' + esc(vr.id) + '">复刻</button>'
         + '<button type="button" id="eaCloseCaseModal" class="ea-btn ghost xs" title="关闭">' + ICONS.x + '</button>'
         + '</div>'
         + '</div>'
         + '<div class="ea-cd-body">'
-        + '<div class="ea-cd-left">'
+        + '<div class="ea-cd-left" style="flex-direction:column;gap:10px;padding:16px">'
+        + '<div style="position:relative;width:100%;display:flex;align-items:center;justify-content:center;flex:1;min-height:0">'
         + (liveArr.length > 1 ? '<button type="button" id="eaCaseModalPrev" class="ea-cd-arrow prev" title="上一张">‹</button>' : '')
         + '<div class="ea-cd-stage">'
         + (showLiveVideo
@@ -8154,39 +8371,49 @@
             + '<button type="button" class="ea-cd-mode-btn ' + (curMediaMode === 'image' ? 'active' : '') + '" data-case-media-mode="image">图片</button>'
             + '</div>'
           : '')
-        + (liveArr.length > 1
-          ? '<div class="ea-cd-dots">'
-            + liveArr.map(function (_, di) {
-              return '<button type="button" class="ea-cd-dot ' + (di === safeIdx ? 'active' : '') + '" data-case-slide-idx="' + di + '" title="第 ' + (di + 1) + ' 张"></button>';
-            }).join('')
-            + '</div>'
-          : '')
+        + '<div style="position:absolute;left:10px;bottom:10px;display:flex;align-items:center;gap:6px;z-index:2">'
+        + '<button type="button" id="eaCaseReplaceSlideBtn" class="ea-btn xs" style="background:rgba(24,24,27,.72);color:#fff;border-color:rgba(255,255,255,.22)" title="替换当前图片或实况视频">替换</button>'
+        + '</div>'
         + '</div>'
         + (liveArr.length > 1 ? '<button type="button" id="eaCaseModalNext" class="ea-cd-arrow next" title="下一张">›</button>' : '')
         + '</div>'
-        + '<div class="ea-cd-right">'
-        + '<div><div class="ea-cd-lbl">标题</div><div class="ea-cd-text" style="font-weight:500">' + esc(vr.title || '') + '</div></div>'
-        + (vr.body ? '<div><div class="ea-cd-lbl">正文</div><div class="ea-cd-text">' + esc(vr.body) + '</div></div>' : '')
-        + (tagsList.length > 0
-          ? '<div style="display:flex;flex-wrap:wrap;gap:6px">'
-            + tagsList.map(function (tg) { return '<span class="ea-tag" style="font-size:11px">#' + esc(tg) + '</span>'; }).join('')
-            + '</div>'
+        + '<div class="ea-strip" style="width:100%;justify-content:flex-start">'
+        + liveArr.map(function (mItem, ti) {
+          var slLive = Boolean(mItem && (mItem.isLive || mItem.video));
+          return '<div class="ea-mini ' + (ti === safeIdx ? 'active' : '') + '" draggable="true" data-drag-kind="case" data-drag-idx="' + ti + '" data-case-slide-idx="' + ti + '" style="cursor:pointer" title="点击切换，拖拽可调顺序">'
+            + '<img src="' + esc(mediaUrl((mItem && mItem.image) || '001.jpg')) + '" alt="" draggable="false" />'
+            + (slLive ? '<span style="position:absolute;left:3px;top:3px;padding:0 4px;border-radius:3px;background:rgba(24,24,27,.68);color:#fff;font-size:8.5px;font-weight:600;pointer-events:none">LIVE</span>' : '')
+            + '<button type="button" class="ea-mini-del" data-del-case-slide="' + ti + '" title="删除此张">×</button>'
+            + '</div>';
+        }).join('')
+        + (liveArr.length < 9
+          ? '<button type="button" id="eaCaseAddSlideBtn" class="ea-add-slot" title="导入图片或实况视频">' + ICONS.imagePlus + '<span>导入</span></button>'
           : '')
+        + '</div>'
+        + '</div>'
+        + '<div class="ea-cd-right">'
+        + '<div>'
+        + '<div class="ea-cd-lbl">标题</div>'
+        + '<input id="eaCaseEditTitle" type="text" class="ea-input" style="width:100%;font-weight:500" value="' + esc(draft.title || '') + '" placeholder="输入案例标题…" />'
+        + '</div>'
+        + '<div>'
+        + '<div class="ea-cd-lbl">正文</div>'
+        + '<textarea id="eaCaseEditBody" rows="5" class="ea-textarea" placeholder="输入或删减案例正文…">' + esc(draft.body || '') + '</textarea>'
+        + '</div>'
+        + '<div>'
+        + '<div class="ea-cd-lbl">话题标签（空格分隔）</div>'
+        + '<input id="eaCaseEditHashtags" type="text" class="ea-input" style="width:100%" value="' + esc(draft.hashtagsText || '') + '" placeholder="#标签1 #标签2" />'
+        + '</div>'
         + '<div style="border-top:1px solid #f0f0f3;padding-top:14px">'
         + '<button type="button" id="eaToggleCaseRepInfo" class="ea-cd-collapse-btn">'
         + '<span>' + (showRep ? '⌄' : '›') + '</span><span>复刻参考</span>'
         + '</button>'
         + (showRep
-          ? '<div style="display:flex;flex-direction:column;gap:14px;margin-top:12px">'
-            + '<div><div class="ea-cd-lbl">生成提示词</div><div class="ea-cd-prompt-box">' + esc(vr.deconstructedPrompt || vr.sourceText || '自动按该爆款结构与 4 层精准标签复刻') + '</div></div>'
-            + '<div><div class="ea-cd-lbl">参考图片</div><div class="ea-cd-thumbs">'
-            + liveArr.map(function (mItem, ti) {
-              return '<button type="button" class="ea-cd-thumb ' + (ti === safeIdx ? 'active' : '') + '" data-case-slide-idx="' + ti + '">'
-                + '<img src="' + esc(mediaUrl(mItem.image || '001.jpg')) + '" alt="" />'
-                + ((mItem.isLive || mItem.video) ? '<span style="position:absolute;left:4px;top:4px;padding:1px 4px;border-radius:4px;background:rgba(24,24,27,.65);color:#fff;font-size:9px">LIVE</span>' : '')
-                + '</button>';
-            }).join('')
-            + '</div></div>'
+          ? '<div style="display:flex;flex-direction:column;gap:12px;margin-top:12px">'
+            + '<div>'
+            + '<div class="ea-cd-lbl">生成提示词</div>'
+            + '<textarea id="eaCaseEditPrompt" rows="3" class="ea-textarea" placeholder="自动按该爆款结构复刻…">' + esc(draft.deconstructedPrompt || '') + '</textarea>'
+            + '</div>'
             + ((Array.isArray(vr.comments) && vr.comments.length > 0)
               ? '<div style="font-size:11px;color:#71717a;line-height:1.6">评论热问：' + esc(vr.comments.slice(0, 4).join(' / ')) + '</div>'
               : '')
@@ -8212,6 +8439,16 @@
         ? ((typeof window !== 'undefined' && window.scrollY) || (typeof document !== 'undefined' && document.documentElement && document.documentElement.scrollTop) || 0)
         : 0;
       var prevContY = sameView ? (container.scrollTop || 0) : 0;
+      var prevRootEl = (sameView && typeof container.querySelector === 'function') ? container.querySelector('.ea-root') : null;
+      var prevRootY = prevRootEl ? (prevRootEl.scrollTop || 0) : 0;
+      var prevAncestors = [];
+      if (sameView) {
+        var anc = container.parentElement;
+        while (anc) {
+          if (anc.scrollTop > 0) prevAncestors.push([anc, anc.scrollTop]);
+          anc = anc.parentElement;
+        }
+      }
       var prevModalBody = (sameView && typeof container.querySelector === 'function') ? container.querySelector('.ea-modal-body') : null;
       var prevModalY = prevModalBody ? (prevModalBody.scrollTop || 0) : 0;
       _lastRenderViewKey = curViewKey;
@@ -8257,15 +8494,14 @@
         + (!isHomeCanvas
           ? '<button type="button" class="ea-btn ghost xs" data-tab="overview" style="padding:4px 8px;margin-right:2px">← 返回</button>'
           : '<div class="ea-logo" style="font-size:10px;letter-spacing:-.02em">RSI</div>')
-        + '<button type="button" id="eaApToggleBtn" class="ea-ap-pill' + (apTopState.enabled ? ' on' : '') + '" title="点击一键开启或暂停 Agent 自动驾驶">'
+        + '<button type="button" id="eaApToggleBtn" class="ea-ap-pill' + (apTopState.enabled ? ' on' : '') + '" title="点击管理或开启自动驾驶">'
         + '<span class="ea-ap-dot"></span><span>' + (apTopState.enabled ? '运行中' : '已暂停') + '</span></button>'
         + '</div>'
         + '<div class="ea-header-r">'
         + (activeFabGenCnt > 0
           ? '<button type="button" id="eaOpenQueueFab" class="ea-btn xs" style="border-color:#fecdd3;color:#be123c">队列 ' + activeFabGenCnt + '</button>'
           : '')
-        + '<button type="button" id="eaOpenAssetsBtn" class="ea-btn ghost xs" data-goto-assets-sub="media">资产</button>'
-        + '<button type="button" id="eaOpenQuotaBtn" class="ea-btn ghost xs">配置</button>'
+        + '<button type="button" id="eaOpenQuotaBtn" class="ea-btn ' + (ui.page === 'tabs' && ui.tab === 'assets' ? 'primary' : 'ghost') + ' xs">配置</button>'
         + '</div></div></header>'
         + '<main class="ea-main">' + bodyContent + '</main>'
         + renderTaskModal()
@@ -8273,6 +8509,7 @@
         + renderQuotaModal(d)
         + renderApConfirmModal()
         + renderNoteQrModal()
+        + renderMediaImportModal()
         + (ui.dailyPackQrModal ? renderDailyPackQrModal() : '')
         + renderMediaDetailModal()
         + renderCaseDetailModal()
@@ -8296,11 +8533,95 @@
         }
       } catch {}
       if (sameView) {
-        if (prevContY > 0) container.scrollTop = prevContY;
-        if (prevWinY > 0 && typeof window !== 'undefined' && typeof window.scrollTo === 'function') window.scrollTo(0, prevWinY);
-        var nextModalBody = typeof container.querySelector === 'function' ? container.querySelector('.ea-modal-body') : null;
-        if (nextModalBody && prevModalY > 0) nextModalBody.scrollTop = prevModalY;
+        var restoreScroll = function () {
+          if (prevContY > 0) container.scrollTop = prevContY;
+          var nextRootEl = typeof container.querySelector === 'function' ? container.querySelector('.ea-root') : null;
+          if (nextRootEl && prevRootY > 0) nextRootEl.scrollTop = prevRootY;
+          for (var ai = 0; ai < prevAncestors.length; ai += 1) {
+            try { prevAncestors[ai][0].scrollTop = prevAncestors[ai][1]; } catch (_) {}
+          }
+          if (prevWinY > 0 && typeof window !== 'undefined' && typeof window.scrollTo === 'function') window.scrollTo(0, prevWinY);
+          var nextModalBody = typeof container.querySelector === 'function' ? container.querySelector('.ea-modal-body') : null;
+          if (nextModalBody && prevModalY > 0) nextModalBody.scrollTop = prevModalY;
+        };
+        restoreScroll();
+        if (typeof requestAnimationFrame === 'function') requestAnimationFrame(restoreScroll);
       }
+    }
+
+    async function uploadSingleMediaAsset(file, importMode, registerMeta) {
+      var res = await fetch(apiBase + '/media-assets/import', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/octet-stream',
+          'X-Filename': encodeURIComponent(file.name || 'upload.bin'),
+          'X-Import-Mode': importMode || 'auto',
+          'X-Register-Meta': registerMeta === false ? '0' : '1',
+        },
+        body: file,
+      });
+      var json = await res.json();
+      if (!res.ok || !json.ok) throw new Error((json && json.error) || ('导入失败 HTTP ' + res.status));
+      return json.data;
+    }
+
+    // 规范化同名配对键：兼容 macOS NFD 中文、iPhone 编辑实况（IMG_E4170 ↔ IMG_4170）及 _cover/_live 后缀
+    function normalizeMediaStem(filename) {
+      var base = String(filename || '').normalize('NFC').trim().toLowerCase().replace(/\.[^.]+$/, '');
+      base = base.replace(/[_-](?:cover|live|video|img)$/i, '');
+      base = base.replace(/^img_e(\d+)$/i, 'img_$1');
+      return base;
+    }
+
+    async function importMediaFilesBatch(fileList, opts) {
+      var files = Array.from(fileList || []);
+      if (files.length === 0) return [];
+      var importMode = (opts && opts.importMode) || 'auto';
+      var byStem = {};
+      var singles = [];
+      files.forEach(function (f) {
+        var low = String(f.name || '').normalize('NFC').trim().toLowerCase();
+        var isZip = low.endsWith('.pvt.zip') || low.endsWith('.zip');
+        var isVid = /\.(mp4|mov|m4v|webm)$/i.test(low);
+        var isImg = /\.(jpg|jpeg|png|webp|gif|heic|heif)$/i.test(low);
+        if (isZip || (!isVid && !isImg)) {
+          singles.push(f);
+          return;
+        }
+        var stem = normalizeMediaStem(low);
+        byStem[stem] = byStem[stem] || { img: null, vid: null };
+        if (isImg && !byStem[stem].img) byStem[stem].img = f;
+        else if (isVid && !byStem[stem].vid) byStem[stem].vid = f;
+        else singles.push(f);
+      });
+      var results = [];
+      var stems = Object.keys(byStem);
+      for (var si = 0; si < stems.length; si += 1) {
+        var pair = byStem[stems[si]];
+        if (pair.img && pair.vid) {
+          var imgRes = await uploadSingleMediaAsset(pair.img, 'auto', false);
+          var vidRes = await uploadSingleMediaAsset(pair.vid, 'live', false);
+          var liveId = 'med_' + String(vidRes.video || imgRes.image).replace(/[^a-zA-Z0-9._-]/g, '_');
+          var mergedPayload = {
+            image: imgRes.image || vidRes.image || '',
+            video: vidRes.video || '',
+            pvtZip: '',
+            mediaType: 'live',
+            title: String(pair.img.name || '').normalize('NFC').replace(/\.[^.]+$/, ''),
+            tags: ['实况图'],
+          };
+          var regRes = await api('/media-assets/' + encodeURIComponent(liveId), { method: 'PATCH', body: mergedPayload });
+          results.push((regRes && regRes.item) || Object.assign({ id: liveId }, mergedPayload));
+        } else if (pair.img) {
+          results.push(await uploadSingleMediaAsset(pair.img, importMode, true));
+        } else if (pair.vid) {
+          results.push(await uploadSingleMediaAsset(pair.vid, importMode, true));
+        }
+      }
+      for (var fi = 0; fi < singles.length; fi += 1) {
+        results.push(await uploadSingleMediaAsset(singles[fi], importMode, true));
+      }
+      return results;
     }
 
     // ── Event Delegation ─────────────────────────────────────────────────────
@@ -8310,6 +8631,69 @@
       if (t.id === 'eaCaseModalBackdrop' || t.closest('#eaCloseCaseModal')) {
         ui.caseDetailModal = null; render(); return;
       }
+      if (t.closest('#eaSaveCaseBtn') && ui.caseDetailModal && ui.caseDetailModal.draft) {
+        var scModal = ui.caseDetailModal;
+        var scDraft = scModal.draft;
+        var scMedia = Array.isArray(scDraft.liveMedia) ? scDraft.liveMedia.filter(function (m) { return m && (m.image || m.video); }) : [];
+        if (scMedia.length === 0) { showToast('案例至少保留 1 张图片或实况'); return; }
+        var scImages = scMedia.map(function (m) { return m.image || '001.jpg'; });
+        var scHasLive = scMedia.some(function (m) { return Boolean(m.video || m.isLive); });
+        var scTags = String(scDraft.hashtagsText || '')
+          .split(/[\s,，、#]+/)
+          .map(function (x) { return x.trim(); })
+          .filter(Boolean)
+          .slice(0, 12);
+        scModal.saving = true;
+        render();
+        api('/viral-refs/' + encodeURIComponent(scModal.id), {
+          method: 'PATCH',
+          body: {
+            title: String(scDraft.title || '').trim() || '未命名案例',
+            body: String(scDraft.body || '').trim(),
+            hashtags: scTags,
+            deconstructedPrompt: String(scDraft.deconstructedPrompt || '').trim(),
+            images: scImages,
+            imageUrl: scImages[0] || '',
+            liveMedia: scMedia,
+            hasLivePhoto: scHasLive,
+          },
+        }).then(function () {
+          if (ui.caseDetailModal && ui.caseDetailModal.id === scModal.id) {
+            ui.caseDetailModal.saving = false;
+            ui.caseDetailModal.dirty = false;
+          }
+          showToast('已保存案例修改');
+          return loadState();
+        }).catch(function (err) {
+          if (ui.caseDetailModal && ui.caseDetailModal.id === scModal.id) {
+            ui.caseDetailModal.saving = false;
+          }
+          showToast('保存失败：' + err.message);
+          render();
+        });
+        return;
+      }
+      var delCaseSlideBtn = t.closest('[data-del-case-slide]');
+      if (delCaseSlideBtn && ui.caseDetailModal && ui.caseDetailModal.draft) {
+        e.stopPropagation();
+        var cdMedia = ui.caseDetailModal.draft.liveMedia || [];
+        if (cdMedia.length <= 1) { showToast('案例至少保留 1 张配图'); return; }
+        var delIdx = Number(delCaseSlideBtn.dataset.delCaseSlide);
+        cdMedia.splice(delIdx, 1);
+        ui.caseDetailModal.slideIdx = Math.max(0, Math.min(Number(ui.caseDetailModal.slideIdx || 0), cdMedia.length - 1));
+        ui.caseDetailModal.dirty = true;
+        render(); return;
+      }
+      if (t.closest('#eaCaseAddSlideBtn') && ui.caseDetailModal && ui.caseDetailModal.draft) {
+        var addCaseInput = container.querySelector('#eaCaseAddSlideInput');
+        if (addCaseInput) addCaseInput.click();
+        return;
+      }
+      if (t.closest('#eaCaseReplaceSlideBtn') && ui.caseDetailModal && ui.caseDetailModal.draft) {
+        var repCaseInput = container.querySelector('#eaCaseReplaceSlideInput');
+        if (repCaseInput) repCaseInput.click();
+        return;
+      }
       if (t.closest('#eaToggleCaseRepInfo') && ui.caseDetailModal) {
         ui.caseDetailModal.showRepInfo = !ui.caseDetailModal.showRepInfo; render(); return;
       }
@@ -8318,8 +8702,7 @@
         ui.caseDetailModal.slideIdx = Number(caseSlideDot.dataset.caseSlideIdx || 0); render(); return;
       }
       if ((t.closest('#eaCaseModalPrev') || t.closest('#eaCaseModalNext')) && ui.caseDetailModal) {
-        var cmVr = getViral(ui.caseDetailModal.id);
-        var cmLen = cmVr ? Math.max(1, (Array.isArray(cmVr.liveMedia) && cmVr.liveMedia.length) || (Array.isArray(cmVr.images) && cmVr.images.length) || 1) : 1;
+        var cmLen = (ui.caseDetailModal.draft && Array.isArray(ui.caseDetailModal.draft.liveMedia) && ui.caseDetailModal.draft.liveMedia.length) || 1;
         var delta = t.closest('#eaCaseModalPrev') ? -1 : 1;
         ui.caseDetailModal.slideIdx = (Number(ui.caseDetailModal.slideIdx || 0) + delta + cmLen) % cmLen;
         render(); return;
@@ -8362,8 +8745,7 @@
       }
       var openCaseTopBtn = t.closest('[data-open-case]');
       if (openCaseTopBtn) {
-        ui.caseDetailModal = { id: openCaseTopBtn.dataset.openCase, slideIdx: 0, showRepInfo: false, mediaMode: 'live' };
-        render();
+        openCaseDetailModalById(openCaseTopBtn.dataset.openCase);
         return;
       }
       var caseMediaBtn = t.closest('[data-case-media]');
@@ -8431,12 +8813,17 @@
       }
 
       if (t.closest('#eaDashSyncBtn')) {
+        var syncHasXhs = hasPlatform('xhs');
+        var syncHasDy = hasPlatform('douyin');
+        var syncPlatId = (syncHasXhs && !syncHasDy) ? 'xhs' : ((!syncHasXhs && syncHasDy) ? 'douyin' : '');
+        var syncPlatText = syncPlatId === 'xhs' ? '小红书' : (syncPlatId === 'douyin' ? '抖音' : '小红书 / 抖音');
+        var syncPromptPlat = syncPlatId === 'xhs' ? '小红书' : (syncPlatId === 'douyin' ? '抖音' : '小红书与抖音');
         openTaskModal({
           command: 'fetch_metrics',
           heading: '同步数据',
-          badge: '小红书 / 抖音图文数据同步',
-          prompt: '连接 Ego (Lite) 抓取小红书与抖音图文曝光/赞藏/出单数据并回写赛马榜',
-          contextRefs: { contentType: 'note' },
+          badge: syncPlatText + '图文数据同步',
+          prompt: '连接 Ego (Lite) 抓取' + syncPromptPlat + '图文曝光/赞藏/出单数据并回写赛马榜',
+          contextRefs: syncPlatId ? { contentType: 'note', platform: syncPlatId } : { contentType: 'note' },
         });
         return;
       }
@@ -8466,6 +8853,46 @@
       if (delRedlineBtn) {
         api('/redlines/' + encodeURIComponent(delRedlineBtn.dataset.delRedline), { method: 'DELETE' })
           .then(function () { showToast('已移除该红线词'); return loadState(); })
+          .catch(function (err) { showToast(err.message); });
+        return;
+      }
+
+      if (t.closest('#eaAddFactorBtn')) {
+        var fScopeEl = container.querySelector('#eaFactorScopeSel');
+        var fLockEl = container.querySelector('#eaFactorLockSel');
+        var fDirEl = container.querySelector('#eaFactorDirectiveInput');
+        var fDir = fDirEl ? String(fDirEl.value || '').trim() : '';
+        if (!fDir) { showToast('请输入提示词因子内容'); return; }
+        api('/prompt-factors', {
+          method: 'POST',
+          body: {
+            scope: fScopeEl ? fScopeEl.value : 'copy',
+            locked: fLockEl ? fLockEl.value : 'pin',
+            label: fDir.slice(0, 28),
+            directive: fDir,
+          },
+        }).then(function () { showToast('已登记提示词进化因子'); return loadState(); })
+          .catch(function (err) { showToast(err.message); });
+        return;
+      }
+
+      var lockFactorBtn = t.closest('[data-lock-factor]');
+      if (lockFactorBtn) {
+        var lMode = lockFactorBtn.dataset.lockMode || 'none';
+        api('/prompt-factors/' + encodeURIComponent(lockFactorBtn.dataset.lockFactor) + '/lock', {
+          method: 'PATCH',
+          body: { mode: lMode },
+        }).then(function () {
+          showToast(lMode === 'pin' ? '已锁定为正向因子' : (lMode === 'ban' ? '已禁用为负向避坑因子' : '已恢复自动置信度结算'));
+          return loadState();
+        }).catch(function (err) { showToast(err.message); });
+        return;
+      }
+
+      var delFactorBtn = t.closest('[data-del-factor]');
+      if (delFactorBtn) {
+        api('/prompt-factors/' + encodeURIComponent(delFactorBtn.dataset.delFactor), { method: 'DELETE' })
+          .then(function () { showToast('已删除该因子'); return loadState(); })
           .catch(function (err) { showToast(err.message); });
         return;
       }
@@ -8596,66 +9023,17 @@
       if (prodSub) { ui.prodSub = prodSub.dataset.prodSub; render(); return; }
 
       if (t.closest('#eaOpenQuotaBtn')) {
-        openConfigModal();
-        return;
-      }
-      var cfgTabBtn = t.closest('[data-cfg-tab]');
-      if (cfgTabBtn && ui.cfgDraft) {
-        ui.cfgDraft.tab = cfgTabBtn.dataset.cfgTab || 'model';
-        render();
+        openConfigPage();
         return;
       }
       var cfgModelTabBtn = t.closest('[data-cfg-model-tab]');
-      if (cfgModelTabBtn && ui.cfgDraft) {
-        ui.cfgDraft.modelTab = cfgModelTabBtn.dataset.cfgModelTab || 'copy';
-        render();
-        return;
-      }
-      var cfgSubNavTabBtn = t.closest('[data-cfg-subnav-tab]');
-      if (cfgSubNavTabBtn && ui.cfgDraft) {
-        ui.cfgDraft.subNavTab = cfgSubNavTabBtn.dataset.cfgSubnavTab || 'assets';
-        render();
-        return;
-      }
-      if (t.closest('#eaCfgResetUiBtn') && ui.cfgDraft) {
-        ui.cfgDraft.uiConfig = getUiCfg({});
-        showToast('已恢复默认标题与导航（点击保存生效）');
-        render();
-        return;
-      }
-      var cfgMoveBtn = t.closest('[data-cfg-move]');
-      if (cfgMoveBtn && ui.cfgDraft && ui.cfgDraft.uiConfig) {
-        var parts = String(cfgMoveBtn.dataset.cfgMove || '').split(':');
-        if (parts[0] === 'l1') {
-          var idx1 = Number(parts[1]);
-          var delta1 = Number(parts[2]);
-          var arr1 = ui.cfgDraft.uiConfig.navTabs;
-          var next1 = idx1 + delta1;
-          if (arr1 && next1 >= 0 && next1 < arr1.length) {
-            var tmp1 = arr1[idx1]; arr1[idx1] = arr1[next1]; arr1[next1] = tmp1;
-            render();
-          }
-        } else if (parts[0] === 'l2') {
-          var grp = parts[1];
-          var idx2 = Number(parts[2]);
-          var delta2 = Number(parts[3]);
-          var arr2 = ui.cfgDraft.uiConfig.subNavs && ui.cfgDraft.uiConfig.subNavs[grp];
-          var next2 = idx2 + delta2;
-          if (arr2 && next2 >= 0 && next2 < arr2.length) {
-            var tmp2 = arr2[idx2]; arr2[idx2] = arr2[next2]; arr2[next2] = tmp2;
-            render();
-          }
-        }
-        return;
-      }
-      if (t.closest('#eaCloseQuotaBtn') || t.closest('#eaCancelQuotaBtn') || t.id === 'eaQuotaBackdrop') {
-        ui.quotaOpen = false;
-        ui.cfgDraft = null;
+      if (cfgModelTabBtn) {
+        ensureCfgDraft().modelTab = cfgModelTabBtn.dataset.cfgModelTab || 'copy';
         render();
         return;
       }
       if (t.closest('#eaSaveQuotaBtn')) {
-        var draftCfg = ui.cfgDraft || {};
+        var draftCfg = ensureCfgDraft();
         var qOut = draftCfg.quota || (ui.data && ui.data.quota) || {};
         var mcOut = draftCfg.modelConfig || (ui.data && ui.data.modelConfig) || {};
         var ucOut = draftCfg.uiConfig || getUiCfg(ui.data);
@@ -8670,9 +9048,8 @@
             uiConfig: ucOut,
           },
         }).then(function () {
-          ui.quotaOpen = false;
           ui.cfgDraft = null;
-          showToast('全局配置已保存');
+          showToast('模型配置已保存');
           loadState();
         }).catch(function (err) { showToast(err.message); });
         return;
@@ -8760,6 +9137,17 @@
         return;
       }
 
+      var retryFailedBtn = t.closest('[data-retry-failed-task]');
+      if (retryFailedBtn) {
+        var rTaskId = retryFailedBtn.dataset.retryFailedTask;
+        if (rTaskId) {
+          api('/tasks/' + encodeURIComponent(rTaskId) + '/resume', { method: 'POST', body: { runScript: true } })
+            .then(function () { showToast('已重新提交排队执行'); return loadState(); })
+            .catch(function (err) { showToast('重试失败：' + err.message); });
+        }
+        return;
+      }
+
       var openTaskSessBtn = t.closest('[data-open-task-session]');
       if (openTaskSessBtn) {
         var tkId = openTaskSessBtn.dataset.openTaskSession;
@@ -8809,13 +9197,27 @@
         return;
       }
 
+      var dashUncheckBtn = t.closest('[data-dash-uncheck-queue]');
+      if (dashUncheckBtn) {
+        e.stopPropagation();
+        var unchkId = dashUncheckBtn.dataset.dashUncheckQueue;
+        api('/queue/' + encodeURIComponent(unchkId), { method: 'PATCH', body: { checked: false } }).then(function () {
+          loadState();
+          showToast('已移出今日待发清单（保留在待发布列表）', function () {
+            api('/queue/' + encodeURIComponent(unchkId), { method: 'PATCH', body: { checked: true } }).then(loadState);
+          });
+        }).catch(function (err) { showToast(err.message); });
+        return;
+      }
+
       var delQueueBtn = t.closest('[data-del-queue]');
       if (delQueueBtn) {
+        e.stopPropagation();
         var delId = delQueueBtn.dataset.delQueue;
         var idx = ui.data.queue.findIndex(function (q) { return q.id === delId; });
         api('/queue/' + encodeURIComponent(delId), { method: 'DELETE' }).then(function (removed) {
           loadState();
-          showToast('已移出今日队列', function () {
+          showToast('已删除该待发布图文', function () {
             api('/queue/restore', { method: 'POST', body: { item: removed, index: idx } }).then(loadState);
           });
         }).catch(function (err) { showToast(err.message); });
@@ -8906,118 +9308,6 @@
       if (cpDetailTypeBtn) {
         ui.copyDetailType = cpDetailTypeBtn.dataset.copyDetailType || 'all';
         render();
-        return;
-      }
-
-      if (t.closest('#eaRegenCopyPackBtn') && ui.activeCopyId) {
-        var curCp = getCopyPack(ui.activeCopyId);
-        if (curCp) {
-          runGenerateCopyPack({
-            id: curCp.id,
-            profileId: curCp.baseProfileId || '',
-            product: curCp.product,
-            sellingPoints: curCp.selling_points || [],
-          });
-        }
-        return;
-      }
-
-      if (t.closest('#eaDeleteCopyDetailBtn') && ui.activeCopyId) {
-        var delActiveCpId = ui.activeCopyId;
-        api('/copy-packs/' + encodeURIComponent(delActiveCpId), { method: 'DELETE' }).then(function (res) {
-          ui.activeCopyId = null;
-          ui.page = 'tabs';
-          ui.tab = 'race';
-          ui.raceSub = 'copy';
-          loadState();
-          showToast('已删除卖点文案包', function () {
-            api('/copy-packs/restore', { method: 'POST', body: { item: res.removed, index: res.index } }).then(loadState);
-          });
-        }).catch(function (err) { showToast(err.message); });
-        return;
-      }
-
-      var delCpBtn = t.closest('[data-del-copy-pack]');
-      if (delCpBtn) {
-        var delCpId = delCpBtn.dataset.delCopyPack;
-        api('/copy-packs/' + encodeURIComponent(delCpId), { method: 'DELETE' }).then(function (res) {
-          if (ui.activeCopyId === delCpId) ui.activeCopyId = null;
-          loadState();
-          showToast('已删除卖点文案包', function () {
-            api('/copy-packs/restore', { method: 'POST', body: { item: res.removed, index: res.index } }).then(loadState);
-          });
-        }).catch(function (err) { showToast(err.message); });
-        return;
-      }
-
-      var useCpCardBtn = t.closest('[data-use-copy-card]');
-      if (useCpCardBtn) {
-        var cardPkId = useCpCardBtn.dataset.useCopyCard;
-        var cardPk = (ui.data.copyPacks || []).find(function (c) { return c.id === cardPkId; });
-        if (cardPk) {
-          var cardPid = cardPk.baseProfileId || (ui.data.baseProfiles[0] && ui.data.baseProfiles[0].id) || '';
-          var cardProf = getProfile(cardPid);
-          var cardPName = (cardProf && (cardProf.shortTitle || cardProf.title)) || cardPk.product;
-          openTaskModal({
-            command: 'generate_image',
-            heading: '生成商品卡',
-            badge: cardPName,
-            profileId: cardPid,
-            prompt: '使用已选卖点文案「' + (cardPk.product_card && cardPk.product_card.title ? cardPk.product_card.title.slice(0, 26) : cardPName) + '」生成商品卡主图并落库',
-            contextRefs: {
-              profileId: cardPid,
-              contentType: 'card',
-              imageScope: 'all',
-              imageEditMode: 'copy_only',
-              copyPackId: cardPk.id,
-              copyAssetId: '',
-              aspectRatio: '1:1',
-            },
-          });
-        }
-        return;
-      }
-
-      var useCpAssetBtn = t.closest('[data-use-copy-asset]');
-      if (useCpAssetBtn) {
-        var pair = String(useCpAssetBtn.dataset.useCopyAsset || '').split('::');
-        var assetPk = (ui.data.copyPacks || []).find(function (c) { return c.id === pair[0]; });
-        var assetObj = assetPk && (assetPk.content_assets || []).find(function (a) { return a.id === pair[1]; });
-        if (assetPk && assetObj) {
-          var aIsVid = assetObj.type === '视频';
-          var aPid = assetPk.baseProfileId || (ui.data.baseProfiles[0] && ui.data.baseProfiles[0].id) || '';
-          var aProf = getProfile(aPid);
-          var aPName = (aProf && (aProf.shortTitle || aProf.title)) || assetPk.product;
-          openTaskModal({
-            command: 'generate_image',
-            heading: aIsVid ? '生成视频' : '生成图文',
-            badge: aPName,
-            profileId: aPid,
-            prompt: '使用已选卖点文案「' + assetObj.title.slice(0, 28) + '」生成' + (aIsVid ? '9:16 竖屏视频' : '3:4 种草图文'),
-            contextRefs: aIsVid
-              ? {
-                profileId: aPid,
-                contentType: 'video',
-                paradigm: '开箱上手',
-                videoMode: (aProf && aProf.mainVideo) ? 'cover_only' : 'ai_seedance',
-                durationSec: 5,
-                aspectRatio: '9:16',
-                imageEditMode: 'copy_only',
-                copyPackId: assetPk.id,
-                copyAssetId: assetObj.id,
-              }
-              : {
-                profileId: aPid,
-                contentType: 'note',
-                paradigm: '开箱实测',
-                imageMode: 'cover_only',
-                aspectRatio: '3:4',
-                imageEditMode: 'copy_only',
-                copyPackId: assetPk.id,
-                copyAssetId: assetObj.id,
-              },
-          });
-        }
         return;
       }
 
@@ -9335,24 +9625,113 @@
         return;
       }
 
-      if (t.closest('#eaAddProfileBtn')) {
-        var n = ui.data.baseProfiles.length + 1;
-        api('/profiles', {
+      var setTplBtn = t.closest('[data-set-template-profile]');
+      if (setTplBtn) {
+        e.stopPropagation();
+        var tplPid = String(setTplBtn.dataset.setTemplateProfile || '').trim();
+        var nextTplState = setTplBtn.dataset.isTemplate !== '1';
+        api('/profiles/' + encodeURIComponent(tplPid) + '/template', {
           method: 'POST',
-          body: {
+          body: { isTemplate: nextTplState },
+        }).then(function () {
+          showToast(nextTplState ? '已设为新增商品默认模版' : '已取消默认模版');
+          loadState();
+        }).catch(function (err) { showToast(err.message || '设置模版失败'); });
+        return;
+      }
+
+      if (t.closest('#eaToggleTemplateBtn') && ui.peDraft) {
+        var nextDetTpl = !ui.peDraft.isTemplate;
+        api('/profiles/' + encodeURIComponent(ui.peDraft.id) + '/template', {
+          method: 'POST',
+          body: { isTemplate: nextDetTpl },
+        }).then(function () {
+          ui.peDraft.isTemplate = nextDetTpl;
+          showToast(nextDetTpl ? '已设为新增商品默认模版' : '已取消默认模版');
+          render();
+          loadState();
+        }).catch(function (err) { showToast(err.message || '设置模版失败'); });
+        return;
+      }
+
+      if (t.closest('#eaAddStyleBtn') && ui.peDraft) {
+        var stInp = container.querySelector('#eaAddStyleInput');
+        var rawSt = stInp ? String(stInp.value || '').trim() : '';
+        if (rawSt) {
+          var addArr = rawSt.split(/[,，、/|;\n]+/).map(function (x) { return x.trim(); }).filter(Boolean);
+          var curArr = Array.isArray(ui.peDraft.styles) ? ui.peDraft.styles.slice() : [];
+          addArr.forEach(function (v) { if (curArr.indexOf(v) < 0 && curArr.length < 12) curArr.push(v); });
+          ui.peDraft.styles = curArr;
+          if (stInp) stInp.value = '';
+          render();
+        }
+        return;
+      }
+
+      var delStyleBtn = t.closest('[data-del-style-idx]');
+      if (delStyleBtn && ui.peDraft) {
+        var delStIdx = Number(delStyleBtn.dataset.delStyleIdx);
+        if (Array.isArray(ui.peDraft.styles) && delStIdx >= 0 && delStIdx < ui.peDraft.styles.length) {
+          ui.peDraft.styles.splice(delStIdx, 1);
+          render();
+        }
+        return;
+      }
+
+      if (t.closest('#eaAddProfileBtn')) {
+        var allProfs = (ui.data && Array.isArray(ui.data.baseProfiles)) ? ui.data.baseProfiles : [];
+        var n = allProfs.length + 1;
+        var primaryPlat = (hasPlatform('xhs') && !hasPlatform('douyin'))
+          ? 'xhs'
+          : (hasPlatform('douyin') ? 'douyin' : (hasPlatform('xhs') ? 'xhs' : ''));
+        var tpl = allProfs.find(function (p) { return p && p.isTemplate; }) || null;
+        var payload;
+        if (tpl) {
+          var tplMains = Array.isArray(tpl.mainImages) && tpl.mainImages.length > 0 ? tpl.mainImages.slice() : ['001.jpg'];
+          var tplSpecs = Array.isArray(tpl.specs) && tpl.specs.length > 0
+            ? tpl.specs.map(function (sp) { return Object.assign({}, sp, { skuCode: '', previewImg: '' }); })
+            : [{ color: '默认规格', model: 'iPhone 18 Pro Max', price: Math.max(19.9, Number(tpl.minPrice || 15)), stock: 500, previewImg: '' }];
+          payload = {
             cardType: '主卡',
+            platform: tpl.platform || primaryPlat,
+            isTemplate: false,
+            publishStatus: 'unpublished',
+            code: String(379012776055131380 + n),
+            title: String(tpl.title || '新商品').replace(/\s*副本\d*$/, '').slice(0, 54) + ' 副本',
+            shortTitle: String(tpl.shortTitle || '新商品').replace(/\s*副本\d*$/, '').slice(0, 18) + n,
+            category: tpl.category || '3C数码配件 / 手机壳/保护套',
+            brand: tpl.brand || '通用',
+            minPrice: Number(tpl.minPrice || 15.0),
+            mainImages: tplMains,
+            detailImages: [],
+            sellingPoints: Array.isArray(tpl.sellingPoints) ? tpl.sellingPoints.slice() : [],
+            attributes: Array.isArray(tpl.attributes) ? JSON.parse(JSON.stringify(tpl.attributes)) : [],
+            styles: Array.isArray(tpl.styles) && tpl.styles.length > 0 ? tpl.styles.slice() : ['极简风', '小众', '气质'],
+            specs: tplSpecs,
+          };
+        } else {
+          payload = {
+            cardType: '主卡',
+            platform: primaryPlat,
+            isTemplate: false,
+            publishStatus: 'unpublished',
             code: String(379012776055131380 + n),
             title: '适用iPhone18ProMax新款高透透明手机壳 系列' + n,
             shortTitle: '18PM新款透明壳' + n,
             mainImages: ['001.jpg'],
-            detailImages: ['001.jpg'],
+            detailImages: [],
             minPrice: 15.0,
-            specs: [{ color: '高透经典版', model: 'iPhone 18 Pro Max', price: 19.9, stock: 500, previewImg: '001.jpg' }],
-          },
+            styles: ['极简风', '小众', '气质'],
+            specs: [{ color: '高透经典版', model: 'iPhone 18 Pro Max', price: 19.9, stock: 500, previewImg: '' }],
+          };
+        }
+        api('/profiles', {
+          method: 'POST',
+          body: payload,
         }).then(function (created) {
           loadState().then(function () { openProductDetail(created.id, 'assets'); });
-          showToast('已新建主卡档案');
-        }).catch(function (err) { showToast(err.message); });
+          showToast(tpl ? '已按模版新建商品，请修改后保存' : '已新建商品档案');
+        }).catch(function (err) { showToast(err.message || '新建商品失败'); });
         return;
       }
 
@@ -9621,14 +10000,37 @@
       var peTab = t.closest('[data-pe-tab]');
       if (peTab) { ui.peSubTab = peTab.dataset.peTab; render(); return; }
 
+      var toggleLayeredTagBtn = t.closest('[data-toggle-layered-tag]');
+      if (toggleLayeredTagBtn && ui.peDraft) {
+        var presetVal = String(toggleLayeredTagBtn.dataset.toggleLayeredTag || '').trim();
+        if (!presetVal) return;
+        ui.peDraft.sellingPoints = Array.isArray(ui.peDraft.sellingPoints) ? ui.peDraft.sellingPoints : [];
+        var hitIdx = ui.peDraft.sellingPoints.indexOf(presetVal);
+        if (hitIdx >= 0) {
+          ui.peDraft.sellingPoints.splice(hitIdx, 1);
+        } else {
+          if (ui.peDraft.sellingPoints.length >= 12) { showToast('最多添加 12 个标签'); return; }
+          ui.peDraft.sellingPoints.push(presetVal);
+        }
+        render();
+        return;
+      }
+
       if (t.closest('#eaAddSellingBtn') && ui.peDraft) {
         var spInput = container.querySelector('#eaNewSellingInput');
-        var val = String(spInput ? spInput.value : '').trim();
-        if (!val) { showToast('请输入卖点标签内容'); return; }
+        var rawVal = String(spInput ? spInput.value : '').trim();
+        var itemsToAdd = rawVal.split(/[,，、\s]+/).map(function (s) { return s.replace(/^#+/, '').trim(); }).filter(Boolean);
+        if (!itemsToAdd.length) { showToast('请输入标签内容'); return; }
         ui.peDraft.sellingPoints = Array.isArray(ui.peDraft.sellingPoints) ? ui.peDraft.sellingPoints : [];
-        if (ui.peDraft.sellingPoints.length >= 12) { showToast('最多添加 12 个卖点标签'); return; }
-        if (ui.peDraft.sellingPoints.indexOf(val) >= 0) { showToast('该卖点标签已存在'); return; }
-        ui.peDraft.sellingPoints.push(val);
+        var addedCnt = 0;
+        for (var ai = 0; ai < itemsToAdd.length; ai += 1) {
+          var one = itemsToAdd[ai].slice(0, 24);
+          if (ui.peDraft.sellingPoints.length >= 12) { showToast('最多添加 12 个标签'); break; }
+          if (ui.peDraft.sellingPoints.indexOf(one) >= 0) continue;
+          ui.peDraft.sellingPoints.push(one);
+          addedCnt += 1;
+        }
+        if (addedCnt === 0 && ui.peDraft.sellingPoints.length < 12) { showToast('该标签已存在'); return; }
         render();
         var nextInp = container.querySelector('#eaNewSellingInput');
         if (nextInp) nextInp.focus();
@@ -9906,6 +10308,7 @@
         render();
         api('/profiles/' + encodeURIComponent(ui.peDraft.id) + '/auto-fill', { method: 'POST' }).then(function (updated) {
           ui.peDraft.attributes = updated.attributes;
+          if (updated && updated.brand) ui.peDraft.brand = updated.brand;
           ui.peAutoFilling = false;
           ui.peHighlightAttrs = true;
           render();
@@ -11282,14 +11685,66 @@
         return;
       }
 
-      // Assets sub-tabs: 素材 | 案例 | 产品 | 规则
+      // 配置页二级子标签：产品 | 案例 | 素材 | 系统
       var assetsSubBtn = t.closest('[data-assets-sub]');
       if (assetsSubBtn) {
         var nextSub = assetsSubBtn.dataset.assetsSub;
-        ui.assetsSubTab = nextSub === 'media'
-          ? 'media'
-          : (nextSub === 'rules' ? 'rules' : ((nextSub === 'cases' || nextSub === 'scenes') ? 'cases' : 'products'));
+        if (nextSub === 'model' || nextSub === 'platform') nextSub = 'system';
+        ui.assetsSubTab = ['products', 'cases', 'media', 'system'].includes(nextSub)
+          ? nextSub
+          : (nextSub === 'scenes' ? 'cases' : 'products');
+        if (ui.assetsSubTab === 'system') {
+          ensureCfgDraft();
+          ensureLlmMeta();
+          loadJimengMeta(false);
+          ensurePlatformRows();
+        }
         render();
+        return;
+      }
+      if (t.closest('#eaSavePhotosWatchBtn')) {
+        var enEl = container.querySelector('#eaCfgPhotosEnabled');
+        var asmEl = container.querySelector('#eaCfgPhotosAssembleCard');
+        var pubEl = container.querySelector('#eaCfgPhotosAutoPublish');
+        var albEl = container.querySelector('#eaCfgPhotosAlbum');
+        var minEl = container.querySelector('#eaCfgPhotosMinCount');
+        var albumName = String(albEl ? albEl.value : '').trim() || '产品图';
+        var minCnt = Math.max(1, Math.min(30, Number(minEl ? minEl.value : 6) || 6));
+        api('/photos-watch', {
+          method: 'PATCH',
+          body: {
+            enabled: Boolean(enEl ? enEl.checked : true),
+            autoAssembleCard: Boolean(asmEl ? asmEl.checked : true),
+            autoPublishCard: Boolean(pubEl ? pubEl.checked : true),
+            albumName: albumName,
+            minNewLiveCount: minCnt,
+          },
+        }).then(function () {
+          showToast('相册导入配置已保存（相册「' + albumName + '」 · 每轮导入 ' + minCnt + ' 张）');
+          loadState();
+        }).catch(function (err) {
+          showToast('保存失败：' + (err && err.message ? err.message : String(err)));
+        });
+        return;
+      }
+      if (t.closest('#eaCheckPhotosWatchBtn') && !ui.photosWatchChecking) {
+        ui.photosWatchChecking = true;
+        render();
+        api('/photos-watch/check', { method: 'POST', body: {} }).then(function (res) {
+          ui.photosWatchChecking = false;
+          if (res && res.triggered) {
+            showToast('已从相册导入 ' + res.importedCount + ' 张实况并启动组装');
+          } else if (res && res.ok) {
+            showToast('检测完成：当前新增 ' + Number(res.newCount || 0) + ' 张实况（阈值 ' + Number(res.minNewLiveCount || 6) + ' 张）');
+          } else {
+            showToast((res && res.reason) || '检测失败');
+          }
+          loadState();
+        }).catch(function (err) {
+          ui.photosWatchChecking = false;
+          showToast('检测失败：' + (err && err.message ? err.message : String(err)));
+          render();
+        });
         return;
       }
       if (t.closest('#eaToggleDashFeedBtn')) {
@@ -11320,16 +11775,21 @@
       }
       if (t.closest('#eaApToggleBtn')) {
         var curApEn = Boolean(ui.data && ui.data.autopilot && ui.data.autopilot.enabled);
-        if (curApEn) {
-          api('/autopilot', { method: 'PATCH', body: { enabled: false } }).then(function () {
-            showToast('已暂停自动驾驶');
-            loadState();
-          }).catch(function (err) {
-            showToast('暂停失败：' + (err && err.message ? err.message : String(err)));
-          });
-        } else {
-          openApConfirmModal('enable');
-        }
+        openApConfirmModal(curApEn ? 'manage' : 'enable');
+        return;
+      }
+      if (t.closest('#eaApPauseBtn') && ui.apConfirmModal && !ui.apConfirmModal.submitting) {
+        ui.apConfirmModal.submitting = true;
+        render();
+        api('/autopilot', { method: 'PATCH', body: { enabled: false } }).then(function () {
+          ui.apConfirmModal = null;
+          showToast('已暂停自动驾驶');
+          loadState();
+        }).catch(function (err) {
+          if (ui.apConfirmModal) ui.apConfirmModal.submitting = false;
+          showToast('暂停失败：' + (err && err.message ? err.message : String(err)));
+          render();
+        });
         return;
       }
       if (t.closest('#eaApTickBtn')) {
@@ -11365,26 +11825,34 @@
           .map(function (a) { return a.type; });
         cmSub.submitting = true;
         render();
-        if (cmSub.mode === 'enable') {
+        if (cmSub.mode === 'enable' || cmSub.mode === 'manage') {
           var rulePatch = { enabled: true };
           (cmSub.rules || []).forEach(function (rl) {
             if (rl && rl.key) rulePatch[rl.key] = Boolean(rl.enabled);
           });
+          var ivModal = container.querySelector('#eaApModalInterval');
+          var lvModal = container.querySelector('#eaApModalLiveTarget');
+          var ntModal = container.querySelector('#eaApModalNoteTarget');
+          if (ivModal) rulePatch.intervalMin = Math.max(5, Math.min(240, Number(ivModal.value || 30)));
+          if (lvModal) rulePatch.dailyLiveTarget = Math.max(1, Math.min(30, Number(lvModal.value || 3)));
+          if (ntModal) rulePatch.dailyNoteTarget = Math.max(1, Math.min(20, Number(ntModal.value || 2)));
           api('/autopilot', { method: 'PATCH', body: rulePatch }).then(function () {
-            if (allowedTypes.length > 0) {
+            if (cmSub.mode === 'enable' && allowedTypes.length > 0) {
               return api('/autopilot/tick', { method: 'POST', body: { allowedTypes: allowedTypes } });
             }
             return null;
           }).then(function (tickRes) {
             ui.apConfirmModal = null;
-            var msg = (tickRes && Array.isArray(tickRes.actionsTaken) && tickRes.actionsTaken.length)
-              ? ('已开启自动驾驶 · ' + tickRes.actionsTaken.join('；'))
-              : '已开启自动驾驶';
+            var msg = cmSub.mode === 'manage'
+              ? '已保存自动驾驶设置'
+              : ((tickRes && Array.isArray(tickRes.actionsTaken) && tickRes.actionsTaken.length)
+                ? ('已开启自动驾驶 · ' + tickRes.actionsTaken.join('；'))
+                : '已开启自动驾驶');
             showToast(msg);
             loadState();
           }).catch(function (err) {
             if (ui.apConfirmModal) ui.apConfirmModal.submitting = false;
-            showToast('开启失败：' + (err && err.message ? err.message : String(err)));
+            showToast((cmSub.mode === 'manage' ? '保存失败：' : '开启失败：') + (err && err.message ? err.message : String(err)));
             render();
           });
         } else {
@@ -11402,28 +11870,6 @@
             render();
           });
         }
-        return;
-      }
-      if (t.closest('#eaSaveApRulesBtn')) {
-        var ivEl = container.querySelector('#eaRuleInterval');
-        var lvEl = container.querySelector('#eaRuleLiveTarget');
-        var ntEl = container.querySelector('#eaRuleNoteTarget');
-        var patchBody = {
-          intervalMin: ivEl ? Number(ivEl.value || 30) : 30,
-          dailyLiveTarget: lvEl ? Number(lvEl.value || 6) : 6,
-          dailyNoteTarget: ntEl ? Number(ntEl.value || 3) : 3,
-          autoPatrol: Boolean((container.querySelector('#eaRuleAutoPatrol') || {}).checked),
-          autoGenerateLive: Boolean((container.querySelector('#eaRuleAutoGen') || {}).checked),
-          autoAssembleNote: Boolean((container.querySelector('#eaRuleAutoAsm') || {}).checked),
-          autoSyncMetrics: Boolean((container.querySelector('#eaRuleAutoSync') || {}).checked),
-          autoEvolve: Boolean((container.querySelector('#eaRuleAutoEvolve') || {}).checked),
-        };
-        api('/autopilot', { method: 'PATCH', body: patchBody }).then(function () {
-          showToast('已保存自动驾驶规则');
-          loadState();
-        }).catch(function (err) {
-          showToast('保存失败：' + (err && err.message ? err.message : String(err)));
-        });
         return;
       }
       if (t.closest('#eaDashPlusBtn')) {
@@ -11921,7 +12367,7 @@
           command: 'fetch_metrics',
           heading: '同步数据',
           badge: '全渠道图文取数',
-          prompt: '同步小红书与抖店已发图文的曝光、点击与出单数据',
+          prompt: '同步' + channelText('与') + '已发图文的曝光、点击与出单数据',
           contextRefs: { contentType: 'note' },
         });
         return;
@@ -11944,15 +12390,21 @@
       }
       if (t.closest('#eaDashBatchPhotosBtn')) {
         var dCur = ui.data || {};
-        var livePendingNoteIds = (dCur.queue || []).filter(function (q) {
-          if (!q || q.publishStatus === 'published' || q.publishStatus === 'pending_claim') return false;
-          var nid = q.noteId || q.productId;
-          return Boolean(q.hasLivePhoto || (nid && (getNote(nid) || {}).hasLivePhoto));
-        }).map(function (q) { return q.noteId || q.productId; }).filter(Boolean);
-        if (!livePendingNoteIds.length) { showToast('当前暂无待发实况图文'); return; }
+        var checkedPendingQ = (dCur.queue || []).filter(function (q) {
+          return q && q.checked !== false && q.publishStatus !== 'published' && q.publishStatus !== 'pending_claim' && (q.contentType === 'note' || Boolean(q.noteId));
+        });
+        var isLiveOrVideoQ = function (q) {
+          var nid = q && (q.noteId || q.productId);
+          var nObj = nid ? getNote(nid) : null;
+          return Boolean(q.hasLivePhoto || (nObj && (nObj.hasLivePhoto || nObj.paradigm === '主图视频笔记' || (Array.isArray(nObj.liveMedia) && nObj.liveMedia.some(function (m) { return m && m.video; })))));
+        };
+        var liveOrVideoQ = checkedPendingQ.filter(isLiveOrVideoQ);
+        var targetHomeQ = (liveOrVideoQ.length > 0 ? liveOrVideoQ : checkedPendingQ).slice(0, 9);
+        var livePendingNoteIds = targetHomeQ.filter(isLiveOrVideoQ).map(function (q) { return q.noteId || q.productId; }).filter(Boolean);
+        if (!livePendingNoteIds.length) { showToast('当前暂无待发实况/视频笔记'); return; }
         ui.dashBatchPhotosImporting = true;
         render();
-        showToast('正在将 ' + livePendingNoteIds.length + ' 篇待发实况图文导入 Mac 照片 App…');
+        showToast('正在将 ' + livePendingNoteIds.length + ' 篇待发笔记导入 Mac 照片 App…');
         (function runNext(idx, okCnt) {
           if (idx >= livePendingNoteIds.length) {
             ui.dashBatchPhotosImporting = false;
@@ -12251,6 +12703,154 @@
           });
         return;
       }
+      if (t.closest('#eaCloseMediaImportModal') || t.closest('#eaCloseMediaImportModalFoot') || t.id === 'eaMediaImportBackdrop') {
+        if (ui.mediaImportModal && !ui.mediaImportModal.importing) {
+          ui.mediaImportModal = null;
+          render();
+        }
+        return;
+      }
+      var pickSceneBtn = t.closest('[data-pick-import-scene]');
+      if (pickSceneBtn && ui.mediaImportModal && !ui.mediaImportModal.importing) {
+        var nextSc = String(pickSceneBtn.dataset.pickImportScene || '').trim();
+        ui.mediaImportModal.scene = ui.mediaImportModal.scene === nextSc ? '' : nextSc;
+        if (ui.mediaImportModal.scene) ui.mediaImportModal.customScene = '';
+        render();
+        return;
+      }
+      var toggleImportOptBtn = t.closest('[data-toggle-import-opt]');
+      if (toggleImportOptBtn && ui.mediaImportModal && !ui.mediaImportModal.importing) {
+        var optKey = String(toggleImportOptBtn.dataset.toggleImportOpt || '').trim();
+        if (optKey === 'assembleCard') {
+          ui.mediaImportModal.assembleCard = !ui.mediaImportModal.assembleCard;
+          render();
+        }
+        return;
+      }
+      if (t.closest('#eaConfirmMediaImportBtn') && ui.mediaImportModal && !ui.mediaImportModal.importing) {
+        var mimNow = ui.mediaImportModal;
+        var selProfEl = container.querySelector('#eaImportMediaProfile');
+        var custScEl = container.querySelector('#eaImportMediaSceneInput');
+        var chosenPid = selProfEl ? String(selProfEl.value || '').trim() : String(mimNow.profileId || '').trim();
+        var chosenScene = (custScEl ? String(custScEl.value || '').trim() : '') || String(mimNow.scene || '').trim();
+        var wantAssembleCard = Boolean(mimNow.assembleCard);
+        var wantAssembleNote = wantAssembleCard;
+        var batchFiles = Array.isArray(mimNow.files) ? mimNow.files.slice() : [];
+        var shootBatchId = 'batch_' + Date.now().toString(36) + '_' + Math.random().toString(36).slice(2, 6);
+        mimNow.importing = true;
+        ui.mediaImporting = true;
+        render();
+        importMediaFilesBatch(batchFiles, { importMode: 'auto' }).then(async function (items) {
+          var importedIds = [];
+          for (var ii = 0; ii < items.length; ii += 1) {
+            var it = items[ii];
+            if (!it || !it.id) continue;
+            importedIds.push(it.id);
+            var baseTags = Array.isArray(it.tags) ? it.tags.slice() : [];
+            if (baseTags.indexOf('实拍') < 0) baseTags.push('实拍');
+            if (chosenScene && baseTags.indexOf(chosenScene) < 0) baseTags.push(chosenScene);
+            try {
+              await api('/media-assets/' + encodeURIComponent(it.id), {
+                method: 'PATCH',
+                body: {
+                  // 勾选「组装商品卡」时，弹窗所选商品仅作克隆源，素材暂不绑定旧商品，待新商品卡生成后自动绑定到新商品卡
+                  baseProfileId: wantAssembleCard ? '' : chosenPid,
+                  shootBatchId: shootBatchId,
+                  sceneTag: chosenScene,
+                  tags: baseTags,
+                },
+              });
+            } catch (_) {}
+          }
+          var liveMergedCount = items.filter(function (x) { return x && x.mediaType === 'live'; }).length;
+          var hasImportedVideo = items.some(function (x) { return x && Boolean(x.video); });
+          ui.mediaImportModal = null;
+          ui.mediaImporting = false;
+          showToast('已导入 ' + items.length + ' 个素材' + (liveMergedCount > 0 ? '（含 ' + liveMergedCount + ' 组实况 Live）' : '') + '，后台自动打标中…');
+          loadState();
+
+          var createdCardIdPromise = Promise.resolve(chosenPid);
+          // 1) 勾选「组装商品卡」：弹窗所选商品仅作为克隆源，导入素材最终全部自动绑定到新建商品卡
+          if (wantAssembleCard && importedIds.length > 0) {
+            if (hasImportedVideo && dshBridge && dshBridge.canRunAgent()) {
+              api('/media-assets/prepare-product-card-task', {
+                method: 'POST',
+                body: {
+                  ids: importedIds,
+                  templateProfileId: chosenPid,
+                  sceneTag: chosenScene,
+                  assembleNoteAfterCard: wantAssembleNote,
+                  apiBase: apiBase,
+                },
+              }).then(function (prep) {
+                if (prep && prep.task && prep.agentPrompt) {
+                  showToast('已启动主图视频剪辑 Agent，成片后将克隆所选商品组装新商品卡…');
+                  dshBridge.launchTaskSession({
+                    task: prep.task,
+                    command: 'edit_product_video',
+                    heading: '主图视频剪辑 · 组装商品卡',
+                    badge: prep.videoCount + '段视频 · ' + prep.imageCount + '张图',
+                    agentPrompt: prep.agentPrompt,
+                    onStateChange: loadState,
+                    onNavigateTab: function (targetTab) { ui.page = 'tabs'; ui.tab = targetTab; loadState(); },
+                    onOpenProfile: function (pid) { openProductDetail(pid, 'assets'); },
+                  }).catch(function (err) {
+                    showToast('启动剪辑 Agent 失败：' + (err && err.message ? err.message : String(err)));
+                  });
+                }
+              }).catch(function (err) {
+                showToast('准备商品卡剪辑任务失败：' + (err && err.message ? err.message : String(err)));
+              });
+            } else {
+              createdCardIdPromise = api('/media-assets/assemble-product-card', {
+                method: 'POST',
+                body: { ids: importedIds, templateProfileId: chosenPid },
+              }).then(function (cardRes) {
+                showToast('已克隆所选商品并组装新商品卡，素材已自动关联');
+                var newPid = (cardRes && cardRes.profile && cardRes.profile.id) ? cardRes.profile.id : chosenPid;
+                loadState().then(function () {
+                  if (newPid) openProductDetail(newPid, 'assets');
+                });
+                return newPid;
+              }).catch(function (err) {
+                showToast('组装商品卡失败：' + (err && err.message ? err.message : String(err)));
+                return chosenPid;
+              });
+            }
+          }
+
+          // 2) 后台静默调用视觉模型丰富标签；若勾选「组装图文」，打标完后立即用同批素材自动组装实况图文
+          (async function () {
+            var taggedOk = 0;
+            for (var ti = 0; ti < Math.min(12, importedIds.length); ti += 1) {
+              try {
+                await api('/media-assets/' + encodeURIComponent(importedIds[ti]) + '/ai-tag', { method: 'POST', body: {} });
+                taggedOk += 1;
+              } catch (_) {}
+            }
+            if (wantAssembleNote && importedIds.length > 0 && !(wantAssembleCard && hasImportedVideo)) {
+              try {
+                var targetNotePid = await createdCardIdPromise;
+                await api('/media-assets/assemble-note', {
+                  method: 'POST',
+                  body: { ids: importedIds, profileId: targetNotePid },
+                });
+                showToast('已用本批实拍素材自动组装图文并加入待发布');
+              } catch (asmErr) {
+                showToast('自动组装图文失败：' + (asmErr && asmErr.message ? asmErr.message : String(asmErr)));
+              }
+            }
+            if (taggedOk > 0 || wantAssembleNote) loadState();
+          }());
+        }).catch(function (err) {
+          if (ui.mediaImportModal) ui.mediaImportModal.importing = false;
+          ui.mediaImporting = false;
+          showToast('导入失败：' + (err && err.message ? err.message : String(err)));
+          render();
+        });
+        return;
+      }
+
       if (t.closest('#eaCloseNoteQrModal') || t.id === 'eaNoteQrBackdrop') {
         ui.noteQrModal = null;
         render();
@@ -12278,6 +12878,28 @@
             render();
           });
         }
+        return;
+      }
+      if (t.closest('#eaReassembleNoteBtn') && ui.neDraft && !ui.neReassembling) {
+        var reasmNoteId = ui.neDraft.id;
+        ui.neReassembling = true;
+        render();
+        api('/notes/' + encodeURIComponent(reasmNoteId) + '/reassemble', { method: 'POST', body: {} }).then(function (res) {
+          ui.neReassembling = false;
+          var updated = res && res.note ? res.note : null;
+          if (updated && ui.neDraft && ui.neDraft.id === reasmNoteId) {
+            ui.neDraft = JSON.parse(JSON.stringify(updated));
+            ui.neHeroIdx = 0;
+          }
+          var imgCnt = (updated && Array.isArray(updated.images)) ? updated.images.length : 0;
+          showToast('已重新组装笔记' + (imgCnt ? ('（' + imgCnt + ' 图）') : ''));
+          render();
+          loadState();
+        }).catch(function (err) {
+          ui.neReassembling = false;
+          showToast('重新组装失败：' + (err && err.message ? err.message : String(err)), true);
+          render();
+        });
         return;
       }
       if (t.closest('#eaNoteImportPhotosBtn') && ui.neDraft && !ui.nePhotosImporting) {
@@ -12483,7 +13105,7 @@
       if ((t.closest('#eaImportCaseBtn') || t.closest('#eaRetryImportCaseBtn')) && !ui.caseImporting) {
         var urlInEl = container.querySelector('#eaCaseUrlInput');
         var rawCaseTxt = String((urlInEl ? urlInEl.value : ui.caseImportInput) || '').trim();
-        if (!rawCaseTxt) { showToast('请先粘贴抖音或小红书图文分享口令或链接'); return; }
+        if (!rawCaseTxt) { showToast('请先粘贴' + (hasPlatform('douyin') ? '抖音或小红书' : '小红书') + '图文分享口令或链接'); return; }
         ui.caseImportInput = rawCaseTxt;
         ui.caseImporting = true;
         ui.caseAuthAlert = null;
@@ -12502,7 +13124,7 @@
           }
           ui.caseImportInput = '';
           ui.caseAuthAlert = null;
-          showToast('✓ 已导入案例：' + ((res && res.viralRef && res.viralRef.title) || '图文案例'));
+          showToast((res && (res.duplicated || res.updatedExisting) ? '✓ 案例已在库中，已刷新并置顶：' : '✓ 已导入案例：') + ((res && res.viralRef && res.viralRef.title) || '图文案例'));
           loadState();
         }).catch(function (err) {
           ui.caseImporting = false;
@@ -12513,7 +13135,7 @@
       }
       var openCaseBtn = t.closest('[data-open-case]');
       if (openCaseBtn) {
-        ui.caseDetailModal = { id: openCaseBtn.dataset.openCase, slideIdx: 0, showRepInfo: false };
+        openCaseDetailModalById(openCaseBtn.dataset.openCase);
         render();
         return;
       }
@@ -13095,6 +13717,29 @@
         }
       }
 
+      if (ui.caseDetailModal && ui.caseDetailModal.draft) {
+        if (t.id === 'eaCaseEditTitle') {
+          ui.caseDetailModal.draft.title = t.value;
+          ui.caseDetailModal.dirty = true;
+          return;
+        }
+        if (t.id === 'eaCaseEditBody') {
+          ui.caseDetailModal.draft.body = t.value;
+          ui.caseDetailModal.dirty = true;
+          return;
+        }
+        if (t.id === 'eaCaseEditHashtags') {
+          ui.caseDetailModal.draft.hashtagsText = t.value;
+          ui.caseDetailModal.dirty = true;
+          return;
+        }
+        if (t.id === 'eaCaseEditPrompt') {
+          ui.caseDetailModal.draft.deconstructedPrompt = t.value;
+          ui.caseDetailModal.dirty = true;
+          return;
+        }
+      }
+
       if (ui.neDraft) {
         if (t.id === 'eaNeTitle') {
           ui.neDraft.title = t.value;
@@ -13459,72 +14104,6 @@
         t.value = '';
         return;
       }
-      async function uploadSingleMediaAsset(file, importMode, registerMeta) {
-        var res = await fetch(apiBase + '/media-assets/import', {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/octet-stream',
-            'X-Filename': encodeURIComponent(file.name || 'upload.bin'),
-            'X-Import-Mode': importMode || 'auto',
-            'X-Register-Meta': registerMeta === false ? '0' : '1',
-          },
-          body: file,
-        });
-        var json = await res.json();
-        if (!res.ok || !json.ok) throw new Error((json && json.error) || ('导入失败 HTTP ' + res.status));
-        return json.data;
-      }
-
-      async function importMediaFilesBatch(fileList, opts) {
-        var files = Array.from(fileList || []);
-        if (files.length === 0) return [];
-        var importMode = (opts && opts.importMode) || 'auto';
-        var byStem = {};
-        var singles = [];
-        files.forEach(function (f) {
-          var low = String(f.name || '').toLowerCase();
-          var isZip = low.endsWith('.pvt.zip') || low.endsWith('.zip');
-          var isVid = /\.(mp4|mov|m4v|webm)$/i.test(low);
-          var isImg = /\.(jpg|jpeg|png|webp|gif|heic|heif)$/i.test(low);
-          if (isZip || (!isVid && !isImg)) {
-            singles.push(f);
-            return;
-          }
-          var stem = low.replace(/\.[^.]+$/, '');
-          byStem[stem] = byStem[stem] || { img: null, vid: null };
-          if (isImg && !byStem[stem].img) byStem[stem].img = f;
-          else if (isVid && !byStem[stem].vid) byStem[stem].vid = f;
-          else singles.push(f);
-        });
-        var results = [];
-        var stems = Object.keys(byStem);
-        for (var si = 0; si < stems.length; si += 1) {
-          var pair = byStem[stems[si]];
-          if (pair.img && pair.vid) {
-            var imgRes = await uploadSingleMediaAsset(pair.img, 'auto', false);
-            var vidRes = await uploadSingleMediaAsset(pair.vid, 'live', false);
-            var liveId = 'med_' + String(vidRes.video || imgRes.image).replace(/[^a-zA-Z0-9._-]/g, '_');
-            var mergedPayload = {
-              image: imgRes.image || vidRes.image || '',
-              video: vidRes.video || '',
-              pvtZip: '',
-              mediaType: 'live',
-              title: String(pair.img.name || '').replace(/\.[^.]+$/, ''),
-              tags: ['实况图'],
-            };
-            var regRes = await api('/media-assets/' + encodeURIComponent(liveId), { method: 'PATCH', body: mergedPayload });
-            results.push((regRes && regRes.item) || Object.assign({ id: liveId }, mergedPayload));
-          } else if (pair.img) {
-            results.push(await uploadSingleMediaAsset(pair.img, importMode, true));
-          } else if (pair.vid) {
-            results.push(await uploadSingleMediaAsset(pair.vid, importMode, true));
-          }
-        }
-        for (var fi = 0; fi < singles.length; fi += 1) {
-          results.push(await uploadSingleMediaAsset(singles[fi], importMode, true));
-        }
-        return results;
-      }
 
       if (t.id === 'eaDashUploadLiveInput' && t.files && t.files.length) {
         ui.dashComp.uploading = true;
@@ -13617,16 +14196,71 @@
         return;
       }
       if (t.id === 'eaMediaImportInput' && t.files && t.files.length) {
-        ui.mediaImporting = true;
+        var pickedFiles = Array.from(t.files);
+        var defaultProfId = (ui.data && Array.isArray(ui.data.baseProfiles) && ui.data.baseProfiles[0])
+          ? ui.data.baseProfiles[0].id
+          : '';
+        ui.mediaImportModal = {
+          files: pickedFiles,
+          profileId: defaultProfId,
+          scene: '',
+          customScene: '',
+          assembleCard: false,
+          importing: false,
+        };
+        t.value = '';
         render();
-        importMediaFilesBatch(t.files, { importMode: 'auto' }).then(function (items) {
-          ui.mediaImporting = false;
-          showToast('已导入 ' + items.length + ' 个素材');
-          loadState();
+        return;
+      }
+      if (t.id === 'eaCaseAddSlideInput' && t.files && t.files.length && ui.caseDetailModal && ui.caseDetailModal.draft) {
+        importMediaFilesBatch(t.files, { importMode: 'live' }).then(function (items) {
+          if (!items.length || !ui.caseDetailModal || !ui.caseDetailModal.draft) return;
+          var list = ui.caseDetailModal.draft.liveMedia || [];
+          var addedCnt = 0;
+          var anyVid = false;
+          items.forEach(function (it) {
+            if (!it || list.length >= 9) return;
+            list.push({
+              image: it.image || '001.jpg',
+              video: it.video || '',
+              pvtZip: it.pvtZip || '',
+              isLive: Boolean(it.video),
+            });
+            if (it.video) anyVid = true;
+            addedCnt += 1;
+          });
+          ui.caseDetailModal.draft.liveMedia = list;
+          if (addedCnt > 0) {
+            ui.caseDetailModal.slideIdx = Math.max(0, list.length - 1);
+            ui.caseDetailModal.dirty = true;
+            showToast('已导入 ' + addedCnt + ' 个案例素材' + (anyVid ? '（含实况/视频）' : '') + '，点「保存」生效');
+            render();
+          }
         }).catch(function (err) {
-          ui.mediaImporting = false;
           showToast('导入失败：' + err.message);
-          render();
+        });
+        t.value = '';
+        return;
+      }
+      if (t.id === 'eaCaseReplaceSlideInput' && t.files && t.files[0] && ui.caseDetailModal && ui.caseDetailModal.draft) {
+        var repCaseIdx = Math.max(0, Number(ui.caseDetailModal.slideIdx || 0));
+        importMediaFilesBatch(t.files, { importMode: 'live' }).then(function (items) {
+          var first = items && items[0];
+          if (!first || !ui.caseDetailModal || !ui.caseDetailModal.draft) return;
+          var list = ui.caseDetailModal.draft.liveMedia || [];
+          if (repCaseIdx >= 0 && repCaseIdx < list.length) {
+            list[repCaseIdx] = {
+              image: first.image || list[repCaseIdx].image || '001.jpg',
+              video: first.video || '',
+              pvtZip: first.pvtZip || '',
+              isLive: Boolean(first.video),
+            };
+            ui.caseDetailModal.dirty = true;
+            showToast('已替换第 ' + (repCaseIdx + 1) + ' 张' + (first.video ? '实况/视频' : '图片') + '，点「保存」生效');
+            render();
+          }
+        }).catch(function (err) {
+          showToast('替换失败：' + err.message);
         });
         t.value = '';
         return;
@@ -13791,41 +14425,6 @@
         refreshModalPromptPreview();
         return;
       }
-      if (t.dataset && t.dataset.cpPack && (t.dataset.cpCardField || t.dataset.cpAssetField)) {
-        var editPack = (ui.data && Array.isArray(ui.data.copyPacks))
-          ? ui.data.copyPacks.find(function (c) { return c.id === t.dataset.cpPack; })
-          : null;
-        if (editPack) {
-          var patchBody = {};
-          if (t.dataset.cpCardField) {
-            var nextCard = JSON.parse(JSON.stringify(editPack.product_card || { title: '', main_image_copy: { headline: '', subline: '' } }));
-            nextCard.main_image_copy = nextCard.main_image_copy || { headline: '', subline: '' };
-            if (t.dataset.cpCardField === 'title') nextCard.title = t.value;
-            else if (t.dataset.cpCardField === 'headline') nextCard.main_image_copy.headline = t.value;
-            else if (t.dataset.cpCardField === 'subline') nextCard.main_image_copy.subline = t.value;
-            patchBody.product_card = nextCard;
-          } else if (t.dataset.cpAssetField && t.dataset.cpAsset) {
-            var nextAssets = JSON.parse(JSON.stringify(editPack.content_assets || []));
-            var targetA = nextAssets.find(function (a) { return a.id === t.dataset.cpAsset; });
-            if (targetA) {
-              if (t.dataset.cpAssetField === 'tags') {
-                targetA.tags = String(t.value || '')
-                  .split(/[\s,，、#]+/)
-                  .map(function (x) { return x.trim(); })
-                  .filter(Boolean)
-                  .slice(0, 12);
-              } else {
-                targetA[t.dataset.cpAssetField] = t.value;
-              }
-              patchBody.content_assets = nextAssets;
-            }
-          }
-          api('/copy-packs/' + encodeURIComponent(editPack.id), { method: 'PATCH', body: patchBody })
-            .then(function () { showToast('已保存文案修改'); loadState(); })
-            .catch(function (err) { showToast(err.message); loadState(); });
-        }
-        return;
-      }
       if (t.id === 'eaJimengScopeSelect' && ui.taskModal) {
         ui.taskModal.contextRefs = ui.taskModal.contextRefs || {};
         ui.taskModal.contextRefs.imageScope = t.value === 'first' ? 'first' : 'all';
@@ -13855,6 +14454,18 @@
       }
       if (t.id === 'eaSelectAllChk') {
         api('/queue/select-all', { method: 'PATCH', body: { checked: t.checked } }).then(loadState);
+        return;
+      }
+      if (ui.apConfirmModal && t.id === 'eaApModalInterval') {
+        ui.apConfirmModal.intervalMin = Math.max(5, Math.min(240, Number(t.value || 30)));
+        return;
+      }
+      if (ui.apConfirmModal && t.id === 'eaApModalLiveTarget') {
+        ui.apConfirmModal.dailyLiveTarget = Math.max(1, Math.min(30, Number(t.value || 3)));
+        return;
+      }
+      if (ui.apConfirmModal && t.id === 'eaApModalNoteTarget') {
+        ui.apConfirmModal.dailyNoteTarget = Math.max(1, Math.min(20, Number(t.value || 2)));
         return;
       }
       if (ui.apConfirmModal && t.dataset && t.dataset.apActIdx !== undefined) {
@@ -13889,7 +14500,7 @@
           api('/viral-refs', { method: 'POST', body: { title: f.name.replace(/\.[^.]+$/, ''), imageUrl: savedName } })
             .then(function (created) {
               showToast('已导入爆款参考并完成拆解');
-              loadState().then(function () { ui.caseDetailModal = { id: created.id, slideIdx: 0, showRepInfo: false }; render(); });
+              loadState().then(function () { openCaseDetailModalById(created.id); });
             });
         });
         t.value = '';
@@ -14281,8 +14892,9 @@
         return;
       }
       if (ui.caseDetailModal && (e.key === 'ArrowLeft' || e.key === 'ArrowRight')) {
-        var kVr = getViral(ui.caseDetailModal.id);
-        var kLen = kVr ? Math.max(1, (Array.isArray(kVr.liveMedia) && kVr.liveMedia.length) || (Array.isArray(kVr.images) && kVr.images.length) || 1) : 1;
+        var tagNm = e.target && e.target.tagName ? String(e.target.tagName).toUpperCase() : '';
+        if (tagNm === 'INPUT' || tagNm === 'TEXTAREA') return;
+        var kLen = (ui.caseDetailModal.draft && Array.isArray(ui.caseDetailModal.draft.liveMedia) && ui.caseDetailModal.draft.liveMedia.length) || 1;
         if (kLen > 1) {
           e.preventDefault();
           var kDelta = e.key === 'ArrowLeft' ? -1 : 1;
@@ -14333,6 +14945,12 @@
         e.preventDefault();
         var addAudBtn = container.querySelector('#eaAddAudienceTagBtn');
         if (addAudBtn) addAudBtn.click();
+        return;
+      }
+      if (e.key === 'Enter' && e.target && e.target.id === 'eaAddStyleInput') {
+        e.preventDefault();
+        var addStBtn = container.querySelector('#eaAddStyleBtn');
+        if (addStBtn) addStBtn.click();
       }
     }
 
@@ -14352,7 +14970,7 @@
 
     function onDragStart(e) {
       var tile = e.target && e.target.closest ? e.target.closest('[data-drag-kind]') : null;
-      if (!tile || (!ui.peDraft && !ui.neDraft)) return;
+      if (!tile || (!ui.peDraft && !ui.neDraft && !(ui.caseDetailModal && ui.caseDetailModal.draft))) return;
       ui.dragMedia = { kind: tile.dataset.dragKind, fromIdx: Number(tile.dataset.dragIdx) };
       tile.classList.add('ea-dragging');
       if (e.dataTransfer) {
@@ -14390,6 +15008,15 @@
       e.preventDefault();
       var toIdx = Number(tile.dataset.dragIdx);
       if (!Number.isFinite(toIdx) || toIdx === dragInfo.fromIdx) return;
+      if (dragInfo.kind === 'case' && ui.caseDetailModal && ui.caseDetailModal.draft && Array.isArray(ui.caseDetailModal.draft.liveMedia)) {
+        var movedCase = ui.caseDetailModal.draft.liveMedia.splice(dragInfo.fromIdx, 1)[0];
+        ui.caseDetailModal.draft.liveMedia.splice(toIdx, 0, movedCase);
+        ui.caseDetailModal.slideIdx = toIdx;
+        ui.caseDetailModal.dirty = true;
+        showToast('已调整案例配图顺序');
+        render();
+        return;
+      }
       if (dragInfo.kind === 'note' && ui.neDraft && Array.isArray(ui.neDraft.images)) {
         var moved = ui.neDraft.images.splice(dragInfo.fromIdx, 1)[0];
         ui.neDraft.images.splice(toIdx, 0, moved);
@@ -14483,11 +15110,10 @@
     container.addEventListener('mousedown', hideGlobalTip);
     container.addEventListener('scroll', hideGlobalTip, true);
 
-    // 15s silent auto-refresh on Cockpit (incremental ?since skips re-render when unchanged)
+    // 15s silent auto-refresh (incremental ?since skips re-render when unchanged; also picks up auto-imported Photos shared album tasks)
     var cockpitSilentTimer = setInterval(function () {
-      if (ui.page !== 'tabs' || ui.tab !== 'overview') return;
-      if (ui.taskModal || ui.quotaOpen || ui.apConfirmModal || ui.dailyPackQrModal || ui.noteQrModal || ui.queueModalOpen) return;
-      if (document.activeElement && document.activeElement.id === 'eaApCommandInput') return;
+      if (ui.taskModal || ui.quotaOpen || ui.apConfirmModal || ui.dailyPackQrModal || ui.noteQrModal || ui.queueModalOpen || ui.mediaImportModal) return;
+      if (document.activeElement && (document.activeElement.tagName === 'INPUT' || document.activeElement.tagName === 'TEXTAREA' || document.activeElement.isContentEditable)) return;
       loadState({ silent: true });
     }, 15000);
     if (cockpitSilentTimer && typeof cockpitSilentTimer.unref === 'function') cockpitSilentTimer.unref();
@@ -14629,38 +15255,98 @@
           var meta = resolveTaskMeta(live.command, task.contextRefs || {}, null, task.fallbackContext);
           var activeStep = Number(task.stepIndex || 1);
           var hostBoxRef = useRef(null);
+          var autoReattachedRef = useRef({});
           var slotKey = String(live.sessionId || '') + ':' + String(live.mountKey || 0);
 
-          // Auto-expand collapsed 「深度求索中」 thinking/tool accordion ONCE per session (0 React re-renders!)
+          // 提取内嵌对话区（排除底部输入框与状态栏）的实际消息流文本，避免底部栏文字误判为“已有执行流”
+          function readEmbeddedStreamText() {
+            if (!hostBoxRef.current) return '';
+            var raw = String(hostBoxRef.current.innerText || '');
+            var cutIdx = raw.indexOf('发消息或创建任务');
+            var bodyOnly = cutIdx >= 0 ? raw.slice(0, cutIdx) : raw;
+            return bodyOnly.replace(/\s+/g, ' ').trim();
+          }
+
+          // 仅当内嵌对话区完全空白（DSH 首次水合延迟）时才静默重连 1 次；
+          // 若已出现「深度求索中」说明会话已连接且正在流式输出，绝不销毁重挂打断流！
           useEffect(function () {
-            if (!live.sessionId || !live.reference) return undefined;
-            var expandedOnce = false;
+            if (!live.sessionId || !live.reference || live.launching || !props.onReattach) return undefined;
+            if (autoReattachedRef.current[live.sessionId]) return undefined;
+            var checkTimer = setTimeout(function () {
+              if (!hostBoxRef.current || autoReattachedRef.current[live.sessionId]) return;
+              var streamText = readEmbeddedStreamText();
+              if (!streamText) {
+                autoReattachedRef.current[live.sessionId] = true;
+                props.onReattach(live.sessionId);
+              }
+            }, 2500);
+            return function () { clearTimeout(checkTimer); };
+          }, [live.sessionId, live.reference, live.launching, live.mountKey, props.onReattach]);
+
+          // 自动展开折叠的「深度求索中 / 深度思考中」手风琴（同一节点只点 1 次，严禁反复点击导致刚展开又被关回！）
+          useEffect(function () {
+            if (!live.sessionId || !live.reference || live.launching) return undefined;
+            var userTouched = false;
+            var clickedEls = new WeakSet();
+            var onUserClick = function (ev) {
+              if (ev && ev.isTrusted) userTouched = true;
+            };
+            var boxEl = hostBoxRef.current;
+            if (boxEl) boxEl.addEventListener('pointerdown', onUserClick, true);
             var tries = 0;
             var timer = setInterval(function () {
               tries += 1;
-              if (expandedOnce || tries > 20 || !hostBoxRef.current) {
-                if (expandedOnce || tries > 20) clearInterval(timer);
+              if (userTouched || tries > 30 || !hostBoxRef.current) {
+                clearInterval(timer);
                 return;
               }
               try {
-                var nodes = hostBoxRef.current.querySelectorAll('button, [role="button"], summary, div, span');
-                for (var i = 0; i < nodes.length; i += 1) {
-                  var el = nodes[i];
-                  var txt = String(el.textContent || '').trim();
-                  if (/^(深度求索中|深度思考中|思考中|已深度思考|已思考|思考过程)/.test(txt) && txt.length <= 24 && el.offsetParent !== null) {
-                    var target = el.closest('button, [role="button"], summary') || el;
-                    if (target.getAttribute('aria-expanded') !== 'true') {
-                      target.click();
+                var streamText = readEmbeddedStreamText();
+                if (streamText.length > 160 && !/^(?:深度求索中|深度思考中|思考中|\s|\.)*$/.test(streamText)) {
+                  clearInterval(timer);
+                  return;
+                }
+                var reLabel = /^(深度求索中|深度思考中|思考中|已深度思考|已思考|思考过程)/;
+                var clickTarget = null;
+                var interactiveNodes = hostBoxRef.current.querySelectorAll('button, [role="button"], summary, [aria-expanded]');
+                for (var i = 0; i < interactiveNodes.length; i += 1) {
+                  var el = interactiveNodes[i];
+                  if (el.offsetParent === null || clickedEls.has(el)) continue;
+                  var txt = String(el.textContent || '').replace(/\s+/g, ' ').trim();
+                  if (reLabel.test(txt) && txt.length <= 28) {
+                    if (el.getAttribute('aria-expanded') === 'true') {
+                      clearInterval(timer);
+                      return;
                     }
-                    expandedOnce = true;
-                    clearInterval(timer);
+                    clickTarget = el;
                     break;
                   }
                 }
+                if (!clickTarget) {
+                  var leafNodes = hostBoxRef.current.querySelectorAll('span, p, div');
+                  for (var j = leafNodes.length - 1; j >= 0; j -= 1) {
+                    var lf = leafNodes[j];
+                    if (lf.offsetParent === null || lf.children.length > 1 || clickedEls.has(lf)) continue;
+                    var ltxt = String(lf.textContent || '').replace(/\s+/g, ' ').trim();
+                    if (reLabel.test(ltxt) && ltxt.length <= 24) {
+                      clickTarget = lf;
+                      break;
+                    }
+                  }
+                }
+                if (clickTarget) {
+                  clickedEls.add(clickTarget);
+                  if (typeof clickTarget.click === 'function') clickTarget.click();
+                  else clickTarget.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, view: window }));
+                  clearInterval(timer);
+                }
               } catch (_) {}
-            }, 600);
-            return function () { clearInterval(timer); };
-          }, [live.sessionId, live.reference, live.mountKey]);
+            }, 900);
+            return function () {
+              clearInterval(timer);
+              if (boxEl) boxEl.removeEventListener('pointerdown', onUserClick, true);
+            };
+          }, [live.sessionId, live.reference, live.launching, live.mountKey]);
 
           var statusText = live.launching
             ? '正在启动 Agent 会话…'
@@ -14778,7 +15464,11 @@
                 },
               },
               (Array.isArray(task.logs) ? task.logs.slice(-8) : []).map(function (lg, idx) {
-                var ts = String(lg && lg.ts || '').slice(11, 19);
+                var rawTs = String(lg && lg.ts || '').trim();
+                var dObj = rawTs ? new Date(rawTs) : null;
+                var ts = (dObj && !isNaN(dObj.getTime()))
+                  ? (String(dObj.getHours()).padStart(2, '0') + ':' + String(dObj.getMinutes()).padStart(2, '0') + ':' + String(dObj.getSeconds()).padStart(2, '0'))
+                  : rawTs.slice(11, 19);
                 return h('div', { key: idx, style: { display: 'flex', gap: '8px' } },
                   h('span', { style: { color: '#71717a', flexShrink: 0 } }, ts || '•'),
                   h('span', null, String(lg && lg.msg || '')),
@@ -14968,10 +15658,15 @@
                 });
 
                 var sessionId;
-                try {
-                  sessionId = await sessions.create({ agentPreset: 'ecom-autopilot' });
-                } catch (_) {
+                var wantCleanSession = Boolean(spec && (spec.cleanSession || spec.command === 'edit_product_video'));
+                if (wantCleanSession) {
                   sessionId = await sessions.create({});
+                } else {
+                  try {
+                    sessionId = await sessions.create({ agentPreset: 'ecom-autopilot' });
+                  } catch (_) {
+                    sessionId = await sessions.create({});
+                  }
                 }
 
                 try {
@@ -15011,14 +15706,26 @@
                 } catch (pErr) {
                   promptErr = '指令下发失败：' + (pErr && pErr.message ? pErr.message : String(pErr));
                 }
-                await new Promise(function (r) { setTimeout(r, 260); });
+                await new Promise(function (r) { setTimeout(r, 380); });
+
+                // 新建空白会话发完首条 prompt 后重新 retain 一次，确保内嵌对话槽直接拿到已水合的非空实时流
+                var finalRef = reference;
+                if (!promptErr) {
+                  try {
+                    var hydratedRef = await attachSession(sessionId);
+                    if (hydratedRef && hydratedRef !== reference) {
+                      try { if (typeof reference.release === 'function') reference.release(); } catch (_) {}
+                      finalRef = hydratedRef;
+                    }
+                  } catch (_) {}
+                }
 
                 setLiveModal(function (prev) {
                   return prev
                     ? Object.assign({}, prev, {
                       launching: false,
                       sessionId: sessionId,
-                      reference: reference,
+                      reference: finalRef,
                       mountKey: Date.now(),
                       error: promptErr || prev.error || '',
                     })

@@ -68,7 +68,20 @@ export function computeFunnel(state = {}, cfg = {}, now = Date.now(), { platform
     && now - (ts(n.publishedAt) || ts(n.updatedAt)) <= 7 * DAY_MS).length;
   const publishedAll = notes.filter((n) => n.publishStatus === 'published').length;
 
-  const race = (scoped.raceMetrics || []).filter((r) => isNoteMetric(r) && r.status !== '已下架');
+  // 隔离历史未关联/孤儿商品旧账：只统计归属当前有效商品的笔记，避免过时老帖污染从 0 起步的冷启动漏斗
+  const activeProfileIds = new Set(
+    (scoped.baseProfiles || [])
+      .filter((p) => p && p.id && p.publishStatus !== 'delisted' && p.deleted !== true)
+      .map((p) => p.id),
+  );
+  const rawRace = (scoped.raceMetrics || []).filter((r) => isNoteMetric(r) && r.status !== '已下架');
+  const race = rawRace.filter((r) => {
+    const linkedNote = noteOf(scoped, r);
+    const pid = String((linkedNote && linkedNote.baseProfileId) || r.baseProfileId || '').trim();
+    if (activeProfileIds.size > 0) return Boolean(pid && activeProfileIds.has(pid));
+    return Boolean(linkedNote || pid);
+  });
+  const unlinkedRaceCount = Math.max(0, rawRace.length - race.length);
   const mature = race.filter((r) => deriveDaysOnline(r, noteOf(scoped, r), now) >= c.matureDays);
   const totalExp = race.reduce((s, r) => s + num(r.exposure), 0);
   const totalClicks = race.reduce((s, r) => s + num(r.clicks), 0);
@@ -120,7 +133,7 @@ export function computeFunnel(state = {}, cfg = {}, now = Date.now(), { platform
   }
 
   return {
-    published7d, publishedAll, matureCount: mature.length, expPerNote, totalExp, totalClicks,
+    published7d, publishedAll, matureCount: mature.length, unlinkedRaceCount, expPerNote, totalExp, totalClicks,
     totalReach, reachPerNote, reachIsProxy, totalBrowse,
     ctr, cvr, orders, stages, bottleneck, reason, action, syncStale,
     lastMetricsSyncAt: ap.lastMetricsSyncAt || '',

@@ -1,5 +1,695 @@
 {
-  "version": 1,
+  "version": 2,
+  "taskSpaceName": "ecom-autopilot",
+  "imageApi": {
+    "enabled": false,
+    "apiUrl": "",
+    "apiKey": "",
+    "model": "doubao-seedream-3-0-t2i-250415"
+  },
+  "jimeng": {
+    "homeUrl": "https://jimeng.jianying.com/ai-tool/generate/?type=image",
+    "fallbackUrl": "https://jimeng.jianying.com/ai-tool/home",
+    "validUrlPatterns": [
+      "/ai-tool/generate",
+      "type=image"
+    ],
+    "preferProtocol": true,
+    "defaultModel": "",
+    "defaultResolution": "1.5k",
+    "minCreditsToKeep": 0,
+    "loginTexts": [
+      "欢迎登录即梦",
+      "发送验证码",
+      "扫码登录",
+      "手机号登录",
+      "验证码登录",
+      "立即登录",
+      "登录"
+    ],
+    "loginModalTexts": [
+      "欢迎登录即梦",
+      "发送验证码",
+      "扫码登录",
+      "手机号登录",
+      "即刻登录"
+    ],
+    "uploadMechanism": "showOpenFilePicker",
+    "uploadTriggerSelectors": [
+      "[role=\"button\"][aria-label=\"上传参考\"]",
+      "[aria-label=\"上传参考\"]",
+      "[class*=\"reference-upload\"]"
+    ],
+    "uploadFileInputs": [
+      "input[type=\"file\"][accept*=\"image\"]",
+      "input[type=\"file\"]"
+    ],
+    "uploadTriggerTexts": [
+      "上传参考",
+      "参考图",
+      "导入参考图",
+      "图片参考",
+      "垫图",
+      "上传图片",
+      "参考"
+    ],
+    "promptInputs": [
+      "div[contenteditable=\"true\"][aria-label=\"提示词\"]",
+      "[contenteditable=\"true\"][role=\"textbox\"][aria-label=\"提示词\"]",
+      "div.prompt-editor .tiptap.ProseMirror[contenteditable=\"true\"]",
+      "div[contenteditable=\"true\"]",
+      "textarea[placeholder*=\"描述\"]",
+      "textarea"
+    ],
+    "submitSelectors": [
+      "button[aria-label=\"生成\"][data-testid=\"dreamina.generator.submit\"]",
+      "button[data-testid=\"dreamina.generator.submit\"]",
+      "button[aria-label=\"生成\"]"
+    ],
+    "submitTexts": [
+      "生成",
+      "立即生成",
+      "生成图片",
+      "开始生成"
+    ],
+    "resultImageHints": [
+      "dreamina",
+      "byteimg",
+      "jianying",
+      "tos-cn",
+      "ibyteimg",
+      "vlabstatic"
+    ],
+    "hiresResultTemplate": "aigc_resize_mark:720:720",
+    "fetchHeaders": {
+      "Referer": "https://jimeng.jianying.com/"
+    },
+    "minImageWidth": 320,
+    "waitTimeoutMs": 95000,
+    "rejectionTexts": [
+      "你上传的图片不符合平台规则",
+      "请修改后重试",
+      "图片不符合平台规则",
+      "内容不符合规范",
+      "未通过"
+    ],
+    "rejectedReferenceChipSelector": "button[aria-label=\"未通过\"][data-native-reference-body=\"true\"]",
+    "rejectedReferenceRemoveSelector": "button[aria-label=\"移除 · 参考内容\"][data-native-reference-action=\"remove\"]",
+    "regenButtonSelectors": [
+      "button:has-text(\"重新生成\")",
+      "button:has-text(\"重新编辑\")"
+    ],
+    "failCodeRejected": [
+      "2039"
+    ],
+    "failFastOnRejection": true,
+    "promptInputSelector": "div[contenteditable=\"true\"][role=\"textbox\"][aria-label=\"提示词\"]",
+    "submitButtonSelector": "button[aria-label=\"生成\"][data-testid=\"dreamina.generator.submit\"]",
+    "uploadTriggerSelector": "button[role=\"button\"][aria-label=\"上传参考\"]",
+    "modelButtonSelector": "button[aria-label=\"模型\"]",
+    "unlimitedSwitchSelector": "button[aria-label=\"0积分畅用\"]",
+    "backgroundMenuButtonSelector": "button:has-text(\"自动背景\"), button:has-text(\"保留背景\"), button:has-text(\"透明背景\")",
+    "backgroundRadioSelector": "label.lv-radio",
+    "backgroundOptions": {
+      "自动": "label.lv-radio:has-text(\"自动\")",
+      "保留背景": "label.lv-radio:has-text(\"保留背景\")",
+      "透明背景": "label.lv-radio:has-text(\"透明背景\")"
+    },
+    "generateUrlWithWorkspace": "https://jimeng.jianying.com/ai-tool/generate/?type=image&workspace=<workspaceId>",
+    "healedAt": "2026-12-02T10:59:00+08:00",
+    "healedReason": "Script-First 自愈接管：原固定脚本 ego_timeout(>155s)，失败原因『视觉模型不支持或超时(Cannot read properties of undefined attachmentId)』系非协议路径/视觉质检环节卡住所致。复用常驻 Ego TaskSpace(ecom-autopilot #25, p1 即梦标签页) 与已填好的图片文案提示词后，直接以 Protocol-First 协议直连重跑 jimeng-gen.mjs：/commerce/v1/benefits/user_credit 余额正常(725 VIP+50 赠送)、/mweb/v1/get_common_config 模型目录正常(Seedream 5.5=high_aes_general_v55 支持 byte_edit)，ImageX 上传垫图→blend(opaque/保留背景, 1:1 1.5k)→get_history_by_ids 轮询→get_local_item_list(rwm) 无水印原图，36s 完成并落盘 gen_mx5j5qyw_1.png。关键经验：页面 localStorage 虽开启「0积分畅用」，但协议提交时无限权益已失效——1.5k 返 ret=1312、2k 返 ret=1311(当前选用模型的无限生成权益已失效)；脚本已内置自动回退普通积分提交并成功(未撞积分下限)。本次校验当前页面 DOM 选择器全部命中：上传参考[role=button][aria-label=上传参考]、提示词 div[contenteditable=true][role=textbox][aria-label=提示词]、生成 button[aria-label=生成][data-testid=dreamina.generator.submit]、模型 button[aria-label=模型]、0积分畅用 button[aria-label=0积分畅用]；背景选项由『自动背景』按钮弹出 label.lv-radio(自动/保留背景/透明背景)，仅加文案/锁原图像素模式须选『保留背景』(opaque)。已回写 save_generated_card(副卡 bp_sub_mx5je0rh_ttd4o, 入队 q_mx5je0rj_5rszh)。下次优先走协议直连并在无限权益失效时立即回退积分，避免 ego_timeout。"
+  },
+  "xhsArk": {
+    "createUrl": "https://ark.xiaohongshu.com/app-item/good/create",
+    "listUrl": "https://ark.xiaohongshu.com/app-item/list/shelf",
+    "auditingUrl": "https://ark.xiaohongshu.com/app-item/list/auditing",
+    "loginUrlPatterns": [
+      "login",
+      "passport",
+      "verify",
+      "captcha",
+      "sso"
+    ],
+    "imageUploadTrigger": ".material-space.base-images-init-uploader .upload-trigger",
+    "imagePickerHeading": "选择图片",
+    "imagePickerLocalUploadButton": "button:has-text('上传本地图片')",
+    "imageLocalUploadDialogHeading": "本地上传",
+    "imageLocalUploadFileInput": "input.d-upload__input[type=file][multiple][accept='.jpg, .jpeg, .png']",
+    "imageLocalUploadSuccessText": "上传成功",
+    "imageLocalUploadConfirm": "本地上传弹窗内的 确认 按钮（dialog 含 gen_xxx 文件名 table 与 取消/确认）",
+    "imagePickerConfirm": "选择图片弹窗内的 确认 按钮（弹窗标题『选择图片』底部 取消/确认）",
+    "titleInput": "input.d-text[placeholder*=\"商品标题\"]／识别用真实键盘输入 input[placeholder^=\"系统已自动在商品标题前拼接品牌名称\"]",
+    "shortTitleInput": "input.d-text[placeholder='请填写']（导购短标题，系统预填可保留）",
+    "titleMaxPlatformUnits": 60,
+    "nextStepButton": "button:has-text('信息已确认，下一步')",
+    "categoryAutoDetect": "上传图片并填标题后点『信息已确认，下一步』自动识别；已选类目显示于『已选类目:』，可点『修改类目』调整",
+    "brandSelectTrigger": "#anchor-cell-brand .d-select",
+    "brandOption": ".brand-item >> nth=0（核对无品牌）",
+    "skuPriceInput": "xpath=(//table)[last()]//tr[R]//input[@max=\"Infinity\" and @placeholder=\"请输入\"]；从渲染后的tr[data-eap-sku-row]按列读回售价/库存（不含市场价）",
+    "skuStockInput": "xpath=(//table)[last()]//tr[R]//input[@max=\"9007199254740991\" and @placeholder=\"请输入\"]；每行读回，含最后一行",
+    "submitButton": "button:has-text('提交商品')",
+    "successUrlPattern": "^https://ark\\.xiaohongshu\\.com/app-item/good/success(?:[/?#]|$)",
+    "successText": "商品发布成功",
+    "newProductIdSource": "商品管理→审核中tab(/app-item/list/auditing)，标题对应行的『商品ID:』为24位十六进制(xhsProductId)；新发商品先进入审核中，售卖中列表(/app-item/list/shelf)此时查不到",
+    "duplicateTitleErrorText": "商品名称和商品 <id> 重名，商品名称不允许重复，请进行修改",
+    "imageCountNote": "本地上传支持多选一次6张，上传成功后点本地弹窗确认再点选择图片弹窗确认；系统实际保留5张主图(主图1-5)即可过校验(至少1张1:1或3:4)",
+    "minPriceFloor": 24.8,
+    "videoUploadInput": "#anchor-cell-videos input.upload-input[type=file][accept=\".mp4\"]",
+    "videoFileExample": "/Users/cz/.dsh/ecom-autopilot/plugin/data/uploads/sync_vid_0nc6vdo1gt6g.mp4",
+    "titleInputDirect": "input.d-text[placeholder*='系统已自动在商品标题前拼接品牌名称'] — 用 page.fill(css selector, title) 直接填，勿用 '@ref' 传 label 选项(fill 不接受 label)",
+    "titleValueBlurTrigger": "填标题后 page.press(sel,'Tab') 触发 blur → 自动识别类目(3C数码配件>手机配件>手机保护套/壳)与重名校验",
+    "brandSelectFlow": "商品品牌为自定义 d-select：点 ref 容器(.d-select 含『请选择』)打开下拉 → 第一项为『无品牌』→ DOM click 文本为『无品牌』的叶子节点即选中；选后品牌框显示『无品牌』",
+    "priceStockFillFlow": "SKU表有两组 input：批量设置区(y较小)与数据行(y较大)。售价 input[placeholder='请输入'][max='Infinity']、库存 input[placeholder='请输入'][max='9007199254740991']。批量区 fill 后不自动同步数据行，必须对 data row 再 fill：page.fill('css:input[max=\"Infinity\"] >> nth=1','32.8') 与 page.fill('css:input[max=\"9007199254740991\"] >> nth=1','1000')，两行都显示值且左侧『价格库存 1项必填』徽标消失即成功",
+    "scrollToSection": "表单极长，提交按钮固定在底部；用 page.mouse.move(960,500)+page.mouse.wheel(0,N) 滚动到 图文信息/价格库存 区；点提交同理先 wheel(0,1200) 再点 loc=role:button[name='提交商品']",
+    "priceStockFillFlowCorrected": "【2026-12-17 15:27 三修 tsk_mxr8di1c_i4jd5·最高优先级】售价/库存必须按 SKU table 每行 tr 内真实 fill，严禁全局 input[max='Infinity'] 的 nth=0..3 —— 全局列表把『售价』与『市场价(placeholder=不小于售价)』交错排列(顺序 行1售价/行1市场价/行2售价/行2市场价/行3售价/行3市场价/行4售价...)，全局 nth=0..3 实际填的是行1售价+行1市场价+行2售价+行2市场价，致行3/行4售价为空提交报『第3行/第4行 请输入售价』。正确：对 table[1] 每个数据行用 xpath 行内定位 page.fill(`xpath=(//table)[2]//tr[${r+1}]//input[@max='Infinity' and @placeholder='请输入']`,'32.6')，库存同理 input[@max='9007199254740991']。DOM 原生 setter+dispatchEvent 对行3/4 无效(Vue 自定义组件不认合成事件，值显示32.6但模型为空)，必须用 ego page.fill 真实输入。旧 priceStockFillFlow 的全局 nth 法已作废。",
+    "specImageUploadFlow": "【SKU规格图 0-Token 流程】①勾规格类型(如『手机型号』checkbox)→『请选择或输入自定义规格值』输入框 fill 后 press Enter 逐个加规格值(iPhone18ProMax/iPhone18Pro/iPhone17ProMax/iPhone17Pro)，每值生成一行 SKU 并出现『请上传规格图』错误。②每规格值 chip 有独立槽 #anchor-cell-variantValue-手机型号-<N>-image .upload-trigger，page.click 打开『选择图片』抽屉(单次限选1项)。③若文件不在库：点『上传本地图片』→input.d-upload__input[type=file][multiple][accept='.jpg, .jpeg, .png'] setInputFiles→确认本地弹窗，会弹『规格图匹配』对话框(按图片名称创建规格值/添加规格图)，点『取消』关掉；再重新点该槽，文件已在库。④抽屉点目标文件 tile(sync_418948_img5_3b783dc4.jpeg)→点抽屉『确认』，槽出现 img 且该行『请上传规格图』消失。4行逐一重复。",
+    "specImageMatchTrap": "点规格图槽→上传本地图片确认后弹出的『规格图匹配』对话框是干扰流程，直接点『取消』；规格图不会自动填槽，需关掉后重新点槽从图片库选已上传文件。",
+    "healedAt": "2026-12-23T11:58:35+08:00",
+    "healedReason": "tsk_mxzlitx5_eznur / q_mxzlis83_cww9m：复用TaskSpace #82 p3和已有5张主图。标题40字符68/60超限，最终以24字符『勃艮第酒红手机壳软边防摔适用苹果极简透明壳保护套』48/60送审。该单已上传视频、颜色规格原图，4个型号组合实填价39.80、库存1000，由发布成功页与审核列表实查ID 6b2b46e9295c5200017d1faf。先补自愈选择器，脚本修订离线回归已通过，勿把本单人工接管当线上0-Token回归通过。",
+    "titleLengthUnitRule": "平台60单位上限：中文1、ASCII半角0.5；字符数不等于单位数。最终提交须读取 .input-maxlength 确认无超限错误。",
+    "categoryReadySelector": ".selected-categories .categories",
+    "categoryReadyText": "3C数码配件 > 手机配件 > 手机保护套/壳",
+    "videoSuccess": "#anchor-cell-videos .image-wrapper video[preload=\"metadata\"]，确认百分比消失后 videoWidth/videoHeight",
+    "specImageSwitch": "#anchor-cell-variantId-module 颜色分类对应区块『添加规格图』开关，颜色规格图按颜色合并；只首组规格类型支持规格图",
+    "specImageSlots": "#anchor-cell-variantId-module .main-spec-image-wrapper .upload-trigger",
+    "specValueInput": "input[placeholder=\"请选择或输入自定义规格值\"]（填写全新型号回车可形成独立标签；勿重复逐字录入造成模型拼词，核对各标签和组合行）",
+    "scriptUpdated": "2026-12-23：标题单位、真实选择器、规格图验证、行回填与ID回写修订已通过离线回归；本单实际已发布，不重发。",
+    "formatValidation": "提交前按表实际列校验每行售价>=底价、库存为正整数；审核中截图与发布成功页面均保留"
+  },
+  "douyin": {
+    "productListUrl": "https://fxg.jinritemai.com/ffa/g/list",
+    "metricsUrl": "https://fxg.jinritemai.com/ffa/mcompass/search",
+    "loginUrlPatterns": [
+      "login",
+      "passport",
+      "verify",
+      "captcha",
+      "sso"
+    ],
+    "loginTexts": [
+      "扫码登录",
+      "验证码登录",
+      "密码登录",
+      "滑块验证",
+      "安全验证"
+    ],
+    "searchInputs": [
+      "input[placeholder=\"请输入商品名称/商品ID/商家编码，多条可用逗号隔开\"]",
+      "input[placeholder*=\"商品ID\"]",
+      "input[placeholder*=\"编码\"]",
+      "input[placeholder*=\"商品名称\"]",
+      "input[placeholder*=\"搜索\"]"
+    ],
+    "searchButtonTexts": [
+      "查询",
+      "搜索"
+    ],
+    "copyButtonTexts": [
+      "发布相似品",
+      "复制商品",
+      "复制"
+    ],
+    "copyFlow": {
+      "mode": "publish_similar_product",
+      "rowActionText": "发布相似品",
+      "confirmModalTitle": "请确认要进行的操作",
+      "optionCardText": "发布相似品",
+      "forbiddenOptionText": "设置渠道品",
+      "confirmModalText": "确定",
+      "forbiddenUrlPattern": "channel-goods-create",
+      "note": "【2026-12-04 自愈修正 tsk_mx8o041x_jfe2n】改版回退：点击「发布相似品」后弹窗标题恢复为「请确认要进行的操作」，含两张选项卡片且【默认选中『设置渠道品』】(其 class 含 styles_selectedTab__ISzKs)。必须先点上方『发布相似品』卡片 [data-eap-similar-card=\"1\"]，验证其获得 styles_selectedTab__ISzKs 且『设置渠道品』失去该 class，再点 [role=\"dialog\"] button.ecom-g-btn-primary(确定)。严禁进入 channel-goods-create。旧记录误称『仅取消/确认无选项卡片』已作废。固定脚本失败根因=坐标点击 hitElementAtPoint/interceptingElementAtPoint 读取 null.x（元素定位返回空坐标），修复=全程改用 DOM 选择器 page.click 而非坐标/snapshot 点击。",
+      "listTab": "全部",
+      "rowActionSelector": "a:has(span:text-is(\"发布相似品\"))",
+      "confirmModalRole": "dialog",
+      "confirmModalHasOptionCards": true,
+      "confirmButtonText": "确定",
+      "confirmButtonSelector": "[role=\"dialog\"] button.ecom-g-btn-primary",
+      "expectedCreateUrlPattern": "/ffa/g/create?copyid=<productId>&entrance=copy",
+      "similarOptionCardSelector": "[data-eap-similar-card=\"1\"]",
+      "similarOptionCardSelectedClass": "styles_selectedTab__ISzKs",
+      "forbiddenOptionCardSelector": "[role=\"dialog\"] [class*=\"tabWrapper\"]:has-text(\"设置渠道品\")"
+    },
+    "titleInputs": [
+      "input[placeholder=\"请输入15-60个字符（8-30个汉字）\"]",
+      "input[placeholder*=\"15-60个字符\"]",
+      "input[placeholder*=\"8-30个汉字\"]",
+      "input[placeholder=\"至少输入8个字（16个字符）以上30个字（60个字符）以下\"]",
+      "input[placeholder*=\"商品标题\"]",
+      "input[placeholder*=\"标题\"]",
+      "textarea[placeholder*=\"标题\"]"
+    ],
+    "titleMaxPlatformUnits": 60,
+    "mainImageInputs": [
+      "input[type=\"file\"][accept=\"image/*\"]",
+      "input[type=\"file\"][accept*=\"image\"]"
+    ],
+    "mainImageUploadButtonClass": ".material-upload-button",
+    "submitButtonTexts": [
+      "发布商品",
+      "提交商品",
+      "立即发布",
+      "提交发布"
+    ],
+    "delistButtonTexts": [
+      "下架",
+      "下架商品"
+    ],
+    "confirmButtonTexts": [
+      "确认下架",
+      "确认",
+      "确定"
+    ],
+    "xhrMetricsUrlHints": [
+      "product",
+      "goods",
+      "list",
+      "search",
+      "item",
+      "metric",
+      "compass",
+      "compass_api",
+      "recommend_optimized_product",
+      "search_diagnosis",
+      "show_ucnt",
+      "pay_cnt"
+    ],
+    "waitTimeoutMs": 45000,
+    "listTabSelector": "loc=role:tab[name=\"全部\"]",
+    "listTabText": "全部",
+    "searchInputSelector": "input[placeholder=\"请输入商品名称/商品ID/商家编码，多条可用逗号隔开\"]",
+    "searchButtonSelector": "text=\"查询\"",
+    "targetRowSelector": "tr.ecom-g-table-row:has-text(\"<productId>\")",
+    "copyButtonSelector": "a:has(span:text-is(\"发布相似品\"))",
+    "copyButtonText": "发布相似品",
+    "copyButtonScope": "row",
+    "confirmModalTitle": "请确认要进行的操作",
+    "confirmModalRole": "dialog",
+    "confirmButtonSelector": "[role=\"dialog\"] button.ecom-g-btn-primary",
+    "confirmButtonText": "确定",
+    "forbiddenUrlPattern": "channel-goods-create",
+    "expectedCreateUrlPattern": "/ffa/g/create?copyid=<productId>&entrance=copy",
+    "editorTitleSelector": "input[placeholder=\"请输入15-60个字符（8-30个汉字）\"]",
+    "editorMainImageBatchInput": "div.styles-module_batchImageUpload__SITFA input[type=\"file\"][multiple]",
+    "editorMainImageTileSelector": "div.styles-module_imgWrapper__bsD36.material-preview-button",
+    "editorMainImageDeleteSelector": "div.styles-module_actionAfter__hi9wZ:has-text(\"删除\")",
+    "editorSkuPriceInputSelector": "tr input.ecom-g-input-number-input[placeholder=\"请输入\"]",
+    "submitButtonSelector": "button.ecom-g-btn-primary:has-text(\"发布商品\")",
+    "submitSuccessText": "商品提交成功",
+    "resultProductIdFromList": "tr:has-text(\"<title>\") 内 ID：(\\d{18,20})",
+    "healedAt": "2026-12-04T15:35:00+08:00",
+    "healedReason": "Script-First 自愈接管 tsk_mx8o041x_jfe2n(queueId q_mx04jszy_2l64b, 主卡code 3856002678584901706)：固定脚本 douyin_publish_runtime 报错『TypeError: Cannot read properties of null (reading x) at hitElementAtPoint/interceptingElementAtPoint』=坐标点击命中空元素。复用常驻 TaskSpace(ecom-autopilot #40, p1/p3)，发现『请确认要进行的操作』弹窗已回退为含选项卡片且默认选中『设置渠道品』：改用 DOM 选择器点击 [data-eap-similar-card=\"1\"] 校验高亮切换后点确定，进入 /ffa/g/create?copyid=...&entrance=copy(非渠道品)。标题与队列一致(56/60)未改；第1张主图用 nth=0 file input 替换为 gen_mx88hxbz_1.png；SKU 价均 32.8=minPrice 未改；点发布商品提交，忽略『关联已有商品』临时抽屉，成功页返回列表取新商品ID 3857673014720200771，已 update_publish_status 回写 published(done)。红线：click 发布相似品后必先选『发布相似品』卡片禁入 channel-goods-create。",
+    "metricsApiUrl": "https://fxg.jinritemai.com/compass_api/shop/mall/search_diagnosis/recommend_optimized_product_v2",
+    "metricsApiQueryTemplate": "date_type=21&begin_date=<last7d>&end_date=<today>&tab_type=1&source_biz_type=3&page_no=1&page_size=100&sort_type=1",
+    "metricsFieldMap": {
+      "productIdPaths": [
+        "product_base_info.product_id",
+        "product_id",
+        "productId",
+        "goods_id",
+        "item_id",
+        "id"
+      ],
+      "exposurePaths": [
+        "search_index_map.show_ucnt",
+        "exposure",
+        "show_cnt",
+        "pv",
+        "impression_cnt",
+        "product_show_cnt",
+        "search_index_map.show_cnt"
+      ],
+      "ordersPaths": [
+        "search_index_map.pay_cnt",
+        "orders",
+        "pay_cnt",
+        "sell_num",
+        "order_cnt",
+        "pay_order_cnt",
+        "search_index_map.order_cnt"
+      ],
+      "valuePath": [
+        "value.value",
+        "value"
+      ],
+      "siblingBaseInfoKey": "product_base_info",
+      "siblingIndexMapKey": "search_index_map",
+      "note": "改版后商品列表 XHR /product/tproduct/list 已移除曝光/出单字段，仅剩 sell_num/sell_num_30d 与营销配置 market_advertisement_exposure（非曝光）。真实商品卡曝光=搜索运营(电商罗盘) XHR compass_api/.../search_diagnosis/recommend_optimized_product_v2 中 product_base_info.product_id 对应的 search_index_map.show_ucnt；出单=search_index_map.pay_cnt。unit 为展示格式枚举，value 直接取用勿乘 10^unit。解析需按兄弟节点(product_base_info + search_index_map)就近配对。"
+    },
+    "metricsSourceMode": "compass_recommend_optimized_product_v2",
+    "confirmModalHasOptionCards": true,
+    "similarOptionCardSelector": "[data-eap-similar-card=\"1\"]",
+    "similarOptionCardSelectedClass": "styles_selectedTab__ISzKs",
+    "editorMainImageFirstInputNth0": "input[type=\"file\"][accept=\"image/*\"] >> nth=0",
+    "editorMainImageFirstSlotWrapper": "#material-button-guider.styles-module_imgWrapper__bsD36.material-button.material-preview-button",
+    "editorMainImageNote": "【2026-12-04 自愈修正】当前商品创建页主图1:1列表为每张图独立 input[type=file][accept=\"image/*\"]（位于各 sortable [role=button] 的 div#material-button-guider 内，非 batch multiple input）。替换第1张主图：直接对全局第0个匹配 input 用 setInputFiles('input[type=\"file\"][accept=\"image/*\"] >> nth=0', [absPath]) 即命中首图槽（page.evaluate 校验 document 中该 input 的全局 index=0）。旧 editorMainImageBatchInput(div.styles-module_batchImageUpload__SITFA input[multiple]) 已失效勿用。上传后首图 src 变为新 png_m_xxx，直接生效无需点『确定』。",
+    "postSubmitTransientDrawerText": "关联已有商品",
+    "postSubmitSuccessPageText": "商品提交成功，继续发布商品视频，分享到抖音",
+    "postSubmitNote": "提交后可能短暂出现『关联已有商品』aurora-drawer-section(带 aurora-spin-spinning 转圈，甚至出现两个重复实例)，属异步加载浮层会自动消失，忽略即可；随后跳到成功页『商品提交成功，继续发布商品视频，分享到抖音』。点『返回商品列表』回 /ffa/g/list，按标题定位新行『ID：<19位数字>』即 douyinProductId，与基准主卡 code 不同(本次新ID 3857673014720200771 vs 基准 3856002678584901706)，必须取新ID回写。"
+  },
+  "douyinNote": {
+    "creationUrl": "https://fxg.jinritemai.com/ffa/content-tool/image-text-operation?activeTab=creation&from=doudian_pc_graphic_menu",
+    "managementUrl": "https://fxg.jinritemai.com/ffa/content-tool/image-text-operation?activeTab=management&from=doudian_pc_graphic_menu",
+    "analyticsUrl": "https://compass.jinritemai.com/shop/graphic/graphic-analysis?data_type=23&from_page=%2Fffa%2Fcontent-tool%2Fimage-text-operation&from=doudian_pc_graphic_menu",
+    "loginUrlPatterns": [
+      "login",
+      "passport",
+      "verify",
+      "captcha",
+      "sso"
+    ],
+    "loginTexts": [
+      "扫码登录",
+      "验证码登录",
+      "密码登录",
+      "滑块验证",
+      "安全验证"
+    ],
+    "imageFileInputs": [
+      "input[type=file][accept='image/*']",
+      ".material-upload-button input[type=file]"
+    ],
+    "entryButtonTexts": [
+      "发布图文"
+    ],
+    "entryButtonSelector": "button:has-text(\"发布图文\")",
+    "graphicTypeTexts": [
+      "挂车图文",
+      "非挂车图文"
+    ],
+    "musicRequired": true,
+    "musicButtonTexts": [
+      "添加音乐"
+    ],
+    "musicTrackSelector": "div.title-MpMIBp",
+    "musicTrackSelectors": [
+      ".name-mHgznj",
+      "div.title-MpMIBp"
+    ],
+    "musicConfirmTexts": [
+      "确定"
+    ],
+    "cartTitleInput": "input[placeholder='请输入小黄车标题']",
+    "topicTagInput": "input.aurora-input-tag-input",
+    "titleInputs": [
+      "input.titleInput-H9qoj3",
+      "input[placeholder='请输入标题']"
+    ],
+    "bodyInputs": [
+      ".editor-kit-container[contenteditable='true']"
+    ],
+    "mountProductButtonTexts": [
+      "选择商品"
+    ],
+    "mountProductSearchInputs": [
+      "input[placeholder*=\"商品ID\"]",
+      "input[placeholder*=\"商品名称\"]",
+      "input[placeholder*=\"搜索商品\"]",
+      "input[placeholder*=\"搜索\"]"
+    ],
+    "publishButtonTexts": [
+      "发布"
+    ],
+    "cleanupActionTexts": [
+      "仅自己可见",
+      "设为私密",
+      "隐藏",
+      "下架",
+      "取消挂车",
+      "删除"
+    ],
+    "confirmButtonTexts": [
+      "确认删除",
+      "确认隐藏",
+      "确认",
+      "确定"
+    ],
+    "xhrAnalyticsUrlHints": [
+      "compass_api/shop/video/artc_video/list",
+      "compass_api/shop/video/artc_video/core_index",
+      "compass_api/shop/video/artc_video/flow_source",
+      "graphic",
+      "image_text",
+      "compass",
+      "content",
+      "analysis",
+      "artc_video",
+      "graphic_id",
+      "watch_cnt",
+      "pay_cnt"
+    ],
+    "waitTimeoutMs": 55000,
+    "imageUploadTriggerClass": ".material-upload-button",
+    "mountProductRadioSelector": "input[type=radio][value=\"{mountProductId}\"]",
+    "publishSuccessTexts": [
+      "发布成功"
+    ],
+    "managementTabSelector": "#rc-tabs-0-tab-management",
+    "healedReason": "Script-First 自愈接管 douyin_note_pre_submit_check（task tsk_mx8bog5h_d5uxf, queueId q_note_mx8b64q5_65psc）：固定脚本误把信息提示『已选商品已有素材图片，一键添加』(aurora-alert-info)判为提交前校验失败而熔断。复用 TaskSpace(ecom-autopilot #39, p2 图文运营)，确认发布弹窗表单完整(4图/标题/正文+10话题/音乐/小黄车标题/挂车ID 3856568286837866674)，该提示仅为可选素材补充建议非阻塞项，直接点发布成功；图文管理 tab 取到 douyinNoteId 7715259792373058825，已 update_publish_status 回写 published(taskStatus=done)。关键沉淀：pre_submit_check 只认 aurora-alert-error 为阻塞，aurora-alert-info/div.alertMessage-txqY9P『一键添加』必须忽略。",
+    "healedAt": "2026-12-04T09:50:00+08:00",
+    "graphicTypeSelector": {
+      "挂车图文": "div.name-FAoBty:text-is(\"挂车图文\")",
+      "非挂车图文": "div.name-FAoBty:text-is(\"非挂车图文\")",
+      "selectedClass": "selected-v5PD5h",
+      "note": "发布弹窗默认选中「非挂车图文」；必须点击「挂车图文」div.name-FAoBty 才能出现「小黄车设置」与「选择商品」按钮。"
+    },
+    "mountProductPickerConfirmTexts": [
+      "确定",
+      "确认添加",
+      "完成"
+    ],
+    "mountProductPickerNote": "【2026-12-03 自愈修正】挂车商品弹窗为 [role=dialog]（不是 .auxo-drawer-open 抽屉），需先点主弹窗「选择商品」按钮打开；列表渲染后每项 radio 为 input[type=radio][value=商品ID]（aurora-radio-input），直接用 mountProductId 勾选 value 命中；勾选后必须在「选择商品」这个 dialog 内点其自身的「确定」（不要点右上角×，会连带关闭父发布弹窗）。旧脚本失败系弹窗改为 dialog 结构且列表异步渲染未等待，勾选前须 waitForSelector 目标 radio 出现并 scrollIntoView。",
+    "musicDialogSelector": "[role=dialog]:has-text('选择音乐')",
+    "musicNote": "【2026-12-03 自愈修正】「添加音乐」为必填(*)。点「添加音乐」打开 [role=dialog]:has-text('选择音乐')；推荐tab通常已有曲目（如 Chill Vibe/Gentle Breeze Pop），仅当推荐为空才切「更多」。点曲目 .name-mHgznj（其祖先 .item-kAxqXv）后出现 .nameSelected-PNgxse 且播放中；随后点该 dialog 的「确定」。详解：AI会在绑定商品后自动改写小黄车标题与作品描述，必须在选音乐/挂车后重新覆盖标题、正文与话题；小黄车标题≤12字符，超出会报「13/12 最多输入12个字符」导致发布被静默拒绝。",
+    "publishedNoteIdFromManagement": "切『图文管理』tab(#rc-tabs-0-tab-management 或 [role=tab]:has-text('图文管理'))，标题对应表格行(table_row)内『ID』后的19位数字(本次 7715259792373058825)，商品ID列应等于挂载商品ID，状态『发布成功/审核中』。",
+    "interceptionNote": "图文管理 tab 在顶部 sticky 顶栏下方，直接点可能被「巨量千川」浮层拦截；先在页面主体 mouse.wheel 滚动使 tab 上移后再点 #rc-tabs-0-tab-management。",
+    "publishEntryButton": "button:has-text('发布图文')",
+    "cartModeTab": "div.name-FAoBty:has-text('挂车图文')",
+    "cartModeSelectedClass": "selected-v5PD5h",
+    "cartModeSwitch": "div.nameWrapper-iigrec > div.name-FAoBty (text 挂车图文, click via DOM)",
+    "imageUploadInput": "input[type=file][accept='image/*']",
+    "titleInput": "input[placeholder='请输入标题']",
+    "cartTitleMaxLength": 12,
+    "bodyEditor": ".editor-kit-container[contenteditable='true']",
+    "topicTagContent": ".aurora-input-tag-tag-content",
+    "topicAddTrigger": "div.add-NkV_90 (text #添加话题)",
+    "selectProductButton": "button:has-text('选择商品')",
+    "productRadio": "input[type=radio][value='<mountProductId>']",
+    "productConfirmButton": "[role=dialog] button:has-text('确定')",
+    "addMusicButton": "button:has-text('添加音乐')",
+    "musicDrawer": ".aurora-drawer-section:last-child (text 选择音乐)",
+    "musicMoreTab": ".aurora-drawer-section:last-child button:has-text('更多')",
+    "musicTrackItem": ".aurora-drawer-section:last-child .item-kAxqXv",
+    "musicTrackSelectedClass": "nameSelected-PNgxse",
+    "musicConfirmButton": ".aurora-drawer-section:last-child button:has-text('确定')",
+    "publishSubmitButton": "[role=dialog] button.aurora-btn-primary:has-text('发布')",
+    "manageTab": "[role=tab]:has-text('图文管理')",
+    "noteRowById": "tr[data-row-key='<douyinNoteId>']",
+    "noteRowKeyAttribute": "data-row-key",
+    "noteStatusFilter": ".aurora-select:has-text('发布成功')",
+    "queryButton": "button:has-text('查询')",
+    "publishSuccessToast": "text=发布成功",
+    "notes": {
+      "aiRewritesBodyAfterProductBind": true,
+      "restoreBodyAfterProductBinding": true,
+      "musicPickerNeedsMoreTabWhenRecommendEmpty": true,
+      "topicShortTagsMayNotRegister": [
+        "防摔",
+        "磨砂"
+      ],
+      "avoidDomClickCloseOnDrawer": "drawer Close click also closes parent modal; use drawer's own 确定/取消 buttons",
+      "douyinNotePageUrl": "https://fxg.jinritemai.com/ffa/content-tool/image-text-operation?activeTab=creation&from=doudian_pc_graphic_menu"
+    },
+    "metricsApiUrlHint": "compass_api/shop/video/artc_video/list",
+    "metricsSourceMode": "compass_artc_video_list",
+    "metricsFieldMap": {
+      "rowPath": "data.module_data.artc_video_list.compass_general_table_value.data",
+      "noteIdPath": "cell_info.graphic_info.graphic.graphic_id",
+      "titlePath": "cell_info.graphic_info.graphic.graphic_title",
+      "douyinProductIdPath": "cell_info.product_info.product.product_id",
+      "exposurePath": "cell_info.watch_cnt.index_values.value.value",
+      "ordersPath": "cell_info.pay_cnt.index_values.value.value",
+      "payAmtPath": "cell_info.pay_amt.index_values.value.value",
+      "valueWrapperKeys": [
+        "value",
+        "value_str"
+      ],
+      "note": "【2026-12-04 自愈修正 tsk_mx89ua6s_i8toy】罗盘图文分析新版数据接口=compass_api/shop/video/artc_video/list（逐篇图文明细，响应 data.module_data.artc_video_list.compass_general_table_value.data 为行数组；basic_meta 列出所有指标列）。每行 cell_info 结构：图文ID=cell_info.graphic_info.graphic.graphic_id，标题=graphic_title，商品=cell_info.product_info.product.product_id；曝光(观看次数)=cell_info.watch_cnt.index_values.value.value，成交订单=cell_info.pay_cnt.index_values.value.value，成交金额=cell_info.pay_amt.index_values.value.value（value 直接取用；unit 仅展示勿乘）。新版无商品点击字段，clicks 记 0 保留。旧脚本失败根因：用扁平 walk() 在匹配到 graphic_id 的 graphic 节点上直接找 watch_cnt/exposure，但指标实际是 cell_info 下的兄弟节点 cell_info.watch_cnt/pay_cnt，导致匹配到ID却取不到值而熔断——修复：先定位 cell_info 行，再从同一 cell_info 内按路径取 graphic_id 与 watch_cnt/pay_cnt 就近配对。取数手段：CDP Network.responseReceived 捕获 artc_video/list 请求 requestId → Network.getResponseBody 读 JSON（主页面脚本 hook 抓不到微前端 iframe 的 XHR，主 frame window.fetch/XHR hook 无效，必须走 CDP）。注意罗盘默认区间 T-2 延迟（如 2026/11/03-12/02），近两日新发图文不在明细中属正常，按熔断铁律保持原值不写零。本次匹配在投图文 2 篇：7713166678925888809 曝光26、7713146723442494783 曝光16（原9/7）。",
+      "clicksPath": ""
+    },
+    "graphicTypeSelectedSelector": ".nameWrapper-iigrec[data-eap-note-type=\"1\"] .name-FAoBty.selected-v5PD5h",
+    "cartTitleInputs": [
+      "input[placeholder=\"请输入小黄车标题\"]"
+    ],
+    "productDrawerViewSelector": ".aurora-drawer-section.activityDrawer-Y5_0N8",
+    "productRadioSelector": "input[type=radio][value='<mountProductId>']",
+    "drawerConfirmButtonSelector": ".aurora-drawer-section button.aurora-btn-primary:has-text(\"确定\")",
+    "musicButtonSelector": "button:has-text(\"添加音乐\")",
+    "musicTabTexts": [
+      "推荐",
+      "更多"
+    ],
+    "successTexts": [
+      "发布成功"
+    ],
+    "managementTabTexts": [
+      "图文管理"
+    ],
+    "noteIdNearTitlePattern": "ID\\s*\\d{15,}",
+    "productDrawerSelector": "[role=dialog]:has-text('选择商品')",
+    "musicPickerNeedsMoreTabWhenRecommendEmpty": false,
+    "musicSelectedClass": "nameSelected-PNgxse",
+    "editorClearMethod": "focus → ControlOrMeta+A → Backspace x3 (Lexical restores from internal model if innerHTML set directly)",
+    "topicMentionPopSelector": ".mentionPop-FZahjC",
+    "topicLabelSelector": ".mentionPop-FZahjC .label-eAFqvj",
+    "topicChipSelector": ".topicItem-rFxY1w",
+    "hashtagFallback": "insertText full body + all #topics as plain text in one shot (avoids flaky mention chip clicks)",
+    "noteIdInRowPattern": "ID(\\d{19}) 紧邻无空格，勿用单词边界",
+    "aiRewritesFieldsAfterProductBind": true,
+    "drawerSelector": ".aurora-drawer-open",
+    "drawerConfirmButtonTexts": [
+      "确定"
+    ],
+    "drawerHeaderTitleSelector": ".aurora-drawer-header-title",
+    "musicTabs": [
+      "推荐",
+      "更多"
+    ],
+    "noteManageTabTexts": [
+      "图文管理"
+    ],
+    "noteStatusSuccessText": "发布成功",
+    "publishButtonSelector": "button.aurora-btn-primary:has-text(\"发布\")",
+    "preSubmitInfoAlertTexts": [
+      "已选商品已有素材图片，一键添加"
+    ],
+    "preSubmitInfoAlertSelectors": [
+      "[role=alert].aurora-alert-info",
+      "div.alertMessage-txqY9P span"
+    ],
+    "preSubmitBlockingAlertSelector": "[role=alert].aurora-alert-error",
+    "preSubmitNote": "【2026-12-04 自愈修正 tsk_mx8bog5h_d5uxf】失败原因『提交前表单校验未通过：已选商品已有素材图片，一键添加』系误判：该提示是 aurora-alert 信息提示(role=alert 且 class 含 aurora-alert-info / div.alertMessage-txqY9P span『一键添加』)，仅提示可为已挂载商品一键补充素材图，非阻塞性校验错误，点击『一键添加』非必填。固定脚本的 douyin_note_pre_submit_check fail-fast 不得把 aurora-alert-info 当作校验失败；只有 aurora-alert-error(或有明确『请上传图片/请填写/最多输入N个字符』等错误字样)才是真正阻塞。本次表单实际已完整(4张图+标题+正文10话题+音乐都市的慢生活+小黄车标题10/12字符+挂载商品ID 3856568286837866674)，直接点 button.aurora-btn-primary:has-text('发布') 即成功。发布后切『图文管理』tab，标题对应行内『ID』后19位数字即 douyinNoteId(本次 7715259792373058825，商品ID列应与挂载一致，状态『发布成功/审核中』)。",
+    "graphicTypeCardSelector": ".cardWrapper-JOIViH",
+    "graphicTypeSelectedClass": "selected-ZV4sZM",
+    "materialUploadButton": ".material-upload-button",
+    "drawerOpenSelector": ".aurora-drawer-open",
+    "drawerConfirmText": "确定",
+    "drawerTitleSelector": ".aurora-drawer-title",
+    "musicDrawerTitle": "选择音乐",
+    "managementTabText": "图文管理",
+    "managementIdRowSelector": "tr",
+    "noteIdRegex": "ID\\s*\\n?\\s*(\\d{15,25})"
+  },
+  "douyinVideo": {
+    "creationUrl": "https://fxg.jinritemai.com/ffa/content-tool/short-video",
+    "managementUrl": "https://fxg.jinritemai.com/ffa/content-tool/short-video",
+    "analyticsUrl": "https://compass.jinritemai.com/shop/short-video/video-analysis",
+    "loginUrlPatterns": [
+      "login",
+      "passport",
+      "verify",
+      "captcha",
+      "sso"
+    ],
+    "loginTexts": [
+      "扫码登录",
+      "验证码登录",
+      "密码登录",
+      "滑块验证",
+      "安全验证"
+    ],
+    "entryButtonTexts": [
+      "单独发布",
+      "发布视频",
+      "上传视频",
+      "发布短视频",
+      "创作视频"
+    ],
+    "openPublishDrawerFallback": "css=div.singlePublish-OWYaAR",
+    "videoTypeTexts": [
+      "挂车短视频"
+    ],
+    "videoFileInputs": [
+      "input[type=\"file\"][accept*=\"video\"]",
+      "input[type=\"file\"][accept*=\"mp4\"]",
+      "input[type=\"file\"]"
+    ],
+    "titleInputs": [
+      "input[placeholder*=\"标题\"]",
+      "textarea[placeholder*=\"标题\"]",
+      "[contenteditable=\"true\"][data-placeholder*=\"标题\"]"
+    ],
+    "bodyInputs": [
+      "textarea[placeholder*=\"描述\"]",
+      "textarea[placeholder*=\"正文\"]",
+      "textarea[placeholder*=\"文案\"]",
+      "div[contenteditable=\"true\"]"
+    ],
+    "cartTitleInput": "css=input[placeholder=\"请输入小黄车标题\"]",
+    "selectProductButton": "css=button.auxo-btn-dashed",
+    "publishNowRadio": "input[type=radio][value=\"1\"]",
+    "mountProductButtonTexts": [
+      "添加商品",
+      "挂载商品",
+      "关联商品",
+      "添加购物车",
+      "选择商品",
+      "挂车"
+    ],
+    "mountProductSearchInputs": [
+      "input[placeholder*=\"商品ID\"]",
+      "input[placeholder*=\"商品名称\"]",
+      "input[placeholder*=\"搜索商品\"]",
+      "input[placeholder*=\"搜索\"]"
+    ],
+    "publishButtonTexts": [
+      "发布视频",
+      "立即发布",
+      "确认发布",
+      "发布"
+    ],
+    "cleanupActionTexts": [
+      "仅自己可见",
+      "设为私密",
+      "隐藏",
+      "下架",
+      "取消挂车",
+      "删除"
+    ],
+    "confirmButtonTexts": [
+      "确认删除",
+      "确认隐藏",
+      "确认",
+      "确定"
+    ],
+    "xhrAnalyticsUrlHints": [
+      "video",
+      "short_video",
+      "compass",
+      "content",
+      "analysis",
+      "aweme",
+      "item",
+      "list"
+    ],
+    "waitTimeoutMs": 75000,
+    "publishUrl": "https://fxg.jinritemai.com/ffa/content-tool/short-video",
+    "openPublishDrawer": "text=\"单独发布\"",
+    "drawer": "[role=dialog]",
+    "videoTypeCartTab": "text=\"挂车短视频\"",
+    "videoUploadInput": "input[type=file][accept=\"video/*, .mkv, .mov, .avi\"]",
+    "coverUploadInput": "input[type=file][accept=\"image/*\"]",
+    "titleInput": "css=input[placeholder=\"请输入标题\"]",
+    "titleInputClass": "css=input.titleInput-eynA9k",
+    "descriptionEditor": "css=div.zone-container.editor-kit-container[contenteditable=true]",
+    "selectProductButtonText": "text=\"选择商品\"",
+    "productPickerRadioById": "product list radio matching ID text (e.g. 3856002678584901706)",
+    "productPickerConfirm": "text=\"确定\"",
+    "publishButton": "text=\"发布\"",
+    "videoManageTab": "text=\"视频管理\"",
+    "videoQueryButton": "text=\"查询\"",
+    "note": "修复点：短视频运营页不直接展示上传控件，需先点击「单独发布」打开抽屉，抽屉内隐藏 input[type=file][accept^=video] 即为 videoUploadInput，用 setInputFiles 直接上传；选择商品在抽屉打开后优先操作（填 #话题会弹出联想下拉拦截按钮点击，且 Escape 会关闭整个抽屉）。"
+  },
+  "updatedAt": "2026-12-23T04:00:09.761Z",
   "sites": {
     "xhsArk": {
       "createUrl": "https://ark.xiaohongshu.com/app-item/good/create",
@@ -20,23 +710,23 @@
       "imageLocalUploadSuccessText": "上传成功",
       "imageLocalUploadConfirm": "本地上传弹窗内的 确认 按钮（dialog 含 gen_xxx 文件名 table 与 取消/确认）",
       "imagePickerConfirm": "选择图片弹窗内的 确认 按钮（弹窗标题『选择图片』底部 取消/确认）",
-      "titleInput": "input.d-text[placeholder*='系统已自动在商品标题前拼接品牌名称']",
+      "titleInput": "input.d-text[placeholder*=\"商品标题\"]／识别用真实键盘输入 input[placeholder^=\"系统已自动在商品标题前拼接品牌名称\"]",
       "shortTitleInput": "input.d-text[placeholder='请填写']（导购短标题，系统预填可保留）",
       "titleMaxPlatformUnits": 60,
       "nextStepButton": "button:has-text('信息已确认，下一步')",
       "categoryAutoDetect": "上传图片并填标题后点『信息已确认，下一步』自动识别；已选类目显示于『已选类目:』，可点『修改类目』调整",
-      "brandSelectTrigger": "商品品牌下拉容器（含 textbox 显示『请选择』）",
-      "brandOption": ".brand-item:has-text('无品牌')",
-      "skuPriceInput": "SKU表数据行内 input[placeholder='请输入'][max='Infinity']",
-      "skuStockInput": "SKU表数据行内 input[placeholder='请输入'][max='9007199254740991']（数据行取 nth=1；nth=0 为批量设置区同属性input，勿混）",
+      "brandSelectTrigger": "#anchor-cell-brand .d-select",
+      "brandOption": ".brand-item >> nth=0（核对无品牌）",
+      "skuPriceInput": "xpath=(//table)[last()]//tr[R]//input[@max=\"Infinity\" and @placeholder=\"请输入\"]；从渲染后的tr[data-eap-sku-row]按列读回售价/库存（不含市场价）",
+      "skuStockInput": "xpath=(//table)[last()]//tr[R]//input[@max=\"9007199254740991\" and @placeholder=\"请输入\"]；每行读回，含最后一行",
       "submitButton": "button:has-text('提交商品')",
-      "successUrlPattern": "/app-item/good/success",
+      "successUrlPattern": "^https://ark\\.xiaohongshu\\.com/app-item/good/success(?:[/?#]|$)",
       "successText": "商品发布成功",
       "newProductIdSource": "商品管理→审核中tab(/app-item/list/auditing)，标题对应行的『商品ID:』为24位十六进制(xhsProductId)；新发商品先进入审核中，售卖中列表(/app-item/list/shelf)此时查不到",
       "duplicateTitleErrorText": "商品名称和商品 <id> 重名，商品名称不允许重复，请进行修改",
       "imageCountNote": "本地上传支持多选一次6张，上传成功后点本地弹窗确认再点选择图片弹窗确认；系统实际保留5张主图(主图1-5)即可过校验(至少1张1:1或3:4)",
       "minPriceFloor": 24.8,
-      "videoUploadInput": "input.upload-input[accept='.mp4']（主图视频槽位，直接 setInputFiles 本地 mp4，上传后出现缩略图即成功；要求 mp4/50M内/1:1或3:4/≥720P/5~60s）",
+      "videoUploadInput": "#anchor-cell-videos input.upload-input[type=file][accept=\".mp4\"]",
       "videoFileExample": "/Users/cz/.dsh/ecom-autopilot/plugin/data/uploads/sync_vid_0nc6vdo1gt6g.mp4",
       "titleInputDirect": "input.d-text[placeholder*='系统已自动在商品标题前拼接品牌名称'] — 用 page.fill(css selector, title) 直接填，勿用 '@ref' 传 label 选项(fill 不接受 label)",
       "titleValueBlurTrigger": "填标题后 page.press(sel,'Tab') 触发 blur → 自动识别类目(3C数码配件>手机配件>手机保护套/壳)与重名校验",
@@ -46,12 +736,17 @@
       "priceStockFillFlowCorrected": "【2026-12-17 15:27 三修 tsk_mxr8di1c_i4jd5·最高优先级】售价/库存必须按 SKU table 每行 tr 内真实 fill，严禁全局 input[max='Infinity'] 的 nth=0..3 —— 全局列表把『售价』与『市场价(placeholder=不小于售价)』交错排列(顺序 行1售价/行1市场价/行2售价/行2市场价/行3售价/行3市场价/行4售价...)，全局 nth=0..3 实际填的是行1售价+行1市场价+行2售价+行2市场价，致行3/行4售价为空提交报『第3行/第4行 请输入售价』。正确：对 table[1] 每个数据行用 xpath 行内定位 page.fill(`xpath=(//table)[2]//tr[${r+1}]//input[@max='Infinity' and @placeholder='请输入']`,'32.6')，库存同理 input[@max='9007199254740991']。DOM 原生 setter+dispatchEvent 对行3/4 无效(Vue 自定义组件不认合成事件，值显示32.6但模型为空)，必须用 ego page.fill 真实输入。旧 priceStockFillFlow 的全局 nth 法已作废。",
       "specImageUploadFlow": "【SKU规格图 0-Token 流程】①勾规格类型(如『手机型号』checkbox)→『请选择或输入自定义规格值』输入框 fill 后 press Enter 逐个加规格值(iPhone18ProMax/iPhone18Pro/iPhone17ProMax/iPhone17Pro)，每值生成一行 SKU 并出现『请上传规格图』错误。②每规格值 chip 有独立槽 #anchor-cell-variantValue-手机型号-<N>-image .upload-trigger，page.click 打开『选择图片』抽屉(单次限选1项)。③若文件不在库：点『上传本地图片』→input.d-upload__input[type=file][multiple][accept='.jpg, .jpeg, .png'] setInputFiles→确认本地弹窗，会弹『规格图匹配』对话框(按图片名称创建规格值/添加规格图)，点『取消』关掉；再重新点该槽，文件已在库。④抽屉点目标文件 tile(sync_418948_img5_3b783dc4.jpeg)→点抽屉『确认』，槽出现 img 且该行『请上传规格图』消失。4行逐一重复。",
       "specImageMatchTrap": "点规格图槽→上传本地图片确认后弹出的『规格图匹配』对话框是干扰流程，直接点『取消』；规格图不会自动填槽，需关掉后重新点槽从图片库选已上传文件。",
-      "healedAt": "2026-12-17T15:27:13+08:00",
-      "healedReason": "【2026-12-17 15:27 三次自愈 tsk_mxr8di1c_i4jd5(queueId q_mxr8dh2r_6f82j, 主卡code 3856944835227418948, 标题『适用苹果18promax勃艮第酒红全软壳防摔透明手机壳裸机感』52/60 无重名, minPrice32.6)】失败站点 xhsArk/阶段 xhs_ark_product_form。复用 TaskSpace #47(p2 create页+选择图片抽屉已开)。①点上传本地图片→input.d-upload__input 一次传5张主图(gen_mxd1c36g_1/2/3/4 + sync_418948_img4)→本地确认→选择图片确认，系统保留主图1-4。②标题 fill(input.d-text[placeholder*=品牌名称])后 Tab blur 自动识别类目 3C数码配件>手机配件>手机保护套/壳(本次无重名)。③点『信息已确认，下一步』触发智能生成展开完整表单。④品牌 d-select 选『无品牌』。⑤主图视频 input.upload-input[accept='.mp4'] setInputFiles(sync_vid_dld0dvpldjv0.mp4)，出现 video 元素即成功(红线同步上传)。⑥规格图：勾『手机型号』加4个型号规格值，逐槽上传 sync_418948_img5_3b783dc4.jpg(规格图匹配对话框点取消)。⑦售价32.6/库存1000逐行 xpath fill(关键: 全局 nth 法错误，见 priceStockFillFlowCorrected)。⑧提交跳 /app-item/good/success。⑨审核中列表(/app-item/list/auditing)按标题取新商品ID 6b238ecc23c7910001d7b995。已 update_publish_status 回写 published(done)+xhsProductId+proofImage=xhs_publish_success_q_mxr8dh2r.png。\n【历史 首次自愈 tsk_mxr6setq_40p1i(queueId q_mxr6scou_k1ok7, 主卡code 3856944835227418948)。失败根因=xhsArk 站点选择器从未沉淀(selectors.json 无 xhsArk 节点)且商品表单为多步流程：初始 create 页仅显示『商品图片/上传图片/信息已确认下一步』，需先上传图片+填标题后点下一步才展开完整表单并自动识别类目(修复原失败『未能定位到小红书千帆商品表单/可能需要先选择商品类目』)。流程沉淀：①商品图片上传为自定义 upload-trigger(.material-space.base-images-init-uploader .upload-trigger)，点击打开『选择图片』弹窗→点『上传本地图片』开『本地上传』子弹窗→对 input.d-upload__input[type=file][multiple] setInputFiles 一次传6张→等全部『上传成功』→点本地弹窗『确认』→点选择图片弹窗『确认』，系统保留5张主图。②标题 input.d-text[placeholder*='系统已自动在商品标题前拼接品牌名称']；标题与店铺已有商品重名报『商品名称和商品<id>重名』阻塞，改尾字(裸机感→透亮,52/60)即过。③点『信息已确认，下一步』自动识别类目(3C数码配件>手机配件>手机保护套/壳)并展开完整表单。④品牌 .brand-item 选『无品牌』(建议项非必填，为规避降权选无品牌)。⑤SKU 售价 input[max=Infinity]=32.6、库存 input[max=9007199254740991] 数据行(nth=1)=1000，批量设置区有同属性input勿混。⑥点『提交商品』跳 /app-item/good/success『商品发布成功』进入审核。⑦新商品ID从商品管理→审核中tab(/app-item/list/auditing)按标题取24位十六进制ID 6b23840ee617cc000170174e。已 update_publish_status 回写 published(taskStatus=done)，proofImage=xhs_publish_success_q_mxr6scou.png。下次脚本按此多步流程即可0-Token。\n【2026-12-17 15:12 二次自愈 tsk_mxr7rzhv_ehkof(queueId q_mxr7rwz1_mkunw, 主卡code 3858783519316770993, 售价32.8/minPrice24.8)】固定脚本再次卡在 xhs_ark_product_form 阶段(『未能定位到商品表单』)，根因同前：初始 create 页只显示商品图片上传，未先上传图片+填标题就不会展开完整表单。本次全程复用 TaskSpace #46(p2已打开 create页) 按已沉淀流程完成：①点 .upload-trigger 打开『选择图片』抽屉(注意 d-drawer-mask 会拦截后续点击，须在抽屉内操作)→『上传本地图片』→对 input.d-upload__input[multiple][accept='.jpg, .jpeg, .png'] setInputFiles 一次传5张→本地弹窗『确认』→选择图片弹窗『确认』，系统保留主图1-5。②标题 fill(input[placeholder*=品牌名称], title)；本次又遇『商品名称和商品 <id> 重名』，把尾字『磁吸手机壳』→『磁吸保护壳』(58/60)即过(重名改任意一字即可，长度不变)。③Tab blur→自动识别类目 3C数码配件>手机配件>手机保护套/壳。④点『信息已确认，下一步』展开完整表单。⑤品牌：点含『请选择』的 d-select 容器打开下拉→选第一项『无品牌』(规避 Apple 品牌降权建议)。⑥主图视频：对 input.upload-input[accept='.mp4'] setInputFiles(/Users/cz/.dsh/ecom-autopilot/plugin/data/uploads/sync_vid_0nc6vdo1gt6g.mp4)，出现缩略图即成功(本次按红线同步上传了主图视频)。⑦价格库存：批量区与数据行各有 price[max=Infinity]/stock[max=9007199254740991] 输入，批量区 fill 不同步数据行，须对 data row nth=1 再 fill 售价32.8/库存1000。⑧点『提交商品』跳 /app-item/good/success『商品发布成功』进入审核。⑨新ID从审核中tab(/app-item/list/auditing)按标题取24位十六进制 6b238ac658f09e0001e882b1。已 update_publish_status 回写 published(taskStatus=done)，proofImage=xhs_publish_success_q_mxr7rwz1.png。关键新增沉淀：videoUploadInput=input.upload-input[accept='.mp4']、fill 不接受 label 选项须用 css selector、价格库存 data row nth=1 必须单独 fill、d-drawer-mask 拦截需用抽屉内按钮。"
+      "healedAt": "2026-12-23T11:58:35+08:00",
+      "healedReason": "tsk_mxzlitx5_eznur / q_mxzlis83_cww9m：复用TaskSpace #82 p3和已有5张主图。标题40字符68/60超限，最终以24字符『勃艮第酒红手机壳软边防摔适用苹果极简透明壳保护套』48/60送审。该单已上传视频、颜色规格原图，4个型号组合实填价39.80、库存1000，由发布成功页与审核列表实查ID 6b2b46e9295c5200017d1faf。先补自愈选择器，脚本修订离线回归已通过，勿把本单人工接管当线上0-Token回归通过。",
+      "titleLengthUnitRule": "平台60单位上限：中文1、ASCII半角0.5；字符数不等于单位数。最终提交须读取 .input-maxlength 确认无超限错误。",
+      "categoryReadySelector": ".selected-categories .categories",
+      "categoryReadyText": "3C数码配件 > 手机配件 > 手机保护套/壳",
+      "videoSuccess": "#anchor-cell-videos .image-wrapper video[preload=\"metadata\"]，确认百分比消失后 videoWidth/videoHeight",
+      "specImageSwitch": "#anchor-cell-variantId-module 颜色分类对应区块『添加规格图』开关，颜色规格图按颜色合并；只首组规格类型支持规格图",
+      "specImageSlots": "#anchor-cell-variantId-module .main-spec-image-wrapper .upload-trigger",
+      "specValueInput": "input[placeholder=\"请选择或输入自定义规格值\"]（填写全新型号回车可形成独立标签；勿重复逐字录入造成模型拼词，核对各标签和组合行）",
+      "scriptUpdated": "2026-12-23：标题单位、真实选择器、规格图验证、行回填与ID回写修订已通过离线回归；本单实际已发布，不重发。",
+      "formatValidation": "提交前按表实际列校验每行售价>=底价、库存为正整数；审核中截图与发布成功页面均保留"
     }
-  },
-  "siteMap": {
-    "xhsArkNote": "xhsArk"
-  },
-  "note": "小红书选择器声明：执行侧用 xhsArk，自愈回写站点名为 xhsArkNote（同源映射）。"
+  }
 }

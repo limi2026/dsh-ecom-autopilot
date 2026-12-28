@@ -30,6 +30,27 @@ async function main() {
     if (sp.endsWith('色') && sp.length >= 3) addTerm(sp.slice(0, -1));
   }
   const sellingTerms = Array.from(sellingTermSet);
+  // 从商品标题动态提取品类词、机型词与互斥品类词，彻底杜绝巡检飘到「手机拍摄支架」等不相关类目
+  const productText = `${String(cfg.productTitle || '')} ${String(cfg.shortTitle || '')} ${sellingPoints.join(' ')}`.trim();
+  const categoryTerms = [];
+  const excludeCategoryTerms = [];
+  if (/手机壳|保护壳|保护套/.test(productText)) {
+    categoryTerms.push('手机壳', '保护壳', '保护套', '壳');
+    for (const bad of ['支架', '三脚架', '自拍杆', '充电宝', '数据线', '充电器', '钢化膜', '贴膜', '耳机', '表带', '手表', '平板', 'ipad', '电脑包', '挂绳', '镜头膜']) {
+      if (!productText.toLowerCase().includes(bad)) excludeCategoryTerms.push(bad);
+    }
+  }
+  const modelTermSet = new Set();
+  const mMatch = productText.match(/(?:iphone|苹果)\s*(1[4-9]|20)\s*(?:pro\s*max|pro|plus|air)?/i);
+  if (mMatch) {
+    const gen = mMatch[1];
+    modelTermSet.add(`iphone${gen}`);
+    modelTermSet.add(`苹果${gen}`);
+    modelTermSet.add(`${gen}pro`);
+    modelTermSet.add(`${gen}pm`);
+    modelTermSet.add(`${gen}promax`);
+  }
+  const modelTerms = Array.from(modelTermSet);
   const pagesPerKeyword = Math.max(1, Math.min(3, Number(cfg.pagesPerKeyword || 2) || 2));
   const existingUrls = new Set(Array.isArray(cfg.existingUrls) ? cfg.existingUrls.map(String).filter(Boolean) : []);
   const existingIds = new Set();
@@ -79,7 +100,7 @@ async function main() {
   }
 
   // 2. 千帆同源接口：选词 → 取高赞商品笔记
-  const data = await page.evaluate(async ({ keywordFilter, minLikes, maxKeywords, notesPerKeyword, pagesPerKeyword, sellingTerms }) => {
+  const data = await page.evaluate(async ({ keywordFilter, minLikes, maxKeywords, notesPerKeyword, pagesPerKeyword, sellingTerms, categoryTerms, modelTerms, excludeCategoryTerms }) => {
     const post = async (url, body) => {
       const r = await fetch(url, {
         method: 'POST',
@@ -127,26 +148,50 @@ async function main() {
       const hit = rows.filter((r) => String(r.keyword || '').toLowerCase().includes(lk));
       if (hit.length > 0) rows = hit;
     }
+    const catTerms = Array.isArray(categoryTerms) ? categoryTerms.map((t) => String(t || '').toLowerCase()).filter(Boolean) : [];
+    const modTerms = Array.isArray(modelTerms) ? modelTerms.map((t) => String(t || '').toLowerCase()).filter(Boolean) : [];
+    const badCatTerms = Array.isArray(excludeCategoryTerms) ? excludeCategoryTerms.map((t) => String(t || '').toLowerCase()).filter(Boolean) : [];
+    // 品类硬过滤：剔除「手机拍摄支架 / 充电宝 / 数据线」等跨类目噪音词
+    if (catTerms.length > 0 && !keywordFilter) {
+      const relevant = rows.filter((r) => {
+        const kw = String(r.keyword || '').toLowerCase();
+        if (badCatTerms.some((b) => kw.includes(b)) && !catTerms.some((c) => kw.includes(c))) return false;
+        return catTerms.some((c) => kw.includes(c)) || modTerms.some((m) => kw.includes(m));
+      });
+      if (relevant.length > 0) rows = relevant;
+    }
     for (const r of rows) {
       const gmv = Math.max(0, Number(r.goodsNoteDgmv7dIndex) || 0);
       const qv = Math.max(0, Number(r.searchQv7d) || 0);
       const ow = Math.max(0, Number(r.searchKeywordOw) || 0);
-      r.__score = Math.log(gmv + 1) + Math.log(qv + 1) - 0.5 * Math.log(ow + 1);
+      const kw = String(r.keyword || '').toLowerCase();
+      const hitCat = catTerms.length === 0 || catTerms.some((c) => kw.includes(c));
+      const hitMod = modTerms.length > 0 && modTerms.some((m) => kw.includes(m));
+      r.__hitCat = hitCat;
+      r.__hitMod = hitMod;
+      r.__score = Math.log(gmv + 1) + Math.log(qv + 1) - 0.5 * Math.log(ow + 1) + (hitMod ? 1.5 : 0) + (hitCat ? 1.0 : 0);
     }
-    // 双路宽召回：卖点词路（高权重）+ 泛词路（高热/高成交词），避免漏掉「泛词下封面匹配卖点」的优质案例
+    // 三层精准召回：1) 卖点+品类/机型词 → 2) 机型+品类词 → 3) 品类词（严禁被无关大盘热词带偏）
     const terms = Array.isArray(sellingTerms) ? sellingTerms.map((t) => String(t || '').toLowerCase()).filter(Boolean) : [];
     const sellingMatched = [];
+    const modelCatMatched = [];
     const genericRows = [];
     for (const r of rows) {
       const kw = String(r.keyword || '').toLowerCase();
       const isSelling = terms.length > 0 && terms.some((t) => kw.includes(t));
       r.__sellingKeyword = Boolean(isSelling);
-      if (isSelling) sellingMatched.push(r); else genericRows.push(r);
+      if (isSelling) sellingMatched.push(r);
+      else if (r.__hitMod && r.__hitCat) modelCatMatched.push(r);
+      else genericRows.push(r);
     }
     sellingMatched.sort((a, b) => b.__score - a.__score);
+    modelCatMatched.sort((a, b) => b.__score - a.__score);
     genericRows.sort((a, b) => b.__score - a.__score);
     const sellQuota = sellingMatched.length > 0 ? Math.min(sellingMatched.length, Math.max(1, Math.ceil(maxKeywords / 2))) : 0;
     let top = sellingMatched.slice(0, sellQuota);
+    if (top.length < maxKeywords && modelCatMatched.length > 0) {
+      top = top.concat(modelCatMatched.slice(0, maxKeywords - top.length));
+    }
     if (top.length < maxKeywords) top = top.concat(genericRows.slice(0, maxKeywords - top.length));
     if (top.length < maxKeywords && sellingMatched.length > sellQuota) {
       top = top.concat(sellingMatched.slice(sellQuota, sellQuota + (maxKeywords - top.length)));
@@ -253,7 +298,7 @@ async function main() {
       kwStats,
       candidates,
     };
-  }, { keywordFilter, minLikes, maxKeywords, notesPerKeyword, pagesPerKeyword, sellingTerms });
+  }, { keywordFilter, minLikes, maxKeywords, notesPerKeyword, pagesPerKeyword, sellingTerms, categoryTerms, modelTerms, excludeCategoryTerms });
 
   if (!data || (data.keywordCount === 0 && (data.errors || []).length > 0)) {
     emitResult({

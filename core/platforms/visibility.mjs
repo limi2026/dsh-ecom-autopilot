@@ -24,13 +24,26 @@ export function profilePlatform(profile) {
   return LEGACY_PLATFORM;
 }
 
-// 公开版：按任务显式目标平台判定；未显式指定平台的任务视为全渠道/共享任务（返回 ''）。
+// 公开版：按任务显式目标平台判定；若未显式指定则识别历史单平台任务（如抖店商品同步/商品卡/视频），其余视为全渠道共享任务（返回 ''）。
 export function taskPlatform(task) {
   if (!task) return '';
   const refs = task.contextRefs || {};
   const raw = refs.publishPlatform || refs.syncPlatform || refs.platform || '';
   if (raw) return platformIdOf(raw);
-  if (task.command === 'generate_image' && refs.contentType === 'video') return 'douyin';
+  if (refs.contentType === 'video' || refs.contentType === 'card') return 'douyin';
+  const prompt = String(task.prompt || '');
+  const mentionsDouyin = /抖店|抖音|fxg\.jinritemai/i.test(prompt);
+  const mentionsXhs = /小红书|千帆|ark\.xiaohongshu/i.test(prompt);
+  if (mentionsDouyin && !mentionsXhs) return 'douyin';
+  if (mentionsXhs && !mentionsDouyin) return 'xhs';
+  if (task.command === 'fetch_metrics' && /商品卡/.test(prompt) && !mentionsXhs) return 'douyin';
+  if (task.command === 'fetch_metrics' && Array.isArray(task.logs) && task.logs.length > 0) {
+    const logText = task.logs.map((l) => String(l?.msg || '')).join(' ');
+    const logDouyin = /抖店|罗盘|fxg\.jinritemai|compass\.jinritemai/i.test(logText);
+    const logXhs = /小红书|千帆|creator\.xiaohongshu|ark\.xiaohongshu/i.test(logText);
+    if (logDouyin && !logXhs) return 'douyin';
+    if (logXhs && !logDouyin) return 'xhs';
+  }
   return '';
 }
 
@@ -92,14 +105,6 @@ function queuePlatform(item, ctx) {
   return profile ? profilePlatform(profile) : LEGACY_PLATFORM;
 }
 
-function copyPackPlatform(pack, ctx) {
-  if (!pack) return '';
-  const explicit = platformIdOf(pack.platform);
-  if (explicit) return explicit;
-  const profile = ctx.profileById.get(String(pack.baseProfileId || ''));
-  return profile ? profilePlatform(profile) : LEGACY_PLATFORM;
-}
-
 // 案例未标平台即共享灵感库，不随平台隐藏。
 function viralRefPlatform(ref) {
   return ref ? platformIdOf(ref.platform) : '';
@@ -143,7 +148,6 @@ export function scopeStateByPlatforms(state = {}, { platform = '' } = {}) {
     baseProfiles: (state.baseProfiles || []).filter((p) => p && allow(profilePlatform(p))),
     graphicNotes: (state.graphicNotes || []).filter((n) => n && allow(notePlatform(n, ctx))),
     shortVideos: (state.shortVideos || []).filter((v) => v && allow(videoPlatform(v))),
-    copyPacks: (state.copyPacks || []).filter((c) => c && allow(copyPackPlatform(c, ctx))),
     viralRefs: (state.viralRefs || []).filter((v) => v && allow(viralRefPlatform(v))),
     queue: (state.queue || []).filter((q) => q && allow(queuePlatform(q, ctx))),
     raceMetrics: (state.raceMetrics || []).filter((r) => r && allow(racePlatform(r, ctx))),

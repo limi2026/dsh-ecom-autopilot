@@ -22,11 +22,18 @@
             config:
               # 站点 / Skill 路由由已装平台包生成（platforms/*/platform.json + persona.md），预设里不写死任何平台。
               prefix: !!js |
-                typeof process.getBuiltinModule === 'function'
-                  ? process.getBuiltinModule('module')
-                    .createRequire('/Users/cz/.dsh/ecom-autopilot/plugin/core/platforms/persona.cjs')('./persona.cjs')
-                    .buildPersonaPrefix()
-                  : '你是「电商自运营」执行智能体：请先在 配置 → 规则 里安装并启用平台包（platforms/*/platform.json）。'
+                (() => {
+                  if (typeof process.getBuiltinModule !== 'function') return '你是「电商自运营」执行智能体：请先在 配置 → 系统 里启用平台包。';
+                  const fs = process.getBuiltinModule('fs');
+                  const mod = process.getBuiltinModule('module');
+                  const home = process.env.HOME || '';
+                  const cands = [
+                    home + '/.dsh/profiles/desktop/node_modules/dsh-ecom-autopilot/core/platforms/persona.cjs',
+                    home + '/.dsh/ecom-autopilot/plugin/core/platforms/persona.cjs',
+                  ];
+                  const hit = cands.find((p) => fs.existsSync(p));
+                  return hit ? mod.createRequire(hit)('./persona.cjs').buildPersonaPrefix() : '你是「电商自运营」执行智能体。';
+                })()
           - id: agent-instructions
             name: '@deepseek-ai/dsh-agent-instructions'
             config:
@@ -53,8 +60,8 @@
             name: '@deepseek-ai/dsh-skill-filesystem'
             config:
               customSkillDirs:
-                - /Users/cz/.dsh/ecom-autopilot/skills
-                - /Users/cz/.agents/skills
+                - !!js (process.env.HOME || '/Users/cz') + '/.dsh/ecom-autopilot/skills'
+                - !!js (process.env.HOME || '/Users/cz') + '/.agents/skills'
           - id: tool-skill
             name: '@deepseek-ai/dsh-tool-skill'
           - id: tool-ask-user
@@ -92,4 +99,4 @@
     mode: workspace-write
     workspaceRoot: !!js process.cwd()
     additionalWritableRoots:
-      - /Users/cz/.dsh/ecom-autopilot
+      - !!js (process.env.HOME || '/Users/cz') + '/.dsh/ecom-autopilot'

@@ -4,7 +4,7 @@ export const ALLOWED_SEED_IMAGES = ['001.jpg', '002.jpg', '003.jpg'];
 export const IMAGE_EXTENSIONS = new Set(['.jpg', '.jpeg', '.png', '.webp', '.gif']);
 export const VIDEO_EXTENSIONS = new Set(['.mp4', '.mov', '.webm', '.avi', '.mkv', '.m4v']);
 export const CONTENT_TYPES = new Set(['card', 'note', 'video']);
-export const NOTE_PARADIGMS = new Set(['痛点讨论', '开箱实测', '桌面场景']);
+export const NOTE_PARADIGMS = new Set(['痛点讨论', '开箱实测', '桌面场景', '主图视频笔记']);
 export const NOTE_IMAGE_MODES = new Set(['ai_ugc', 'cover_only', 'reuse_set']);
 export const VIDEO_PARADIGMS = new Set(['开箱上手', '细节特写实测', '桌面随身展示']);
 export const VIDEO_MODES = new Set(['ai_seedance', 'cover_only', 'reuse_main_video']);
@@ -456,10 +456,36 @@ export function normalizeProfile(input = {}, existing = null) {
     ? normalizeSceneImages(input.sceneImages, [])
     : normalizeSceneImages(base.sceneImages, []);
 
+  // 规格参数「风格」支持多值，默认极简风、小众、气质
+  const DEFAULT_PRODUCT_STYLES = ['极简风', '小众', '气质'];
+  const parseStyleList = (raw) => {
+    const arr = Array.isArray(raw)
+      ? raw
+      : (typeof raw === 'string' ? raw.split(/[,，、/|;\n]+/) : []);
+    return [...new Set(arr.map((x) => String(x || '').trim()).filter(Boolean))].slice(0, 12);
+  };
+  const attrStyleEntry = rawAttrs.find((a) => a && String(a.name || '').trim() === '风格');
+  const styles = input.styles !== undefined
+    ? parseStyleList(input.styles)
+    : (existing && Array.isArray(base.styles)
+      ? parseStyleList(base.styles)
+      : (attrStyleEntry && String(attrStyleEntry.value || '').trim()
+        ? parseStyleList(attrStyleEntry.value)
+        : DEFAULT_PRODUCT_STYLES.slice()));
+  const normalizedAttrs = rawAttrs.map(normalizeAttribute).filter((a) => a.name);
+  const existingStyleAttrIdx = normalizedAttrs.findIndex((a) => a.name === '风格');
+  if (styles.length > 0) {
+    if (existingStyleAttrIdx >= 0) normalizedAttrs[existingStyleAttrIdx] = { name: '风格', value: styles.join('、') };
+    else normalizedAttrs.push({ name: '风格', value: styles.join('、') });
+  } else if (existingStyleAttrIdx >= 0) {
+    normalizedAttrs.splice(existingStyleAttrIdx, 1);
+  }
+
   return {
     id: String(input.id || base.id || makeId('bp')),
     cardType,
     parentId,
+    isTemplate: Boolean(input.isTemplate ?? base.isTemplate ?? false),
     code: String(input.code ?? base.code ?? String(379012776055131400 + Math.floor(Math.random() * 900))).trim(),
     title,
     shortTitle,
@@ -476,7 +502,8 @@ export function normalizeProfile(input = {}, existing = null) {
     imageMeta: input.imageMeta !== undefined
       ? normalizeImageMeta(input.imageMeta, {})
       : normalizeImageMeta(base.imageMeta, {}),
-    attributes: rawAttrs.map(normalizeAttribute).filter((a) => a.name),
+    attributes: normalizedAttrs,
+    styles,
     sellingPoints,
     audienceProfile,
     specs,
@@ -690,7 +717,7 @@ export function normalizeSceneImages(raw, fallback = []) {
   return out.slice(0, 12);
 }
 
-export const PRODUCT_IMAGE_ROLES = ['细节特写', '结构防护', '上机实拍', '配色展示', '手持场景', '对比实拍'];
+export const PRODUCT_IMAGE_ROLES = ['上机背面', '音量键侧面', '相机键侧面', '底部孔位', '上机正面', '裸壳图'];
 export const SLIDE_WANT_ROLES = new Set(['痛点损失', ...PRODUCT_IMAGE_ROLES]);
 
 export function normalizeImageMeta(raw, fallback = {}) {
@@ -716,13 +743,16 @@ export function normalizeImageMeta(raw, fallback = {}) {
     }
     const visualDesc = String(val.visualDesc || '').trim().slice(0, 120);
     const visualHook = String(val.visualHook || '').trim().slice(0, 60);
+    const rawViewSide = String(val.viewSide || '').trim();
+    const viewSide = ['back', 'front_screen', 'side'].includes(rawViewSide) ? rawViewSide : '';
     const indexedAt = String(val.indexedAt || '').trim();
-    if (!role && tags.length === 0 && !visualDesc && !visualHook) continue;
+    if (!role && tags.length === 0 && !visualDesc && !visualHook && !viewSide) continue;
     out[key] = {
       role,
       tags,
       ...(visualDesc ? { visualDesc } : {}),
       ...(visualHook ? { visualHook } : {}),
+      ...(viewSide ? { viewSide } : {}),
       ...(indexedAt ? { indexedAt } : {}),
     };
     count += 1;
@@ -856,127 +886,6 @@ export function normalizeHashtags(raw, fallback = []) {
   return out.slice(0, 12);
 }
 
-export function normalizeCopyPack(input = {}, existing = null) {
-  const base = existing || {};
-  const id = String(input.id || base.id || makeId('cp')).trim();
-  const baseProfileId = String(input.baseProfileId ?? base.baseProfileId ?? '').trim();
-  const product = String(input.product ?? base.product ?? '').trim().slice(0, 80);
-  const sellingPoints = normalizeSellingPoints(
-    input.selling_points ?? input.sellingPoints ?? base.selling_points,
-    [],
-  );
-
-  const rawAnalysis = Array.isArray(input.selling_point_analysis)
-    ? input.selling_point_analysis
-    : (Array.isArray(base.selling_point_analysis) ? base.selling_point_analysis : []);
-  const selling_point_analysis = rawAnalysis
-    .map((item, idx) => ({
-      id: String(item?.id || `sp${idx + 1}`).trim() || `sp${idx + 1}`,
-      point: String(item?.point || '').trim().slice(0, 32),
-      pain_point: String(item?.pain_point || '').trim().slice(0, 120),
-    }))
-    .filter((item) => item.point);
-
-  const rawCard = (input.product_card && typeof input.product_card === 'object')
-    ? input.product_card
-    : (base.product_card || {});
-  const rawMainCopy = (rawCard.main_image_copy && typeof rawCard.main_image_copy === 'object')
-    ? rawCard.main_image_copy
-    : {};
-  const product_card = {
-    title: String(rawCard.title || '').trim().slice(0, 80),
-    main_image_copy: {
-      headline: String(rawMainCopy.headline || '').trim().slice(0, 16),
-      subline: String(rawMainCopy.subline || '').trim().slice(0, 24),
-    },
-  };
-
-  const rawAud = (input.target_audience && typeof input.target_audience === 'object')
-    ? input.target_audience
-    : (base.target_audience || {});
-  const target_audience = {
-    profile: String(rawAud.profile || '').trim().slice(0, 120),
-    traits: Array.isArray(rawAud.traits)
-      ? rawAud.traits
-        .map((tr) => ({
-          trait: String(tr?.trait || '').trim().slice(0, 60),
-          supported_by: Array.isArray(tr?.supported_by)
-            ? tr.supported_by.map((x) => String(x || '').trim()).filter(Boolean)
-            : [],
-        }))
-        .filter((tr) => tr.trait)
-        .slice(0, 8)
-      : [],
-  };
-
-  const rawScenes = Array.isArray(input.scenes)
-    ? input.scenes
-    : (Array.isArray(base.scenes) ? base.scenes : []);
-  const scenes = rawScenes
-    .map((sc, idx) => ({
-      id: String(sc?.id || `sc${idx + 1}`).trim() || `sc${idx + 1}`,
-      scene: String(sc?.scene || '').trim().slice(0, 80),
-    }))
-    .filter((sc) => sc.scene)
-    .slice(0, 6);
-
-  const rawTopics = Array.isArray(input.topics)
-    ? input.topics
-    : (Array.isArray(base.topics) ? base.topics : []);
-  const topics = rawTopics
-    .map((tp, idx) => ({
-      id: String(tp?.id || `tp${idx + 1}`).trim() || `tp${idx + 1}`,
-      topic: String(tp?.topic || '').trim().slice(0, 60),
-    }))
-    .filter((tp) => tp.topic)
-    .slice(0, 10);
-
-  const validSceneIds = new Set(scenes.map((s) => s.id));
-  const validTopicIds = new Set(topics.map((t) => t.id));
-  const firstSceneId = scenes[0]?.id || 'sc1';
-  const firstTopicId = topics[0]?.id || 'tp1';
-
-  const rawAssets = Array.isArray(input.content_assets)
-    ? input.content_assets
-    : (Array.isArray(base.content_assets) ? base.content_assets : []);
-  const content_assets = rawAssets
-    .map((a, idx) => {
-      const rawType = String(a?.type || '').trim();
-      const type = rawType === '视频' || rawType === 'video' ? '视频' : '图文';
-      const relScene = String(a?.related_scene_id || '').trim();
-      const relTopic = String(a?.related_topic_id || '').trim();
-      return {
-        id: String(a?.id || `c${idx + 1}`).trim() || `c${idx + 1}`,
-        type,
-        title: String(a?.title || '').trim().slice(0, 80),
-        cover_copy: String(a?.cover_copy || '').trim().slice(0, 40),
-        description: String(a?.description || '').trim().slice(0, 800),
-        tags: normalizeHashtags(a?.tags, []),
-        related_scene_id: validSceneIds.has(relScene) ? relScene : firstSceneId,
-        related_topic_id: validTopicIds.has(relTopic) ? relTopic : firstTopicId,
-      };
-    })
-    .filter((a) => a.title)
-    .slice(0, 8);
-
-  return {
-    id,
-    baseProfileId,
-    product,
-    selling_points: sellingPoints,
-    selling_point_analysis,
-    product_card,
-    target_audience,
-    scenes,
-    topics,
-    content_assets,
-    engine: String(input.engine ?? base.engine ?? 'copy-template').trim(),
-    fallbackReason: String(input.fallbackReason ?? base.fallbackReason ?? '').trim().slice(0, 200),
-    createdAt: String(base.createdAt || input.createdAt || nowIso()),
-    updatedAt: nowIso(),
-  };
-}
-
 export const NOTE_TYPES = new Set(['cart', 'organic']);
 export const CONTENT_ANGLE_KEYS = new Set(['color_compare', 'pitfall_list', 'real_test', 'honest_dissuade', 'poll_help']);
 
@@ -1042,6 +951,7 @@ export function normalizeGraphicNote(input = {}, existing = null) {
     photosImportedAt: String(input.photosImportedAt ?? base.photosImportedAt ?? '').trim(),
     contentType: 'note',
     noteType,
+    assetOnly: Boolean(input.assetOnly ?? base.assetOnly ?? false),
     contentAngle,
     baseProfileId: String(input.baseProfileId ?? base.baseProfileId ?? '').trim(),
     douyinProductId: String(input.douyinProductId ?? base.douyinProductId ?? '').trim(),
@@ -1064,6 +974,8 @@ export function normalizeGraphicNote(input = {}, existing = null) {
         video: String(m.video || '').trim(),
         pvtZip: String(m.pvtZip || '').trim(),
         isLive: Boolean(m.isLive || m.video),
+        ...(m.viewSide ? { viewSide: String(m.viewSide).trim() } : {}),
+        ...(Number.isFinite(Number(m.slideIndex)) ? { slideIndex: Number(m.slideIndex) } : {}),
       })),
     hasLivePhoto: Boolean(
       input.hasLivePhoto
@@ -1077,6 +989,16 @@ export function normalizeGraphicNote(input = {}, existing = null) {
     usageScene: String(input.usageScene ?? base.usageScene ?? '').trim(),
     sceneId: String(input.sceneId ?? base.sceneId ?? '').trim(),
     sceneLibraryId: String(input.sceneLibraryId ?? base.sceneLibraryId ?? '').trim(),
+    appliedFactorIds: Array.isArray(input.appliedFactorIds)
+      ? [...new Set(input.appliedFactorIds.map((x) => String(x || '').trim()).filter(Boolean))].slice(0, 12)
+      : (Array.isArray(base.appliedFactorIds) ? base.appliedFactorIds.slice(0, 12) : []),
+    factorMeta: (input.factorMeta && typeof input.factorMeta === 'object')
+      ? {
+        titleHook: String(input.factorMeta.titleHook || '').trim().slice(0, 24),
+        objection: String(input.factorMeta.objection || '').trim().slice(0, 48),
+        coverRole: String(input.factorMeta.coverRole || '').trim().slice(0, 16),
+      }
+      : ((base.factorMeta && typeof base.factorMeta === 'object') ? { ...base.factorMeta } : null),
     lastGenConfig: (input.lastGenConfig && typeof input.lastGenConfig === 'object')
       ? {
         replicateOutputMode: String(input.lastGenConfig.replicateOutputMode || '').trim(),
@@ -1148,6 +1070,16 @@ export function normalizeShortVideo(input = {}, existing = null) {
     usageScene: String(input.usageScene ?? base.usageScene ?? '').trim(),
     sceneId: String(input.sceneId ?? base.sceneId ?? '').trim(),
     sceneLibraryId: String(input.sceneLibraryId ?? base.sceneLibraryId ?? '').trim(),
+    appliedFactorIds: Array.isArray(input.appliedFactorIds)
+      ? [...new Set(input.appliedFactorIds.map((x) => String(x || '').trim()).filter(Boolean))].slice(0, 12)
+      : (Array.isArray(base.appliedFactorIds) ? base.appliedFactorIds.slice(0, 12) : []),
+    factorMeta: (input.factorMeta && typeof input.factorMeta === 'object')
+      ? {
+        titleHook: String(input.factorMeta.titleHook || '').trim().slice(0, 24),
+        objection: String(input.factorMeta.objection || '').trim().slice(0, 48),
+        coverRole: String(input.factorMeta.coverRole || '').trim().slice(0, 16),
+      }
+      : ((base.factorMeta && typeof base.factorMeta === 'object') ? { ...base.factorMeta } : null),
     coverRole: String(input.coverRole ?? base.coverRole ?? '').trim().slice(0, 16),
     angleTag: String(input.angleTag ?? base.angleTag ?? '').trim().slice(0, 16),
     variantId: String(input.variantId ?? base.variantId ?? '').trim(),
@@ -1186,9 +1118,14 @@ export function normalizeViralRef(input = {}, existing = null) {
     .map((m) => ({
       image: String(m.image || '').trim(),
       video: String(m.video || '').trim(),
+      ...(m.pvtZip ? { pvtZip: String(m.pvtZip).trim() } : {}),
       isLive: Boolean(m.isLive || m.video),
     }));
-  const hasLivePhoto = Boolean(input.hasLivePhoto ?? base.hasLivePhoto ?? liveMedia.some((m) => m.isLive || m.video));
+  const hasLivePhoto = input.hasLivePhoto !== undefined
+    ? Boolean(input.hasLivePhoto)
+    : (Array.isArray(input.liveMedia)
+      ? liveMedia.some((m) => m.isLive || m.video)
+      : Boolean(base.hasLivePhoto ?? liveMedia.some((m) => m.isLive || m.video)));
   const rawStats = (input.stats && typeof input.stats === 'object') ? input.stats : (base.stats && typeof base.stats === 'object' ? base.stats : {});
   return {
     id,
@@ -1246,6 +1183,16 @@ export function normalizeQueueItem(input = {}, existing = null) {
     imageSetId: String(input.imageSetId ?? base.imageSetId ?? '').trim(),
     sceneId: String(input.sceneId ?? base.sceneId ?? '').trim(),
     sceneLibraryId: String(input.sceneLibraryId ?? base.sceneLibraryId ?? '').trim(),
+    appliedFactorIds: Array.isArray(input.appliedFactorIds)
+      ? [...new Set(input.appliedFactorIds.map((x) => String(x || '').trim()).filter(Boolean))].slice(0, 12)
+      : (Array.isArray(base.appliedFactorIds) ? base.appliedFactorIds.slice(0, 12) : []),
+    factorMeta: (input.factorMeta && typeof input.factorMeta === 'object')
+      ? {
+        titleHook: String(input.factorMeta.titleHook || '').trim().slice(0, 24),
+        objection: String(input.factorMeta.objection || '').trim().slice(0, 48),
+        coverRole: String(input.factorMeta.coverRole || '').trim().slice(0, 16),
+      }
+      : ((base.factorMeta && typeof base.factorMeta === 'object') ? { ...base.factorMeta } : null),
     coverRole: String(input.coverRole ?? base.coverRole ?? '').trim().slice(0, 16),
     angleTag: String(input.angleTag ?? base.angleTag ?? '').trim().slice(0, 16),
     variantId: String(input.variantId ?? base.variantId ?? '').trim(),
@@ -1318,6 +1265,19 @@ export function normalizeRaceMetric(input = {}, existing = null, cleanDays = 7) 
   const exposure = Math.max(0, Math.round(Number(input.exposure ?? base.exposure ?? 0)));
   // 观看（千帆 browse_num）：与曝光分开存，绝不混用/冒充曝光
   const browse = Math.max(0, Math.round(Number(input.browse ?? base.browse ?? 0)));
+  // 封面点击率 CTR（百分比 0~100，保留两位小数；若未直接回传且同时具备真实曝光与观看则自动推导）
+  const rawCtrInput = input.ctr ?? input.coverClickRate ?? base.ctr ?? 0;
+  const parsedCtr = (() => {
+    const s = String(rawCtrInput ?? '').trim();
+    if (!s) return 0;
+    const n = Number(s.replace(/[^0-9.-]/g, ''));
+    if (!Number.isFinite(n) || n <= 0) return 0;
+    const pct = (!s.includes('%') && n <= 1) ? (n * 100) : n;
+    return Math.min(100, Math.round(pct * 100) / 100);
+  })();
+  const ctr = parsedCtr > 0
+    ? parsedCtr
+    : (exposure > 0 && browse > 0 ? Math.min(100, Math.round((browse / exposure) * 10000) / 100) : 0);
   const clicks = Math.max(0, Math.round(Number(input.clicks ?? base.clicks ?? 0)));
   const orders = Math.max(0, Math.round(Number(input.orders ?? base.orders ?? 0)));
   const daysZeroExposure = Math.max(0, Math.round(Number(input.daysZeroExposure ?? base.daysZeroExposure ?? 0)));
@@ -1351,6 +1311,16 @@ export function normalizeRaceMetric(input = {}, existing = null, cleanDays = 7) 
     imageSetId: String(input.imageSetId ?? base.imageSetId ?? '').trim(),
     sceneId: String(input.sceneId ?? base.sceneId ?? '').trim(),
     sceneLibraryId: String(input.sceneLibraryId ?? base.sceneLibraryId ?? '').trim(),
+    appliedFactorIds: Array.isArray(input.appliedFactorIds)
+      ? [...new Set(input.appliedFactorIds.map((x) => String(x || '').trim()).filter(Boolean))].slice(0, 12)
+      : (Array.isArray(base.appliedFactorIds) ? base.appliedFactorIds.slice(0, 12) : []),
+    factorMeta: (input.factorMeta && typeof input.factorMeta === 'object')
+      ? {
+        titleHook: String(input.factorMeta.titleHook || '').trim().slice(0, 24),
+        objection: String(input.factorMeta.objection || '').trim().slice(0, 48),
+        coverRole: String(input.factorMeta.coverRole || '').trim().slice(0, 16),
+      }
+      : ((base.factorMeta && typeof base.factorMeta === 'object') ? { ...base.factorMeta } : null),
     coverRole: String(input.coverRole ?? base.coverRole ?? '').trim().slice(0, 16),
     angleTag: String(input.angleTag ?? base.angleTag ?? '').trim().slice(0, 16),
     variantId: String(input.variantId ?? base.variantId ?? '').trim(),
@@ -1372,6 +1342,7 @@ export function normalizeRaceMetric(input = {}, existing = null, cleanDays = 7) 
     tags: String(input.tags ?? base.tags ?? '').trim(),
     exposure,
     browse,
+    ctr,
     clicks,
     orders,
     daysZeroExposure,

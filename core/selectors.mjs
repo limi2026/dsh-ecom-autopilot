@@ -2,12 +2,12 @@
 // Agent self-healing writes updated selectors back here via `update_site_selectors` so future runs stay 0-Token Script-First.
 import fs from 'node:fs';
 import path from 'node:path';
-import { DEFAULT_PLUGIN_ROOT } from './store.mjs';
+import { DEFAULT_DATA_DIR } from './store.mjs';
 import { platformSelectorsDefaults, allowedSelectorSites } from './platforms/registry.mjs';
 import { nowIso } from './models.mjs';
 
 export const DEFAULT_SELECTORS_FILE = process.env.ECOM_AUTOPILOT_SELECTORS
-  || path.join(DEFAULT_PLUGIN_ROOT, 'data', 'selectors.json');
+  || path.join(DEFAULT_DATA_DIR, 'selectors.json');
 
 export const DEFAULT_SELECTORS = {
   version: 2,

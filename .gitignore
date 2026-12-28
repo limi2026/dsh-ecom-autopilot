@@ -4,4 +4,6 @@ node_modules/
 *.log
 data/uploads/
 data/store.json
+data/store.json.tmp.*
 data/.local-live-photo-bin
+scripts/.bin/

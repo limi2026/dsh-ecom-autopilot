@@ -7,6 +7,7 @@ import { Store } from '../core/store.mjs';
 import { MCP_TOOL_DEFINITIONS, createService } from '../core/mcp-tools.mjs';
 import { createMcpDispatcher } from '../mcp-server.mjs';
 import { GuardError } from '../core/guards.mjs';
+import { renderMobileDailyPackPage, renderMobilePublishPage, resolveMobileCartInfo } from '../core/mobile-publish.mjs';
 import { installPlatformForTest, makeFixtureMediaRoot } from './fixtures.mjs';
 
 function makeTempEnv() {
@@ -300,7 +301,9 @@ test('update_publish_status 支持小红书 xhsNoteId / xhsProductId 回写并�
   assert.equal(profileAfter.xhsProductId, '6b238ecc23c7910001d7b995');
   assert.equal(profileAfter.platform, 'xhs');
   assert.equal(qCardAfter.xhsProductId, '6b238ecc23c7910001d7b995');
-  assert.equal(qCardAfter.douyinProductId, '6b238ecc23c7910001d7b995');
+  // 历史平台的专用 ID 不覆盖；兼容旧读取器时仅将真实千帆 ID 作为赛马榜的展示用 douyinProductId 回退。
+  assert.equal(qCardAfter.douyinProductId, '');
+  if (profileAfter.platform !== 'xhs') assert.equal(profileAfter.douyinProductId, '');
   assert.ok(raceCard && raceCard.platform === 'xhs' && raceCard.douyinProductId === '6b238ecc23c7910001d7b995');
 
   // 3) 小红书赛马数据按 xhsNoteId 精准匹配已有赛马记录而非重复新增
@@ -484,4 +487,103 @@ test('队列 QC 按平台区分：小红书静态图文 2 图且无抖店商品 
   assert.equal(saved.queueItem.qcPassed, true, '小红书静态图文不应被抖店挂车 3~9 图/商品已上架门槛误拦');
   assert.equal(saved.queueItem.checked, true);
   assert.equal(saved.queueItem.qcError, '');
+});
+
+test('实况组装默认挂车与手机落地页挂车搜品词提示：有 xhsProductId 时默认 cart，显式 organic 可覆盖', () => {
+  const { store, service } = makeTempEnv();
+  installPlatformForTest(store, 'xhs');
+  store.ensureDirs();
+  fs.writeFileSync(path.join(store.uploadsDir, 'live_xhs_cart.mp4'), 'mock-mp4');
+  store.mutate((st) => {
+    st.platforms = { xhs: { enabled: true, selectorsKey: 'xhsArk' }, douyin: { enabled: false, selectorsKey: 'douyin' } };
+    st.baseProfiles = [{
+      id: 'bp_xhs_burgundy',
+      platform: 'xhs',
+      title: '勃艮第红软边硬背透明手机壳',
+      shortTitle: '勃艮第红软边手机壳',
+      xhsProductId: 'xhs_item_9988',
+      minPrice: 37.6,
+      publishStatus: 'published',
+      mainImages: ['001.jpg'],
+    }];
+    st.graphicNotes.push({
+      id: 'note_seed_live_src',
+      platform: 'xhs',
+      baseProfileId: 'bp_xhs_burgundy',
+      title: '实况素材来源',
+      images: ['001.jpg'],
+      liveMedia: [{ image: '001.jpg', video: 'live_xhs_cart.mp4', isLive: true }],
+      hasLivePhoto: true,
+      publishStatus: 'draft',
+    });
+  });
+  const assets = service.listMediaAssets();
+  const liveAsset = assets.find((a) => a.video === 'live_xhs_cart.mp4');
+  assert.ok(liveAsset, '应能列出小红书有效商品的实况素材');
+
+  // 默认不传 noteType -> 自动设为 cart，且不把 xhsProductId 误写入 douyinProductId
+  const cartRes = service.assembleNoteFromMedia({ ids: [liveAsset.id], profileId: 'bp_xhs_burgundy' });
+  assert.equal(cartRes.note.noteType, 'cart', '商品具备 xhsProductId 时默认组装为挂车图文');
+  assert.equal(cartRes.note.platform, 'xhs');
+  assert.equal(cartRes.note.douyinProductId, '', '小红书商品 ID 不得写入 douyinProductId');
+
+  // 显式传 organic -> 仍尊重非挂车
+  const orgRes = service.assembleNoteFromMedia({ ids: [liveAsset.id], profileId: 'bp_xhs_burgundy', noteType: 'organic' });
+  assert.equal(orgRes.note.noteType, 'organic');
+
+  // 手机发布落地页与日清单页展示挂车商品与搜品词复制入口
+  const profile = store.read().baseProfiles[0];
+  const info = resolveMobileCartInfo(cartRes.note, profile, 'xhs');
+  assert.equal(info.isCart, true);
+  assert.equal(info.searchTerm, '勃艮第红软边手机壳');
+  const pubHtml = renderMobilePublishPage(cartRes.note, 'xhs', { baseOrigin: 'http://192.168.1.2:18932', profile });
+  assert.ok(pubHtml.includes('复制搜品词'), '单篇落地页应提供一键复制搜品词按钮');
+  assert.ok(pubHtml.includes('勃艮第红软边手机壳'), '单篇落地页应显示关联挂车商品名');
+  const dailyHtml = renderMobileDailyPackPage([cartRes.note], { baseOrigin: 'http://192.168.1.2:18932', profiles: [profile] });
+  assert.ok(dailyHtml.includes('挂车 · 勃艮第红软边手机壳'), '日清单卡片应标明挂车商品');
+  const orgHtml = renderMobilePublishPage(orgRes.note, 'xhs', { baseOrigin: 'http://192.168.1.2:18932', profile });
+  assert.equal(orgHtml.includes('class="cart-bar"'), false, '非挂车图文不展示挂车条');
+
+  // 原创素材准入硬锁：外部对标案例原素材严禁直接组装为待发图文
+  fs.writeFileSync(path.join(store.uploadsDir, 'viral_ext_case.mp4'), 'mock-mp4');
+  store.mutate((st) => {
+    st.viralRefs.push({
+      id: 'vr_ext_lock',
+      platform: 'xiaohongshu',
+      title: '外部对标案例',
+      hasLivePhoto: true,
+      liveMedia: [{ image: '002.jpg', video: 'viral_ext_case.mp4', isLive: true }],
+    });
+  });
+  const viralAsset = service.listMediaAssets().find((a) => a.video === 'viral_ext_case.mp4');
+  assert.ok(viralAsset && viralAsset.sourceKind === 'case');
+  assert.throws(
+    () => service.assembleNoteFromMedia({ ids: [viralAsset.id], profileId: 'bp_xhs_burgundy' }),
+    (err) => err.code === 'INVALID_MEDIA_SOURCE',
+    '外部案例原素材禁止直接组装为待发图文，防搬运与货不对板',
+  );
+});
+
+test('saveGeneratedNote(assetOnly:true)：自动驾驶单条造 Live 只入素材库（usedCount=0），不把 1 图残缺图文推入待发队列', () => {
+  const { store, service } = makeTempEnv();
+  store.ensureDirs();
+  fs.writeFileSync(path.join(store.uploadsDir, 'live_rep_asset_only.mov'), 'mock-mov');
+  const beforeQueueLen = (store.read().queue || []).length;
+  const saved = service.saveGeneratedNote({
+    assetOnly: true,
+    note: {
+      baseProfileId: 'bp1',
+      title: '勃艮第红透明壳 · 实况素材',
+      images: ['001.jpg'],
+      liveMedia: [{ image: '001.jpg', video: 'live_rep_asset_only.mov', isLive: true }],
+      hasLivePhoto: true,
+    },
+  });
+  assert.equal(saved.ok, true);
+  assert.equal(saved.assetOnly, true);
+  assert.equal(saved.queueId, '', 'assetOnly 模式不得创建待发队列项');
+  assert.equal((store.read().queue || []).length, beforeQueueLen, '待发队列长度不得增加');
+  const asset = service.listMediaAssets().find((a) => a.video === 'live_rep_asset_only.mov');
+  assert.ok(asset, '生成的 Live 必须出现在素材库中');
+  assert.equal(asset.usedCount, 0, 'assetOnly 落库素材 usedCount 必须保持 0，供后续 Copy-First 自动组装成 3~4 图完整图文');
 });

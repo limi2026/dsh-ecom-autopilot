@@ -1,5 +1,14 @@
 import { computeFunnel, buildDailyPlan, deriveDaysOnline } from './funnel.mjs';
 import { getActiveWaitingAuthTask } from './autopilot.mjs';
+import { normalizePhotosWatchConfig } from './photos-watcher.mjs';
+import { buildLayeredNoteHashtags, buildUnifiedXhsCopyPromptGuide } from './drafting.mjs';
+import {
+  normalizePromptFactors,
+  recordFactorSignal,
+  removePromptFactor,
+  settleFactorsFromRaceMetrics,
+  toggleFactorLock,
+} from './factors.mjs';
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -20,7 +29,6 @@ import {
   normalizeAudienceTags,
   normalizeComplianceRedline,
   normalizeContentType,
-  normalizeCopyPack,
   normalizeGraphicNote,
   normalizeImageMeta,
   normalizeImageSet,
@@ -52,7 +60,7 @@ import {
   resolveRaceComboMeta,
   variantAxisLabel,
 } from './gpm-loop.mjs';
-import { ensurePlatformState, getPlatform, isPlatformEnabled, listEnabledPlatforms, listPlatforms as listPlatformPacks, readPlatformIcon, resolve as resolvePlatformCapability } from './platforms/registry.mjs';
+import { allowedSelectorSites, ensurePlatformState, getPlatform, isPlatformEnabled, listEnabledPlatforms, listPlatforms as listPlatformPacks, readPlatformIcon, resolve as resolvePlatformCapability } from './platforms/registry.mjs';
 import { profilePlatform, queueItemPlatform, raceMetricPlatform, scopeStateByPlatforms, taskPlatform } from './platforms/visibility.mjs';
 import {
   GuardError,
@@ -205,11 +213,11 @@ export const MCP_TOOL_DEFINITIONS = [
   },
   {
     name: 'update_site_selectors',
-    description: '自愈完成后将修正后的页面选择器或配置热更新回写到 selectors.json，供后续 0-Token 固定脚本直接复用。',
+    description: '自愈完成后将修正后的页面选择器或配置热更新回写到所属平台 selectors.json，供后续 0-Token 固定脚本直接复用。',
     inputSchema: {
       type: 'object',
       properties: {
-        site: { type: 'string', enum: ['jimeng', 'douyin', 'douyinNote', 'douyinVideo', 'imageApi'], description: '目标站点配置键' },
+        site: { type: 'string', enum: [...new Set(['jimeng', 'douyin', 'douyinNote', 'douyinVideo', 'imageApi', ...allowedSelectorSites()])], description: '目标站点配置键（由已启用平台包派生）' },
         patch: { type: 'object', description: '待合并更新的选择器字段（如 promptInputs、submitTexts、copyButtonTexts 等）' },
       },
       required: ['site', 'patch'],
@@ -524,6 +532,109 @@ export function createService(store, options = {}) {
   function ensureComplianceRedlines(state) {
     if (!Array.isArray(state.complianceRedlines)) state.complianceRedlines = [];
     return state.complianceRedlines;
+  }
+
+  function ensurePromptFactors(state) {
+    if (!Array.isArray(state.promptFactors)) state.promptFactors = [];
+    return state.promptFactors;
+  }
+
+  function recordPromptFactorSignal(signal = {}) {
+    return store.mutate((state) => {
+      state.promptFactors = recordFactorSignal(ensurePromptFactors(state), signal);
+      return state.promptFactors;
+    });
+  }
+
+  function recordNoteImplicitFeedback(noteId = '', outcome = 'win', reason = '') {
+    const nid = String(noteId || '').trim();
+    if (!nid) return [];
+    return store.mutate((state) => {
+      const note = (state.graphicNotes || []).find((n) => n && n.id === nid);
+      if (!note) return ensurePromptFactors(state);
+      let factors = ensurePromptFactors(state);
+      const weight = outcome === 'win' ? 0.7 : 0.6;
+      const applied = Array.isArray(note.appliedFactorIds) ? note.appliedFactorIds : [];
+      for (const fid of applied) {
+        factors = recordFactorSignal(factors, { id: fid, outcome, weight, reason });
+      }
+      if (note.factorMeta?.titleHook) {
+        factors = recordFactorSignal(factors, {
+          scope: 'copy',
+          axis: 'title_hook',
+          label: `标题钩子·${note.factorMeta.titleHook}`,
+          directive: `标题切入优先采用「${note.factorMeta.titleHook}」`,
+          outcome,
+          weight,
+          reason,
+        });
+      }
+      if (note.factorMeta?.objection) {
+        const shortObj = String(note.factorMeta.objection).slice(0, 14);
+        factors = recordFactorSignal(factors, {
+          scope: 'copy',
+          axis: 'objection',
+          label: `顾虑打消·${shortObj}`,
+          directive: `正文自然打消顾虑：${String(note.factorMeta.objection).slice(0, 32)}`,
+          outcome,
+          weight,
+          reason,
+        });
+      }
+      if (Array.isArray(note.images) && note.images[0]) {
+        const prof = (state.baseProfiles || []).find((p) => p && p.id === note.baseProfileId);
+        const coverRole = String(note.factorMeta?.coverRole || prof?.imageMeta?.[note.images[0]]?.role || '').trim();
+        if (coverRole === '上机背面' || coverRole === '裸壳图') {
+          factors = recordFactorSignal(factors, {
+            scope: 'assemble',
+            axis: 'cover',
+            label: `封面·${coverRole}`,
+            directive: `优先选用「${coverRole}」作为首图封面`,
+            outcome,
+            weight,
+            reason,
+          });
+        }
+      }
+      state.promptFactors = factors;
+      return factors;
+    });
+  }
+
+  function addPromptFactor({ scope = 'copy', axis = 'copy_style', label = '', directive = '', locked = 'pin' } = {}) {
+    const cleanLabel = String(label || '').trim();
+    if (!cleanLabel) throw new GuardError('INVALID_INPUT', '请输入因子名称');
+    return store.mutate((state) => {
+      let factors = recordFactorSignal(ensurePromptFactors(state), {
+        scope,
+        axis,
+        label: cleanLabel,
+        directive: String(directive || cleanLabel).trim(),
+        outcome: locked === 'ban' ? 'loss' : 'win',
+        weight: 1,
+        reason: '人工登记',
+      });
+      const hit = factors.find((f) => f.label === cleanLabel.slice(0, 28) && f.scope === scope);
+      if (hit && (locked === 'pin' || locked === 'ban')) {
+        factors = toggleFactorLock(factors, hit.id, locked);
+      }
+      state.promptFactors = factors;
+      return factors;
+    });
+  }
+
+  function lockPromptFactor(factorId = '', mode = 'none') {
+    return store.mutate((state) => {
+      state.promptFactors = toggleFactorLock(ensurePromptFactors(state), factorId, mode);
+      return state.promptFactors;
+    });
+  }
+
+  function deletePromptFactor(factorId = '') {
+    return store.mutate((state) => {
+      state.promptFactors = removePromptFactor(ensurePromptFactors(state), factorId);
+      return state.promptFactors;
+    });
   }
 
   // 发布前本地轻量预检：首图/视频素材存在 + 商品承接有效（未下架、底价配置正常）
@@ -1161,9 +1272,10 @@ export function createService(store, options = {}) {
   }
 
   // ── 6b. save_generated_note (带货图文落库并推入今日发车) ───────────────────
-  function saveGeneratedNote({ taskId = '', note = {}, queueItem = {} } = {}) {
+  function saveGeneratedNote({ taskId = '', note = {}, queueItem = {}, assetOnly = false } = {}) {
     return store.mutate((state) => {
       ensureGraphicNotes(state);
+      const isAssetOnly = Boolean(assetOnly || note.assetOnly);
       const targetProfileId = note.baseProfileId || queueItem.baseProfileId;
       const profile = findProfile(state, targetProfileId) || state.baseProfiles.find((p) => p.cardType === '主卡') || state.baseProfiles[0];
       if (!profile) {
@@ -1200,12 +1312,38 @@ export function createService(store, options = {}) {
         parentWinnerRaceId: noteParentWinner,
         variantAxis: noteVariantAxis,
         expressionSummary: noteExprSummary,
+        assetOnly: isAssetOnly,
         publishStatus: 'unpublished',
       });
 
       const noteAdapter = getAdapter('note');
       // 生成/落库阶段仅拦截 0 图/超 9 图、视频混入与违禁/红线词，不拦截重复标题与部分成功张数（<3 张时作为草稿保留，发布前严格拦截）
       noteAdapter.assertQueueItem({ queueItem, profile, note: newNote, requirePublishedProduct: false, requireMinImages: false, extraRedlines: ensureComplianceRedlines(state) });
+
+      // 自动驾驶造 Live 素材（assetOnly=true）：只落库素材池（usedCount=0），不把 1 张半成品推入待发布队列，交由后续 Copy-First 自动组装成 3~4 图完整实况图文
+      if (isAssetOnly) {
+        state.graphicNotes.unshift(newNote);
+        if (taskId) {
+          const task = state.tasks.find((t) => t.taskId === taskId);
+          if (task) {
+            task.status = 'done';
+            task.stepIndex = 3;
+            task.resultIds = [...new Set([...(task.resultIds || []), newNote.id])];
+            task.resultLines = [
+              ...(task.resultLines || []),
+              {
+                label: newNote.title,
+                status: `已生成 ${newNote.images.length} 条本品实况素材入库（待自动组装实况图文）`,
+                ok: true,
+                contentType: 'note',
+                noteId: newNote.id,
+              },
+            ];
+            task.updatedAt = nowIso();
+          }
+        }
+        return { ok: true, noteId: newNote.id, queueId: '', assetOnly: true, note: newNote, queueItem: null };
+      }
 
       const firstSpec = (profile.specs || [])[0] || {};
       const tagText = queueItem.tags !== undefined && String(queueItem.tags).trim() !== ''
@@ -1473,6 +1611,15 @@ export function createService(store, options = {}) {
               requirePublishedProduct: !isXhsTask,
               requireMinImages: !isXhsTask,
             });
+          } else if (isXhsTask) {
+            // Do not require a Douyin listing or treat its old ID as an already-published XHS card.
+            for (const spec of profile?.specs || []) {
+              if (spec.price != null) assertFloorPrice({ price: spec.price, minPrice: profile.minPrice, profileName: qItem.title });
+              if (spec.stock != null && (!Number.isInteger(Number(spec.stock)) || Number(spec.stock) < 1)) {
+                throw new GuardError('INVALID_STOCK', '小红书 SKU 库存须为正整数，拒绝发布');
+              }
+            }
+            assertQueueItemConsistency(qItem, profile);
           } else {
             if (profile) {
               assertFloorPrice({ price: qItem.price, minPrice: profile.minPrice, profileName: qItem.title });
@@ -1486,7 +1633,7 @@ export function createService(store, options = {}) {
             ? String(entry.douyinVideoId || qItem.douyinVideoId || '').trim()
             : (cType === 'note'
               ? String(rawXhsNoteId || entry.douyinNoteId || qItem.xhsNoteId || qItem.douyinNoteId || '').trim()
-              : String(rawXhsProductId || entry.douyinProductId || qItem.douyinProductId || qItem.xhsProductId || '').trim());
+              : String(isXhsTask ? (rawXhsProductId || qItem.xhsProductId || entry.douyinProductId || '') : (entry.douyinProductId || qItem.douyinProductId || rawXhsProductId || '')).trim());
           if (!isRealExternalId(extId)) {
             throw new GuardError(
               'PUBLISH_UNVERIFIED',
@@ -1503,12 +1650,12 @@ export function createService(store, options = {}) {
         const prevStatus = qItem.publishStatus;
         qItem.publishStatus = entry.status;
         qItem.publishError = String(entry.error || '').trim();
+        if (entry.douyinProductId) {
+          qItem.douyinProductId = String(entry.douyinProductId).trim();
+        }
         if (rawXhsProductId) {
           qItem.xhsProductId = rawXhsProductId;
-          qItem.douyinProductId = String(entry.douyinProductId || rawXhsProductId).trim();
           qItem.platform = 'xhs';
-        } else if (entry.douyinProductId) {
-          qItem.douyinProductId = String(entry.douyinProductId).trim();
         }
         if (rawXhsNoteId) {
           qItem.xhsNoteId = rawXhsNoteId;
@@ -1658,19 +1805,33 @@ export function createService(store, options = {}) {
                 profile.xhsProductId = qItem.xhsProductId;
                 profile.platform = 'xhs';
               }
-              if (qItem.douyinProductId && (!qItem.imageSetId || !profile.douyinProductId)) {
-                profile.douyinProductId = qItem.douyinProductId;
+              const listedId = isXhsTask ? qItem.xhsProductId : qItem.douyinProductId;
+              if (listedId && (!qItem.imageSetId || !profile.douyinProductId)) {
+                profile.douyinProductId = listedId;
               }
-              if (qItem.douyinProductId && profile.cardType === '副卡') {
-                profile.code = qItem.douyinProductId;
+              if (listedId && profile.cardType === '副卡') {
+                profile.code = listedId;
               }
               profile.updatedAt = nowIso();
+              // 商品卡上架拿到真实平台 ID 后，自动将该商品下尚未发布的「非挂车」实况图文/视频笔记升级为「挂车 cart」，
+              // 确保手机扫码发直接带出一键挂车搜品词，打通上架即挂车闭环。
+              if (listedId) {
+                for (const note of (state.graphicNotes || [])) {
+                  if (!note || note.baseProfileId !== profile.id) continue;
+                  if (note.publishStatus === 'published' || note.publishStatus === 'pending_claim') continue;
+                  if (note.noteType !== 'cart') {
+                    note.noteType = 'cart';
+                    if (!isXhsTask && profile.douyinProductId) note.douyinProductId = profile.douyinProductId;
+                    note.updatedAt = nowIso();
+                  }
+                }
+              }
             }
 
             // Upsert into raceMetrics
-            const isXhsCard = Boolean(qItem.xhsProductId) || isXhsTask;
+            const isXhsCard = isXhsTask;
             const existingRace = state.raceMetrics.find(
-              (r) => r.itemId === qItem.id || (qItem.douyinProductId && r.douyinProductId === qItem.douyinProductId),
+              (r) => r.itemId === qItem.id || (!isXhsCard && qItem.douyinProductId && r.douyinProductId === qItem.douyinProductId),
             );
             if (!existingRace) {
               state.raceMetrics.unshift(normalizeRaceMetric({
@@ -1691,7 +1852,7 @@ export function createService(store, options = {}) {
                 parentWinnerRaceId: qItem.parentWinnerRaceId || '',
                 variantAxis: qItem.variantAxis || '',
                 expressionSummary: qItem.expressionSummary || qItem.title,
-                douyinProductId: qItem.douyinProductId || (profile ? profile.code : ''),
+                douyinProductId: isXhsCard ? (qItem.xhsProductId || qItem.douyinProductId || (profile ? profile.code : '')) : (qItem.douyinProductId || (profile ? profile.code : '')),
                 title: qItem.title,
                 image: qItem.image,
                 price: qItem.price,
@@ -1878,6 +2039,10 @@ export function createService(store, options = {}) {
 
         const nextExposure = rec.exposure !== undefined ? Math.max(0, Number(rec.exposure)) : (existing ? existing.exposure : 0);
         const nextBrowse = rec.browse !== undefined ? Math.max(0, Number(rec.browse)) : (existing ? Math.max(0, Number(existing.browse || 0)) : 0);
+        const nextCtrRaw = rec.ctr !== undefined ? Number(rec.ctr) : (rec.coverClickRate !== undefined ? Number(rec.coverClickRate) : (existing ? Number(existing.ctr || 0) : 0));
+        const nextCtr = Number.isFinite(nextCtrRaw) && nextCtrRaw > 0
+          ? Math.min(100, Math.round((nextCtrRaw <= 1 ? nextCtrRaw * 100 : nextCtrRaw) * 100) / 100)
+          : (nextExposure > 0 && nextBrowse > 0 ? Math.min(100, Math.round((nextBrowse / nextExposure) * 10000) / 100) : 0);
         const nextClicks = rec.clicks !== undefined ? Math.max(0, Number(rec.clicks)) : (existing ? Number(existing.clicks || 0) : 0);
         const nextOrders = rec.orders !== undefined ? Math.max(0, Number(rec.orders)) : (existing ? existing.orders : 0);
         const nextGmv = rec.gmv !== undefined ? Math.max(0, Number(rec.gmv)) : (existing ? Number(existing.gmv || 0) : 0);
@@ -1919,6 +2084,7 @@ export function createService(store, options = {}) {
           title: preservedTitle || rec.title,
           exposure: nextExposure,
           browse: nextBrowse,
+          ctr: nextCtr,
           clicks: nextClicks,
           orders: nextOrders,
           gmv: nextGmv,
@@ -2002,6 +2168,12 @@ export function createService(store, options = {}) {
       }
       refreshQueueQc(state);
       recalcSceneLibraryStats(state);
+      // 0-Token 市场数据因子结算（CTR / GPM 相对账号基准更新正负向因子置信度）
+      state.promptFactors = settleFactorsFromRaceMetrics(ensurePromptFactors(state), {
+        raceMetrics: state.raceMetrics || [],
+        graphicNotes: state.graphicNotes || [],
+        profiles: state.baseProfiles || [],
+      });
       return { ok: true, updatedCount: updated.length, delistedCount: delisted.length, delisted, records: updated };
     });
   }
@@ -2226,7 +2398,17 @@ export function createService(store, options = {}) {
   function upsertProfile(input) {
     return store.mutate((state) => {
       const existing = input.id ? state.baseProfiles.find((p) => p.id === input.id) : null;
-      const normalized = normalizeProfile(input, existing);
+      // 新建商品未显式指定平台时，自动归属当前主启用平台（避免停用抖音后新建商品被平台隔离隐藏）
+      const defaultPlat = (!existing && !String(input.platform || '').trim())
+        ? (() => {
+          const plats = state.platforms || {};
+          const enabledIds = Object.keys(plats).filter((k) => plats[k] && plats[k].enabled);
+          if (enabledIds.length === 1) return enabledIds[0];
+          if (plats.xhs?.enabled && !plats.douyin?.enabled) return 'xhs';
+          return enabledIds[0] || '';
+        })()
+        : '';
+      const normalized = normalizeProfile(defaultPlat ? { ...input, platform: defaultPlat } : input, existing);
       if (!Array.isArray(normalized.mainImages) || normalized.mainImages.length === 0) {
         throw new GuardError('MISSING_REQUIRED_FIELD', '当前启用套图至少需要 1 张商品主图');
       }
@@ -2259,6 +2441,14 @@ export function createService(store, options = {}) {
       }
       assertFloorPrice({ specs: normalized.specs, minPrice: normalized.minPrice, profileName: normalized.shortTitle });
 
+      if (normalized.isTemplate) {
+        const normPlat = String(normalized.platform || '').trim().toLowerCase();
+        for (const p of state.baseProfiles) {
+          if (p && p.id !== normalized.id && String(p.platform || '').trim().toLowerCase() === normPlat) {
+            p.isTemplate = false;
+          }
+        }
+      }
       if (existing) {
         const idx = state.baseProfiles.findIndex((p) => p.id === existing.id);
         state.baseProfiles[idx] = normalized;
@@ -2283,6 +2473,26 @@ export function createService(store, options = {}) {
       syncAllThumbnails(state);
       refreshQueueQc(state);
       return normalized;
+    });
+  }
+
+  function setProfileTemplate(profileId, isTemplate = true) {
+    if (!profileId) throw new GuardError('MISSING_REQUIRED_FIELD', '缺少 profileId');
+    return store.mutate((state) => {
+      const target = state.baseProfiles.find((p) => p.id === profileId);
+      if (!target) throw new GuardError('NOT_FOUND', `未找到商品档案：${profileId}`);
+      const enable = Boolean(isTemplate);
+      const targetPlat = String(target.platform || '').trim().toLowerCase();
+      if (enable) {
+        for (const p of state.baseProfiles) {
+          if (p && p.id !== target.id && String(p.platform || '').trim().toLowerCase() === targetPlat) {
+            p.isTemplate = false;
+          }
+        }
+      }
+      target.isTemplate = enable;
+      target.updatedAt = nowIso();
+      return target;
     });
   }
 
@@ -2680,6 +2890,26 @@ export function createService(store, options = {}) {
     });
   }
 
+  function setProfileTemplate(profileId, isTemplate = true) {
+    if (!profileId) throw new GuardError('MISSING_REQUIRED_FIELD', '缺少 profileId');
+    return store.mutate((state) => {
+      const target = state.baseProfiles.find((p) => p.id === profileId);
+      if (!target) throw new GuardError('NOT_FOUND', `未找到商品档案：${profileId}`);
+      const enable = Boolean(isTemplate);
+      const targetPlat = String(target.platform || '').trim().toLowerCase();
+      if (enable) {
+        for (const p of state.baseProfiles) {
+          if (p && p.id !== target.id && String(p.platform || '').trim().toLowerCase() === targetPlat) {
+            p.isTemplate = false;
+          }
+        }
+      }
+      target.isTemplate = enable;
+      target.updatedAt = nowIso();
+      return target;
+    });
+  }
+
   function replaceGraphicNoteImage({ taskId = '', noteId, slotIndex = 0, newImage, newVideo = '', newPvtZip = '', isLive = null, lastGenConfig = null, sceneLibraryId = '' } = {}) {
     if (!noteId) throw new GuardError('MISSING_REQUIRED_FIELD', '缺少 noteId');
     const cleanImg = String(newImage || '').trim();
@@ -2823,6 +3053,26 @@ export function createService(store, options = {}) {
     });
   }
 
+  function setProfileTemplate(profileId, isTemplate = true) {
+    if (!profileId) throw new GuardError('MISSING_REQUIRED_FIELD', '缺少 profileId');
+    return store.mutate((state) => {
+      const target = state.baseProfiles.find((p) => p.id === profileId);
+      if (!target) throw new GuardError('NOT_FOUND', `未找到商品档案：${profileId}`);
+      const enable = Boolean(isTemplate);
+      const targetPlat = String(target.platform || '').trim().toLowerCase();
+      if (enable) {
+        for (const p of state.baseProfiles) {
+          if (p && p.id !== target.id && String(p.platform || '').trim().toLowerCase() === targetPlat) {
+            p.isTemplate = false;
+          }
+        }
+      }
+      target.isTemplate = enable;
+      target.updatedAt = nowIso();
+      return target;
+    });
+  }
+
   function replaceShortVideoFile({ taskId = '', videoId, newVideoFile, durationSec } = {}) {
     if (!videoId) throw new GuardError('MISSING_REQUIRED_FIELD', '缺少 videoId');
     const cleanFile = String(newVideoFile || '').trim();
@@ -2932,16 +3182,58 @@ export function createService(store, options = {}) {
     return store.mutate((state) => {
       const p = state.baseProfiles.find((x) => x.id === profileId);
       if (!p) throw new GuardError('NOT_FOUND', `未找到商品档案：${profileId}`);
-      const isFrosted = /磨砂|防指纹/.test(p.title + p.shortTitle);
-      const isMagSafe = /磁吸|MagSafe/i.test(p.title + p.shortTitle + JSON.stringify(p.specs));
+      const tags = Array.isArray(p.sellingPoints) ? p.sellingPoints.map((t) => String(t || '').trim()).filter(Boolean) : [];
+      const specs = Array.isArray(p.specs) ? p.specs : [];
+      const tagBlob = tags.join(' ');
+      const factBlob = `${tagBlob} ${p.title || ''} ${p.shortTitle || ''}`;
+
+      // 型号：优先按规格型号/产品标签实际提取
+      const specModels = [...new Set(specs.map((s) => String(s?.model || '').trim()).filter(Boolean))];
+      const tagModels = tags.filter((t) => /(?:iphone|苹果)\s*\d{2}/i.test(t));
+      const modelVal = specModels.length > 0
+        ? specModels.slice(0, 4).join(' / ')
+        : (tagModels.length > 0 ? tagModels.slice(0, 3).join(' / ') : 'iPhone 18 Pro Max');
+
+      // 功能：完全按产品标签实际卖点组合
+      const funcList = [];
+      const addFunc = (v) => { if (v && !funcList.includes(v)) funcList.push(v); };
+      if (/全包防摔|防摔|抗摔/.test(factBlob)) addFunc('全包防摔');
+      if (/不发黄|抗黄变/.test(factBlob)) addFunc('抗黄变');
+      if (/高透|透明/.test(factBlob)) addFunc('高清高透');
+      if (/超薄|裸机感/.test(factBlob)) addFunc('轻薄裸机感');
+      if (/磁吸|MagSafe/i.test(factBlob)) addFunc('MagSafe磁吸');
+      if (/磨砂|防指纹|肤感/.test(factBlob)) addFunc('防指纹抗油污');
+      if (/镜头加高|镜头全包/.test(factBlob)) addFunc('镜头加高防护');
+      const funcVal = funcList.length > 0 ? funcList.slice(0, 4).join(' / ') : '防摔 / 抗黄变 / 高透';
+
+      // 工艺：按产品标签材质工艺实际填写
+      const craftList = [];
+      const addCraft = (v) => { if (v && !craftList.includes(v)) craftList.push(v); };
+      if (/软边硬背/.test(factBlob)) addCraft('TPU软边+PC硬背复合工艺');
+      else if (/硅胶/.test(factBlob)) addCraft('液态硅胶软壳工艺');
+      else if (/软壳|软边/.test(factBlob)) addCraft('全包TPU软边一体注塑');
+      if (/肤感/.test(factBlob)) addCraft('微磨砂肤感涂层');
+      else if (/磨砂/.test(factBlob)) addCraft('微磨砂AG工艺');
+      if (/电镀/.test(factBlob)) addCraft('真空电镀工艺');
+      if (/高透|透明/.test(factBlob) && craftList.length === 0) addCraft('高透一体注塑 / 德国拜耳TPU');
+      const craftVal = craftList.length > 0 ? craftList.slice(0, 2).join(' / ') : '一体注塑 / 德国拜耳TPU';
+
+      // 镜头防护设计：按产品标签实际填写
+      const lensVal = /精孔/.test(factBlob)
+        ? '独立精孔加高镜头框'
+        : (/镜头加高/.test(factBlob) ? '镜头加高全包防护' : '全包加高镜头框');
+
       const attrs = [
-        { name: '型号', value: 'iPhone 18 Pro Max' },
-        { name: '功能', value: isFrosted ? '防指纹 / 防手汗 / 抗摔' : isMagSafe ? 'MagSafe磁吸 / 防摔 / 抗黄变' : '防摔 / 抗黄变 / 高透' },
-        { name: '工艺', value: isFrosted ? '微磨砂AG工艺' : '一体注塑 / 德国拜耳TPU' },
-        { name: '镜头防护设计', value: '全包加高镜头框' },
-        { name: '生产厂家', value: '深圳华强北精密智造厂' },
+        { name: '型号', value: modelVal },
+        { name: '功能', value: funcVal },
+        { name: '工艺', value: craftVal },
+        { name: '镜头防护设计', value: lensVal },
+        { name: '生产厂家', value: '厘米科技' },
       ];
       p.attributes = attrs;
+      if (!String(p.brand || '').trim() || String(p.brand).trim() === '通用') {
+        p.brand = '无品牌';
+      }
       if (!Array.isArray(p.sellingPoints) || p.sellingPoints.length === 0) {
         p.sellingPoints = extractSellingPointsFromAttributes(attrs);
       }
@@ -3017,9 +3309,16 @@ export function createService(store, options = {}) {
     return store.mutate((state) => {
       const idx = state.viralRefs.findIndex((v) => v.id === viralRefId);
       if (idx < 0) throw new GuardError('NOT_FOUND', `未找到爆款参考：${viralRefId}`);
-      if (patch.imageUrl) assertNoVideoFiles([patch.imageUrl], '爆款参考图');
-      state.viralRefs[idx] = normalizeViralRef({ ...state.viralRefs[idx], ...patch }, state.viralRefs[idx]);
-      return state.viralRefs[idx];
+      const { bringToTop, ...cleanPatch } = (patch && typeof patch === 'object') ? patch : {};
+      if (cleanPatch.imageUrl) assertNoVideoFiles([cleanPatch.imageUrl], '爆款参考图');
+      const updated = normalizeViralRef({ ...state.viralRefs[idx], ...cleanPatch }, state.viralRefs[idx]);
+      if (bringToTop && idx > 0) {
+        state.viralRefs.splice(idx, 1);
+        state.viralRefs.unshift(updated);
+      } else {
+        state.viralRefs[idx] = updated;
+      }
+      return updated;
     });
   }
 
@@ -3790,101 +4089,6 @@ export function createService(store, options = {}) {
     return state.tasks.find((t) => t.taskId === taskId) || null;
   }
 
-  function ensureCopyPacks(state) {
-    if (!Array.isArray(state.copyPacks)) state.copyPacks = [];
-    return state.copyPacks;
-  }
-
-  function saveCopyPack(input = {}) {
-    return store.mutate((state) => {
-      const list = ensureCopyPacks(state);
-      const existing = input.id ? list.find((c) => c.id === input.id) : null;
-      const normalized = normalizeCopyPack(input, existing);
-      if (!normalized.product) {
-        throw new GuardError('MISSING_REQUIRED_FIELD', '产品名称不能为空');
-      }
-      if (normalized.selling_points.length === 0) {
-        throw new GuardError('MISSING_REQUIRED_FIELD', '至少需要 1 个产品卖点');
-      }
-      assertNoBannedWords(normalized.product_card.title, '商品卡标题');
-      for (const ca of normalized.content_assets) {
-        assertNoBannedWords(`${ca.title} ${ca.cover_copy} ${ca.description}`, `内容文案(${ca.id})`);
-      }
-      if (existing) {
-        const idx = list.findIndex((c) => c.id === existing.id);
-        list[idx] = normalized;
-      } else {
-        list.unshift(normalized);
-        if (list.length > 40) list.length = 40;
-      }
-      // Sync derived audienceProfile onto linked BaseProfile so all carriers share one audience anchor
-      if (normalized.baseProfileId && normalized.target_audience?.profile) {
-        const prof = state.baseProfiles.find((p) => p.id === normalized.baseProfileId);
-        if (prof) {
-          const spById = new Map((normalized.selling_point_analysis || []).map((x) => [x.id, x]));
-          const evidenceMap = (normalized.target_audience.traits || []).map((tr) => {
-            const firstSp = (tr.supported_by || []).map((sid) => spById.get(sid)?.point).filter(Boolean).join(' / ')
-              || normalized.selling_points[0] || '';
-            return { sellingPoint: firstSp, whyAudience: tr.trait };
-          }).filter((e) => e.sellingPoint && e.whyAudience);
-          prof.audienceProfile = normalizeAudienceProfile({
-            coreAudience: normalized.target_audience.profile.slice(0, 48),
-            audienceSummary: normalized.target_audience.profile,
-            evidenceMap,
-            usageScenes: (normalized.scenes || []).map((s) => s.scene),
-            interestTopics: (normalized.topics || []).map((t) => t.topic),
-            sellingPointsHash: computeSellingPointsHash(prof.sellingPoints || normalized.selling_points),
-            engine: normalized.engine || 'copy-pack',
-          });
-          prof.updatedAt = nowIso();
-        }
-      }
-      return normalized;
-    });
-  }
-
-  function updateCopyPack(packId, patch = {}) {
-    return store.mutate((state) => {
-      const list = ensureCopyPacks(state);
-      const idx = list.findIndex((c) => c.id === packId);
-      if (idx < 0) throw new GuardError('NOT_FOUND', `未找到卖点文案包：${packId}`);
-      const existing = list[idx];
-      const merged = normalizeCopyPack({ ...existing, ...patch, id: existing.id }, existing);
-      assertNoBannedWords(merged.product_card.title, '商品卡标题');
-      for (const ca of merged.content_assets) {
-        assertNoBannedWords(`${ca.title} ${ca.cover_copy} ${ca.description}`, `内容文案(${ca.id})`);
-      }
-      list[idx] = merged;
-      return merged;
-    });
-  }
-
-  function deleteCopyPack(packId) {
-    return store.mutate((state) => {
-      const list = ensureCopyPacks(state);
-      const idx = list.findIndex((c) => c.id === packId);
-      if (idx < 0) throw new GuardError('NOT_FOUND', `未找到卖点文案包：${packId}`);
-      const [removed] = list.splice(idx, 1);
-      return { ok: true, removed, index: idx };
-    });
-  }
-
-  function restoreCopyPack(item, index = 0) {
-    return store.mutate((state) => {
-      if (!item || typeof item !== 'object') throw new GuardError('MISSING_REQUIRED_FIELD', '缺少待恢复文案包');
-      const list = ensureCopyPacks(state);
-      const existingIdx = list.findIndex((c) => c.id === item.id);
-      const normalized = normalizeCopyPack(item);
-      if (existingIdx >= 0) {
-        list[existingIdx] = normalized;
-      } else {
-        const at = Math.max(0, Math.min(Number(index) || 0, list.length));
-        list.splice(at, 0, normalized);
-      }
-      return { ok: true, item: normalized };
-    });
-  }
-
   function addComplianceRedline({ phrase = '', reason = '' } = {}) {
     const cleanPhrase = String(phrase || '').trim().slice(0, 40);
     if (!cleanPhrase) {
@@ -4180,6 +4384,9 @@ export function createService(store, options = {}) {
       baseProfileId = '',
       sourceKind = 'upload',
       sourceId = '',
+      sourceViralRefId = '',
+      viewSide = '',
+      slideIndex = undefined,
       createdAt = '',
     }) => {
       const cleanImg = String(image || '').trim();
@@ -4198,6 +4405,10 @@ export function createService(store, options = {}) {
         if (!prev.pvtZip && cleanZip) prev.pvtZip = cleanZip;
         if (!prev.image && cleanImg) prev.image = cleanImg;
         if (!prev.baseProfileId && baseProfileId) prev.baseProfileId = baseProfileId;
+        if (!prev.sourceViralRefId && sourceViralRefId) prev.sourceViralRefId = String(sourceViralRefId).trim();
+        if (!prev.viewSide && viewSide) prev.viewSide = String(viewSide).trim();
+        if (prev.slideIndex === undefined && Number.isFinite(Number(slideIndex))) prev.slideIndex = Number(slideIndex);
+        if (sourceKind === 'profile') prev.isProfileMedia = true;
         return;
       }
       const normTags = Array.isArray(override?.tags)
@@ -4214,7 +4425,13 @@ export function createService(store, options = {}) {
         tags: normTags,
         baseProfileId: String(override?.baseProfileId !== undefined ? override.baseProfileId : (baseProfileId || '')).trim(),
         sourceKind,
+        isProfileMedia: sourceKind === 'profile',
         sourceId: String(sourceId || '').trim(),
+        sourceViralRefId: String(override?.sourceViralRefId || sourceViralRefId || '').trim(),
+        shootBatchId: String(override?.shootBatchId || '').trim(),
+        sceneTag: String(override?.sceneTag || '').trim(),
+        viewSide: String(override?.viewSide || viewSide || '').trim(),
+        slideIndex: Number.isFinite(Number(slideIndex)) ? Number(slideIndex) : undefined,
         createdAt: String(createdAt || override?.updatedAt || '').trim(),
       });
     };
@@ -4238,6 +4455,9 @@ export function createService(store, options = {}) {
           baseProfileId: note.baseProfileId || '',
           sourceKind: 'note',
           sourceId: note.id,
+          sourceViralRefId: note.viralRefId || '',
+          viewSide: lm.viewSide || '',
+          slideIndex: Number.isFinite(Number(lm.slideIndex)) ? Number(lm.slideIndex) : i,
           createdAt: note.updatedAt || '',
         });
       }
@@ -4252,7 +4472,39 @@ export function createService(store, options = {}) {
           baseProfileId: note.baseProfileId || '',
           sourceKind: 'note',
           sourceId: note.id,
+          sourceViralRefId: note.viralRefId || '',
+          slideIndex: i,
           createdAt: note.updatedAt || '',
+        });
+      }
+    }
+
+    // 1.5 进行中/断点任务已落盘的实况单张（completedLiveSlides）：每完成 1 张即刻在素材库可见，无需苦等整批 3~4 张全完
+    for (const tk of (state.tasks || [])) {
+      if (!tk || tk.command !== 'generate_image') continue;
+      const doneMap = tk.checkpoints && tk.checkpoints.completedLiveSlides;
+      if (!doneMap || typeof doneMap !== 'object') continue;
+      const tkPid = String(tk.contextRefs?.profileId || '').trim();
+      if (tkPid && !scopedProfileIds.has(tkPid)) continue;
+      const tkVrId = String(tk.contextRefs?.viralRefId || '').trim();
+      const tkTitle = String(tk.contextRefs?.customTitle || tk.prompt || '实况素材').replace(/^自动驾驶[^：]*：/, '').trim().slice(0, 28);
+      for (const [idxStr, sl] of Object.entries(doneMap)) {
+        if (!sl || !sl.video) continue;
+        const sIdx = Number.isFinite(Number(sl.slideIndex)) ? Number(sl.slideIndex) : Number(idxStr);
+        addItem({
+          image: sl.image || '',
+          video: sl.video || '',
+          pvtZip: sl.pvtZip || '',
+          mediaType: 'live',
+          title: `${tkTitle} #${Number.isFinite(sIdx) ? (sIdx + 1) : 1}`,
+          tags: ['实况图'],
+          baseProfileId: tkPid,
+          sourceKind: 'note',
+          sourceId: tk.taskId,
+          sourceViralRefId: tkVrId,
+          viewSide: sl.viewSide || '',
+          slideIndex: Number.isFinite(sIdx) ? sIdx : undefined,
+          createdAt: tk.updatedAt || tk.createdAt || '',
         });
       }
     }
@@ -4400,6 +4652,30 @@ export function createService(store, options = {}) {
       });
     }
 
+    // 去重合并：若某张商品主图静态图片已是用户导入的 Live 实况素材（sourceKind === 'upload' 或 mediaMeta 中登记为 live）的封面图
+    // （即使该 Live 已被组装进图文导致 Step 1 将 sourceKind 标为 'note'，仍通过 metaMap 识别为导入实况），
+    // 不再在素材库额外展示一条重复的静态“商品主图”，只保留完整 Live 素材并继承其商品主图标记。
+    const uploadLiveByCoverImage = new Map();
+    for (const item of byKey.values()) {
+      const isImportedLive = item && item.mediaType === 'live' && item.image && (
+        item.sourceKind === 'upload'
+        || Boolean(metaMap[item.id] && metaMap[item.id].mediaType === 'live')
+      );
+      if (isImportedLive && !uploadLiveByCoverImage.has(item.image)) {
+        uploadLiveByCoverImage.set(item.image, item);
+      }
+    }
+    if (uploadLiveByCoverImage.size > 0) {
+      for (const [k, item] of [...byKey.entries()]) {
+        if (!item || item.mediaType !== 'image' || item.video || !item.image) continue;
+        const ownerLive = uploadLiveByCoverImage.get(item.image);
+        if (!ownerLive || ownerLive === item) continue;
+        if (item.isProfileMedia) ownerLive.isProfileMedia = true;
+        if (!ownerLive.baseProfileId && item.baseProfileId) ownerLive.baseProfileId = item.baseProfileId;
+        byKey.delete(k);
+      }
+    }
+
     // Compute asset-level RSI metrics from graphicNotes & raceMetrics (Live-First RSI feedback)
     const metricByNoteId = new Map();
     for (const rm of (state.raceMetrics || [])) {
@@ -4445,8 +4721,18 @@ export function createService(store, options = {}) {
       usageByFile.set(k, cur);
     };
 
+    // 仅统计「已发布 / 待认领 / 仍在待发布队列中」的图文占用；用户点 × 移出待发布的未发布旧草稿自动释放实况素材（usedCount 归 0），便于自动驾驶重新组装
+    const activeQueueNoteIds = new Set(
+      (state.queue || [])
+        .filter((q) => q && q.noteId && q.status !== 'removed' && q.status !== 'cancelled')
+        .map((q) => String(q.noteId)),
+    );
     for (const note of (state.graphicNotes || [])) {
-      if (!note) continue;
+      if (!note || note.assetOnly) continue;
+      const isOccupied = note.publishStatus === 'published'
+        || note.publishStatus === 'pending_claim'
+        || activeQueueNoteIds.has(String(note.id || ''));
+      if (!isOccupied) continue;
       const nm = metricByNoteId.get(note.id) || null;
       const liveArr = Array.isArray(note.liveMedia) ? note.liveMedia : [];
       const seenInNote = new Set();
@@ -4471,6 +4757,7 @@ export function createService(store, options = {}) {
     return [...byKey.values()].map((item) => {
       const u = usageByFile.get(item.key) || usageByFile.get(item.video) || usageByFile.get(item.image) || null;
       const usedCount = u ? u.usedCount : 0;
+      const coverCount = u ? u.coverCount : 0;
       const totalExposure = u ? u.totalExposure : 0;
       const totalBrowse = u ? u.totalBrowse : 0;
       const totalReach = u ? u.totalReach : Math.max(totalExposure, totalBrowse);
@@ -4491,6 +4778,7 @@ export function createService(store, options = {}) {
       return {
         ...item,
         usedCount,
+        coverCount,
         totalExposure,
         totalBrowse,
         totalReach,
@@ -4511,7 +4799,7 @@ export function createService(store, options = {}) {
     });
   }
 
-  function updateMediaAssetMeta({ id = '', tags, baseProfileId, title, image, video, pvtZip, mediaType, deleted } = {}) {
+  function updateMediaAssetMeta({ id = '', tags, baseProfileId, title, image, video, pvtZip, mediaType, shootBatchId, sceneTag, viewSide, deleted } = {}) {
     const cleanId = String(id || '').trim() || ((video || image) ? `med_${String(video || image).trim().replace(/[^a-zA-Z0-9._-]/g, '_')}` : '');
     if (!cleanId) throw new GuardError('MISSING_REQUIRED_FIELD', '缺少素材 ID');
     return store.mutate((state) => {
@@ -4528,6 +4816,9 @@ export function createService(store, options = {}) {
       if (video !== undefined) next.video = String(video || '').trim();
       if (pvtZip !== undefined) next.pvtZip = String(pvtZip || '').trim();
       if (mediaType !== undefined) next.mediaType = String(mediaType || '').trim();
+      if (shootBatchId !== undefined) next.shootBatchId = String(shootBatchId || '').trim();
+      if (sceneTag !== undefined) next.sceneTag = String(sceneTag || '').trim();
+      if (viewSide !== undefined) next.viewSide = String(viewSide || '').trim();
       if (deleted !== undefined) next.deleted = Boolean(deleted);
       metaMap[cleanId] = next;
       const updatedItem = listMediaAssets(state).find((x) => x.id === cleanId) || { id: cleanId, ...next };
@@ -4651,13 +4942,536 @@ export function createService(store, options = {}) {
   }
 
   // 0-Credit Assembly #1: Assemble selected Live/Image assets -> GraphicNote in 发布台
-  function assembleNoteFromMedia({ ids = [], profileId = '', noteType = 'organic', title = '', body = '', hashtags = [] } = {}) {
+  // ── 17c. Batch-imported media -> Edit Main Video Agent Task & Template Product Card Assembly ──
+  // 确定性视频剪辑/运镜/调色/原创配乐/loudnorm 已下沉至 scripts/build-product-main-video.py，
+  // 0 鉴权商品卡落库已下沉至 scripts/assemble-product-card-cli.mjs；
+  // Agent 仅负责视觉审片（判图片视角、挑稳定区间与主体中心、验收 2fps 拼图），全程 ~8 步 2~3 分钟完成。
+
+  function classifyProductSlotRole(item, explicitRole = '') {
+    const raw = String(explicitRole || '').trim().toLowerCase();
+    if (raw === 'bare' || raw === 'bare_case' || raw === '裸壳' || raw === '裸壳图') return { rank: 5, roleLabel: '裸壳图' };
+    if (raw === 'back' || raw === '背面' || raw === '上机背面') return { rank: 0, roleLabel: '上机背面' };
+    if (raw === 'side_volume' || raw === 'volume_side' || raw === 'left_side' || raw === '音量键侧面' || raw === '左侧') return { rank: 1, roleLabel: '音量键侧面' };
+    if (raw === 'side_camera' || raw === 'camera_side' || raw === 'side_power' || raw === 'right_side' || raw === '相机键侧面' || raw === '电源键侧面' || raw === '右侧') return { rank: 2, roleLabel: '相机键侧面' };
+    if (raw === 'side' || raw === '侧面') return { rank: 1, roleLabel: '音量键侧面', genericSide: true };
+    if (raw === 'bottom' || raw === '底部' || raw === '底部孔位') return { rank: 3, roleLabel: '底部孔位' };
+    if (raw === 'front' || raw === 'front_screen' || raw === '正面' || raw === '上机正面') return { rank: 4, roleLabel: '上机正面' };
+
+    const desc = [
+      item?.title || '',
+      item?.viewSide || '',
+      Array.isArray(item?.tags) ? item.tags.join(' ') : '',
+      item?.image || '',
+    ].join(' ');
+    if (/裸壳|单壳|空壳|裸机壳|白底|bare/i.test(desc)) return { rank: 5, roleLabel: '裸壳图' };
+    if (/音量键|静音键|左侧|side_volume|volume_side/i.test(desc)) return { rank: 1, roleLabel: '音量键侧面' };
+    if (/相机键|拍照键|电源键|右侧|side_camera|camera_side|side_power/i.test(desc)) return { rank: 2, roleLabel: '相机键侧面' };
+    if (/侧面|侧边|按键|边框|side/i.test(desc)) return { rank: 1, roleLabel: '音量键侧面', genericSide: true };
+    if (/底部|底口|充电口|扬声器|孔位|bottom/i.test(desc)) return { rank: 3, roleLabel: '底部孔位' };
+    if (/正面|亮屏|锁屏|屏幕|front/i.test(desc)) return { rank: 4, roleLabel: '上机正面' };
+    if (/背面|后背|镜头|back|rear/i.test(desc)) return { rank: 0, roleLabel: '上机背面' };
+    return { rank: 4, roleLabel: '' };
+  }
+
+  function displayWidthUnits(str = '') {
+    let units = 0;
+    for (const ch of Array.from(String(str || ''))) {
+      units += /[\u0000-\u00ff]/.test(ch) ? 1 : 2;
+    }
+    return units;
+  }
+
+  function truncateDisplayUnits(str = '', maxUnits = 58) {
+    let out = '';
+    let units = 0;
+    for (const ch of Array.from(String(str || ''))) {
+      const w = /[\u0000-\u00ff]/.test(ch) ? 1 : 2;
+      if (units + w > maxUnits) break;
+      out += ch;
+      units += w;
+    }
+    return out.trim();
+  }
+
+  // 基于精准分层标签按「颜色 + 产品 + 适用机型 + 风格 + 人群/次机型 + 材质工艺 + 款式」紧凑拼装商品标题（≤60 字符单位）
+  // 示例：勃艮第红手机壳适用苹果18promax高级感17PM软边硬背透明壳
+  function buildProductTitleFromTags(tags = [], tpl = null) {
+    const cleanTags = [...new Set(
+      (Array.isArray(tags) ? tags : [])
+        .map((t) => String(t || '').replace(/^#+/, '').trim())
+        .filter((t) => t.length >= 2 && !/^(产品图|实拍图|实拍|好物分享|实况图|素材)$/.test(t)),
+    )];
+    const isModelRe = /(?:iphone|苹果)\s*\d{2}/i;
+    const isStyleRe = /(高级感|极简风|极简|小众|气质|ins风|通勤|百搭|轻奢|纯欲|复古|温柔|甜酷)/i;
+    const isAudienceRe = /(女款|女生|女士|男士|男女|情侣|学生|通勤女)/i;
+    const isShellStyleRe = /(透明壳|全包壳|磨砂壳|硅胶壳|保护套|硬壳|软壳|磁吸壳|镜面壳|素皮壳|手机壳)/;
+    const isColorRe = /(勃艮第红|勃艮第|酒红色|酒红|透黑|冰川蓝|奶油白|高级灰|曜石黑|远峰蓝|深空灰|暗夜紫|樱花粉|抹茶绿|焦糖棕|奶咖|玫瑰金|红|黑|白|粉|蓝|紫|绿|棕|灰|银|金)/;
+
+    // 1. 颜色（优先主色词，排除含「透明壳」这类款式复合词中的泛词）
+    const colorTag = cleanTags.find((t) => !isModelRe.test(t) && !isShellStyleRe.test(t) && isColorRe.test(t))
+      || (cleanTags.find((t) => !isModelRe.test(t) && isColorRe.test(t)) || '').replace(/手机壳|保护套|透明壳|软边|硬背|高透/g, '')
+      || '';
+
+    // 2. 适用主机型 + 次机型简写（如 17PM）
+    const modelTags = cleanTags.filter((t) => isModelRe.test(t));
+    const rawPrimaryModel = modelTags[0]
+      || (tpl?.specs?.[0]?.model ? String(tpl.specs[0].model) : '苹果18promax');
+    const primaryModel = rawPrimaryModel
+      .replace(/^适用/i, '')
+      .replace(/手机壳|保护套/g, '')
+      .replace(/\s+/g, '')
+      .replace(/^iphone/i, '苹果')
+      .replace(/promax/i, 'promax');
+    const primaryGen = (primaryModel.match(/\d{2}/) || [])[0] || '';
+    const specModels = Array.isArray(tpl?.specs)
+      ? tpl.specs.map((sp) => String(sp?.model || '').replace(/\s+/g, '')).filter(Boolean)
+      : [];
+    const altSpecModel = specModels.find((m) => {
+      const g = (m.match(/\d{2}/) || [])[0] || '';
+      return g && primaryGen && g !== primaryGen;
+    }) || '';
+    const altModelShort = altSpecModel
+      ? altSpecModel.replace(/^(?:iphone|苹果)/i, '').replace(/promax/i, 'PM').replace(/pro/i, 'Pro')
+      : '';
+
+    // 3. 风格
+    const styleCandidates = [
+      ...cleanTags.filter((t) => isStyleRe.test(t)),
+      ...(Array.isArray(tpl?.styles) ? tpl.styles : []),
+    ];
+    const styleTag = styleCandidates.find((t) => /高级感/.test(t))
+      || styleCandidates[0]
+      || '高级感';
+
+    // 4. 人群（优先人群标签，无则用次机型长尾如 17PM 补足搜索覆盖）
+    const audienceTag = cleanTags.find((t) => isAudienceRe.test(t)) || altModelShort || '女款';
+
+    // 5. 材质工艺 & 6. 款式
+    const usedSet = new Set([colorTag, styleTag, audienceTag, ...modelTags].filter(Boolean));
+    const remainTags = cleanTags.filter((t) => !usedSet.has(t) && !isModelRe.test(t));
+    const shellTagRaw = remainTags.find((t) => isShellStyleRe.test(t)) || '';
+    const craftTags = remainTags
+      .filter((t) => t !== shellTagRaw && !isStyleRe.test(t) && !isAudienceRe.test(t))
+      .map((t) => t.replace(/手机壳|保护套/g, '').trim())
+      .filter((t) => t.length >= 2);
+    // 若 shellTagRaw 本身是复合词（如「软边透明壳」），拆出前缀工艺「软边」+款式「透明壳」
+    let shellStyleTag = shellTagRaw;
+    if (/^(.{2,4})(透明壳|全包壳|磨砂壳|硅胶壳|保护套)$/.test(shellTagRaw)) {
+      const m = shellTagRaw.match(/^(.{2,4})(透明壳|全包壳|磨砂壳|硅胶壳|保护套)$/);
+      if (m[1] && !craftTags.includes(m[1])) craftTags.unshift(m[1]);
+      shellStyleTag = m[2];
+    } else if (shellStyleTag === '手机壳') {
+      shellStyleTag = '';
+    }
+    if (!shellStyleTag) {
+      shellStyleTag = craftTags.some((c) => /透明|高透/.test(c)) ? '透明壳' : '保护套';
+    }
+
+    // 按固定高转化顺序紧凑拼接（无多余空格，严格 ≤ 60 字符单位，整词边界绝不截断半个词）
+    const maxTitleUnits = 60;
+    const parts = [];
+    const pushSeg = (seg) => {
+      const s = String(seg || '').trim();
+      if (!s) return false;
+      const cur = parts.join('');
+      if (cur.toLowerCase().includes(s.toLowerCase())) return false;
+      if (displayWidthUnits(cur + s) > maxTitleUnits) return false;
+      parts.push(s);
+      return true;
+    };
+
+    // 预留末尾款式词空间（如「透明壳」= 6 units），确保款式词稳稳落位
+    const reserveTailUnits = displayWidthUnits(shellStyleTag);
+    const pushMidSeg = (seg) => {
+      const s = String(seg || '').trim();
+      if (!s) return false;
+      const cur = parts.join('');
+      if (cur.toLowerCase().includes(s.toLowerCase())) return false;
+      if (displayWidthUnits(cur + s) + reserveTailUnits > maxTitleUnits) return false;
+      parts.push(s);
+      return true;
+    };
+
+    if (colorTag) pushMidSeg(colorTag);
+    pushMidSeg('手机壳');
+    pushMidSeg(`适用${primaryModel}`);
+    if (styleTag) pushMidSeg(styleTag);
+    if (audienceTag) pushMidSeg(audienceTag);
+    for (const cr of craftTags.slice(0, 3)) pushMidSeg(cr);
+    pushSeg(shellStyleTag);
+
+    const built = parts.join('') || truncateDisplayUnits(`${colorTag || '极简'}手机壳适用${primaryModel}${styleTag}${shellStyleTag}`, maxTitleUnits);
+    const shortParts = [colorTag, craftTags[0] || '', shellStyleTag].filter(Boolean);
+    let shortTitle = shortParts.join('') || String(tpl?.shortTitle || '极简手机壳').replace(/(?:新品|副本)?\d+$/g, '').trim();
+    if (!/壳|套/.test(shortTitle) && shortTitle.length <= 10) shortTitle = `${shortTitle}手机壳`;
+    shortTitle = shortTitle.slice(0, 16);
+    return { title: built, shortTitle };
+  }
+
+  function assembleProductCardFromMedia({
+    ids = [],
+    imageRoles = {},
+    productTags = [],
+    mainVideo = '',
+    templateProfileId = '',
+    title = '',
+    taskId = '',
+    autoPublishAfterAssemble = true,
+  } = {}) {
+    const state = store.read();
+    const scoped = scopeStateByPlatforms(state);
+    const allMedia = listMediaAssets(state);
+    const idSet = new Set((Array.isArray(ids) ? ids : []).map((x) => String(x || '').trim()).filter(Boolean));
+    const pickedMedia = allMedia.filter((m) => m && idSet.has(m.id));
+
+    const tpl = (templateProfileId && (scoped.baseProfiles || []).find((p) => p && p.id === templateProfileId))
+      || (scoped.baseProfiles || []).find((p) => p && p.isTemplate)
+      || (scoped.baseProfiles || [])[0]
+      || null;
+
+    // 收集同批次全部图片并按「背面 → 侧面 → 底部 → 正面 → 其他 → 裸壳」严格排序
+    const imgCandidates = [];
+    const seenImg = new Set();
+    const roleMap = (imageRoles && typeof imageRoles === 'object') ? imageRoles : {};
+    for (const m of pickedMedia) {
+      const fn = String(m.image || '').trim();
+      if (!fn || seenImg.has(fn)) continue;
+      seenImg.add(fn);
+      const explicit = roleMap[fn] || roleMap[m.id] || '';
+      const cls = classifyProductSlotRole(m, explicit);
+      imgCandidates.push({ file: fn, rank: cls.rank, roleLabel: cls.roleLabel, genericSide: Boolean(cls.genericSide), origIdx: imgCandidates.length });
+    }
+    // 兼容调用方直接传入未入 mediaMeta 的文件名映射
+    for (const [fn, rVal] of Object.entries(roleMap)) {
+      const cleanFn = path.basename(String(fn || '').trim());
+      if (!cleanFn || seenImg.has(cleanFn) || !store.resolveMediaFile(cleanFn)) continue;
+      seenImg.add(cleanFn);
+      const cls = classifyProductSlotRole({ image: cleanFn }, rVal);
+      imgCandidates.push({ file: cleanFn, rank: cls.rank, roleLabel: cls.roleLabel, genericSide: Boolean(cls.genericSide), origIdx: imgCandidates.length });
+    }
+
+    // 若两张都仅泛标为 side，自动区分第 1 张「音量键侧面」与第 2 张「相机键侧面」
+    let seenVolSide = imgCandidates.some((c) => c.roleLabel === '音量键侧面' && !c.genericSide);
+    for (const c of imgCandidates) {
+      if (c.genericSide) {
+        if (!seenVolSide) {
+          c.roleLabel = '音量键侧面';
+          c.rank = 1;
+          seenVolSide = true;
+        } else {
+          c.roleLabel = '相机键侧面';
+          c.rank = 2;
+        }
+      }
+    }
+    imgCandidates.sort((a, b) => (a.rank !== b.rank ? a.rank - b.rank : a.origIdx - b.origIdx));
+    const sortedMainImages = imgCandidates.map((c) => c.file);
+    const fallbackMains = (tpl && Array.isArray(tpl.mainImages) && tpl.mainImages.length > 0)
+      ? tpl.mainImages.slice()
+      : ['001.jpg'];
+    const finalMainImages = sortedMainImages.length > 0 ? sortedMainImages : fallbackMains;
+
+    // 裸壳图作为 SKU 默认图；若无裸壳图则回退主图首图
+    const bareItem = imgCandidates.find((c) => c.rank === 5) || null;
+    const skuDefaultImg = (bareItem && bareItem.file) || finalMainImages[0] || '001.jpg';
+    const nextImageMeta = {};
+    for (const c of imgCandidates) {
+      if (c.roleLabel) {
+        nextImageMeta[c.file] = {
+          role: c.roleLabel,
+          tags: c.rank === 5 ? ['裸壳图'] : [],
+        };
+      }
+    }
+
+    const cleanVideo = mainVideo ? path.basename(String(mainVideo).trim()) : '';
+    const validVideo = cleanVideo && store.resolveVideoFile(cleanVideo) ? cleanVideo : '';
+    const n = (state.baseProfiles || []).length + 1;
+
+    // 精准分层标签：严禁把克隆模版的旧颜色（如勃艮第红）污染进新款商品（如透黑）的标签、标题与 SKU
+    const colorWordRe = /(勃艮第酒红|勃艮第红|勃艮第|酒红色|酒红|透黑|冰川蓝|奶油白|高级灰|曜石黑|远峰蓝|深空灰|暗夜紫|樱花粉|抹茶绿|焦糖棕|奶咖|玫瑰金|红|黑|白|粉|蓝|紫|绿|棕|灰|银|金)/;
+    const isModelWordRe = /(?:iphone|苹果)\s*\d{2}/i;
+    const isShellOnlyRe = /^(?:手机壳|保护套|透明壳|软边透明壳|软边透明手机壳|全包壳|磨砂壳|硅胶壳)$/;
+    const mediaSeedTags = pickedMedia
+      .flatMap((m) => (Array.isArray(m?.tags) ? m.tags : []))
+      .filter((t) => t && !/^(实拍|实况图|产品图|实拍图|好物分享|图文配图|商品视频|素材)$/.test(String(t).trim()));
+    const tplModel = String((tpl?.specs && tpl.specs[0] && tpl.specs[0].model) || '').trim();
+    const explicitProductTags = Array.isArray(productTags)
+      ? productTags.map((t) => String(t || '').replace(/^#+/, '').trim()).filter(Boolean)
+      : [];
+    const ownSeedTags = [...explicitProductTags, ...mediaSeedTags];
+    const ownColorTag = ownSeedTags.find((t) => !isModelWordRe.test(t) && !isShellOnlyRe.test(t) && colorWordRe.test(t)) || '';
+    // 若新款已有显式标签或实拍颜色标签，剥离克隆模版的颜色标签且不再把模版旧标题灌入标签引擎
+    const safeTplSellingPoints = (Array.isArray(tpl?.sellingPoints) ? tpl.sellingPoints : [])
+      .filter((t) => !((ownColorTag || explicitProductTags.length > 0) && colorWordRe.test(String(t || ''))));
+    const layeredProductTags = buildLayeredNoteHashtags({
+      tags: ownSeedTags,
+      phoneModel: tplModel || (ownColorTag ? '' : String(tpl?.title || '')),
+      sellingPoints: safeTplSellingPoints,
+      title: String(title || ((ownColorTag || explicitProductTags.length > 0) ? '' : (tpl?.title || ''))),
+      negativeKeywords: state.negativeKeywords || [],
+      minCount: 6,
+      maxCount: 8,
+    });
+    const tagDerived = buildProductTitleFromTags(layeredProductTags, tpl);
+    const nextTitle = String(title || '').trim() || tagDerived.title;
+    const nextShort = tagDerived.shortTitle;
+    // 优先使用新款实拍识别出的真实颜色词更新克隆出的 SKU 颜色名，严禁沿用老模版颜色
+    const detectedColorTag = ownColorTag
+      || layeredProductTags.find((t) => !isModelWordRe.test(t) && !isShellOnlyRe.test(t) && colorWordRe.test(t))
+      || '';
+    const detectedCraftTag = [...ownSeedTags, ...layeredProductTags]
+      .find((t) => /(软边|高透|透明|磨砂|全包|防摔|电镀|轻薄)/.test(t) && t !== detectedColorTag && !colorWordRe.test(t))
+      || '';
+    const derivedSkuColor = detectedColorTag
+      ? `${detectedColorTag}${detectedCraftTag && !detectedColorTag.includes(detectedCraftTag) ? detectedCraftTag : ''}`.slice(0, 16)
+      : '';
+    const clonedSpecs = (tpl && Array.isArray(tpl.specs) && tpl.specs.length > 0)
+      ? tpl.specs.map((sp) => ({
+        ...sp,
+        color: derivedSkuColor || sp.color,
+        skuCode: '',
+        previewImg: skuDefaultImg,
+      }))
+      : [{ color: derivedSkuColor || '默认规格', model: 'iPhone 18 Pro Max', price: Math.max(19.9, Number(tpl?.minPrice || 15)), stock: 500, previewImg: skuDefaultImg }];
+
+    const created = upsertProfile({
+      cardType: '主卡',
+      platform: tpl?.platform || '',
+      isTemplate: false,
+      publishStatus: 'unpublished',
+      code: String(379012776055131380 + n),
+      title: nextTitle,
+      shortTitle: nextShort,
+      category: tpl?.category || '3C数码配件 / 手机壳/保护套',
+      brand: tpl?.brand || '通用',
+      minPrice: Number(tpl?.minPrice || 15.0),
+      mainImages: finalMainImages,
+      detailImages: [],
+      mainVideo: validVideo,
+      mainVideoCover: validVideo ? (finalMainImages[0] || '') : '',
+      imageMeta: nextImageMeta,
+      sellingPoints: layeredProductTags,
+      attributes: Array.isArray(tpl?.attributes) ? JSON.parse(JSON.stringify(tpl.attributes)) : [],
+      styles: Array.isArray(tpl?.styles) && tpl.styles.length > 0 ? tpl.styles.slice() : ['极简风', '小众', '气质'],
+      specs: clonedSpecs,
+    });
+
+    // 把本批次导入素材和剪辑好的主图视频一并绑定到新建商品卡，并更新关联 AgentTask 为完成
+    store.mutate((st) => {
+      const metaMap = ensureMediaMeta(st);
+      for (const id of idSet) {
+        metaMap[id] = { ...(metaMap[id] || {}), baseProfileId: created.id, updatedAt: nowIso() };
+      }
+      if (validVideo) {
+        const vidId = `med_${validVideo.replace(/[^a-zA-Z0-9._-]/g, '_')}`;
+        metaMap[vidId] = {
+          ...(metaMap[vidId] || {}),
+          image: finalMainImages[0] || '',
+          video: validVideo,
+          mediaType: 'video',
+          title: `${created.shortTitle || '商品'} 主图视频`,
+          baseProfileId: created.id,
+          tags: ['主图视频', '剪辑成片'],
+          updatedAt: nowIso(),
+        };
+      }
+      if (taskId) {
+        const tk = (st.tasks || []).find((t) => t && t.taskId === taskId);
+        if (tk) {
+          tk.status = 'done';
+          tk.stepIndex = 4;
+          tk.error = '';
+          tk.resultSummary = `已剪辑主图视频并按默认模版组装商品卡「${created.shortTitle || created.title}」（${finalMainImages.length} 张主图）`;
+          tk.resultLines = [{
+            label: `${created.shortTitle || created.title}（${finalMainImages.length}张主图${validVideo ? ' + 主图视频' : ''}）`,
+            status: '已组装商品卡',
+            ok: true,
+            profileId: created.id,
+            newVideoFile: validVideo || '',
+          }];
+          tk.logs = Array.isArray(tk.logs) ? tk.logs : [];
+          tk.logs.push({ ts: nowIso(), msg: `主图视频与同批 ${finalMainImages.length} 张主图已按「背面→侧面→底部→正面→裸壳」排序并组装为新商品卡（SKU图：${bareItem ? '裸壳图' : '首图'}）` });
+          if (autoPublishAfterAssemble !== false) {
+            tk.autoPublishPending = true;
+            tk.autoPublishProfileId = created.id;
+            tk.logs.push({ ts: nowIso(), msg: `已加入自动上架队列，即将自动上架新商品卡「${created.shortTitle || created.title}」…` });
+          }
+          tk.updatedAt = nowIso();
+        }
+      }
+    });
+
+    return { ok: true, profile: created, mainVideo: validVideo, mainImages: finalMainImages, skuImage: skuDefaultImg };
+  }
+
+  function prepareProductVideoEditTask({
+    ids = [],
+    templateProfileId = '',
+    sceneTag = '',
+    assembleNoteAfterCard = false,
+    autoPublishAfterAssemble = true,
+    apiBase = 'http://127.0.0.1:18799',
+  } = {}) {
+    const state = store.read();
+    const scoped = scopeStateByPlatforms(state);
+    const allMedia = listMediaAssets(state);
+    const idSet = new Set((Array.isArray(ids) ? ids : []).map((x) => String(x || '').trim()).filter(Boolean));
+    const picked = allMedia.filter((m) => m && idSet.has(m.id));
+    const videoFiles = [];
+    const imageFiles = [];
+    for (const m of picked) {
+      if (m.video) {
+        const vp = store.resolveVideoFile(m.video);
+        if (vp) videoFiles.push({ id: m.id, filename: m.video, absPath: vp, title: m.title || m.video });
+      }
+      if (m.image) {
+        const ip = store.resolveMediaFile(m.image);
+        if (ip) imageFiles.push({ id: m.id, filename: m.image, absPath: ip, title: m.title || m.image });
+      }
+    }
+    const tpl = (templateProfileId && (scoped.baseProfiles || []).find((p) => p && p.id === templateProfileId))
+      || (scoped.baseProfiles || []).find((p) => p && p.isTemplate)
+      || (scoped.baseProfiles || [])[0]
+      || null;
+
+    const outputFilename = `prod_main_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 5)}.mp4`;
+    const outputAbsPath = path.join(store.uploadsDir, outputFilename);
+    const taskId = makeId('tsk');
+    const createdTask = store.mutate((st) => {
+      const tk = {
+        taskId,
+        command: 'edit_product_video',
+        status: 'running',
+        runnerMode: 'agent_fallback',
+        stepIndex: 0,
+        prompt: `剪辑主图视频并按模版组装商品卡（${videoFiles.length} 段视频 · ${imageFiles.length} 张图片）`,
+        contextRefs: {
+          ids: [...idSet],
+          templateProfileId: tpl?.id || '',
+          outputFilename,
+          sceneTag: String(sceneTag || '').trim(),
+        },
+        logs: [{ ts: nowIso(), msg: `已启动主图视频剪辑 Agent：${videoFiles.length} 段原始分镜视频 + ${imageFiles.length} 张同批图片，成片输出至 ${outputFilename}` }],
+        resultLines: [],
+        error: '',
+        createdAt: nowIso(),
+        updatedAt: nowIso(),
+      };
+      st.tasks.unshift(tk);
+      if (st.tasks.length > 80) st.tasks.length = 80;
+      return tk;
+    });
+
+    const pluginRoot = path.resolve(path.dirname(new URL(import.meta.url).pathname), '..');
+    const buildVideoScript = path.join(pluginRoot, 'scripts', 'build-product-main-video.py');
+    const assembleCardCli = path.join(pluginRoot, 'scripts', 'assemble-product-card-cli.mjs');
+    const workDir = `/tmp/${taskId}_edit`;
+    const videoArgs = videoFiles.map((v) => `"${v.absPath}"`).join(' ');
+    const rolePlaceholder = Object.fromEntries(imageFiles.map((im) => [im.filename, 'back|side_volume|side_camera|bottom|front|bare_case']));
+    const productShortLabel = String(tpl?.shortTitle || tpl?.title || '新品手机壳').replace(/"/g, '').slice(0, 24);
+    const taskLogFlags = `--task-id "${taskId}" --store-file "${store.dataFile}"`;
+    const viralSamples = (scoped.viralRefs || [])
+      .filter((v) => v && (v.title || v.body))
+      .slice(0, 2)
+      .map((v, idx) => `  ${idx + 1}. 标题：${String(v.title || '').slice(0, 28)} ｜ 正文参考：${String(v.body || '').replace(/\s+/g, ' ').slice(0, 90)}`);
+
+    const agentPrompt = [
+      '你是电商主图视频剪辑与小红书爆款文案助手。所有 ffmpeg、Ken Burns 运镜、固定调色、bt709 编码、48kHz 原创轻电子配乐与两遍 -14 LUFS 响度标准化已全部固化在确定性脚本中。',
+      '**严格纪律**：全程自主执行不询问；**严禁自己手写或重写任何 ffmpeg / PIL / numpy 音频或视频脚本**，**严禁使用 `curl` 请求本地 HTTP 接口**；只用 4 步快速完成（约 1~2 分钟）。',
+      '',
+      '## 任务上下文',
+      `- 任务 ID：\`${taskId}\``,
+      `- 克隆来源商品：${tpl ? `「${tpl.shortTitle || tpl.title}」（ID: \`${tpl.id}\`，仅作为克隆模版，导入素材最终自动绑定到新建商品卡）` : '无（自动新建主卡）'}`,
+      sceneTag ? `- 拍摄场景：${sceneTag}` : '',
+      `- 原始分镜视频（共 ${videoFiles.length} 段，只读）：`,
+      ...videoFiles.map((v, i) => `  ${i + 1}. \`${v.absPath}\`（${v.filename}）`),
+      `- 同批图片（共 ${imageFiles.length} 张，只读）：`,
+      ...imageFiles.map((im, i) => `  ${i + 1}. \`${im.absPath}\`（文件名键：\`${im.filename}\`）`),
+      `- 成片唯一目标路径：\`${outputAbsPath}\``,
+      `- 临时工作目录：\`${workDir}\``,
+      ...(viralSamples.length > 0 ? ['- 爆款案例文案风格参考（只学活人情绪与节奏，严禁抄袭）：', ...viralSamples] : []),
+      '',
+      '## 4 步极速执行流程（按顺序做完即结束）',
+      '',
+      '### 第 1 步：并行读取图片，判别每张视角',
+      `用读图工具一次性查看上面 ${imageFiles.length} 张图片，为每个文件名准确判定 1 个视角标签：\`back\`（上机背面/镜头面）/ \`side_volume\`（音量键侧面）/ \`side_camera\`（相机键与电源键侧面）/ \`bottom\`（底部孔位）/ \`front\`（上机正面亮屏）/ \`bare_case\`（裸壳空壳）。同时观察这款壳的真实颜色、材质纹理与视觉卖点，用于第 4 步写小红书爆款文案。`,
+      '',
+      '### 第 2 步：运行 probe 抽接触表，目测挑稳定区间并写 `plan.json`',
+      '执行一次命令生成所有视频的 2fps / 5fps 接触表与元数据：',
+      '```bash',
+      `python3 "${buildVideoScript}" probe --videos ${videoArgs} --work-dir "${workDir}" ${taskLogFlags}`,
+      '```',
+      '查看返回的 `sheet2fps` 与 `sheet5fps` 拼图，按电商主图叙事顺序（开场最完整背面整机 → 结构/材质卖点 → 侧面按键 → 底部/细节特写 → 尾镜回到最完整主图拉远淡出；总镜头数 5~6 个，每镜 1 小节 64 帧 = 2.133s，可首尾复用同一段但相反运镜），为每镜挑出稳定无晃动/无甩手区间 `[start, end]`（掐头 0.05~0.15s，在甩动/翻转前 0.15s 收尾）与主体中心 `(cx, cy)`（如 `0.50, 0.48`），将剪辑方案写入 `' + `${workDir}/plan.json` + '`：',
+      '```json',
+      '{',
+      `  "title": "${productShortLabel} 主图视频",`,
+      '  "width": 1080, "height": 1440, "fps": 30, "barFrames": 64,',
+      '  "shots": [',
+      '    {"video": "<视频绝对路径>", "start": 0.12, "end": 2.30, "cx": 0.50, "cy": 0.48, "zoomStart": 1.00, "zoomEnd": 1.08}',
+      '  ]',
+      '}',
+      '```',
+      '（相邻镜头 `zoomStart` / `zoomEnd` 在 `1.00 ↔ 1.08` 之间推拉交替，尾镜拉远 `1.08 → 1.00`。）',
+      '',
+      '### 第 3 步：运行 render 一键出片并看 `verify_2fps.jpg` 验收',
+      '```bash',
+      `python3 "${buildVideoScript}" render --plan "${workDir}/plan.json" --output "${outputAbsPath}" --work-dir "${workDir}" ${taskLogFlags}`,
+      '```',
+      '查看脚本输出的 JSON（确认 `ok: true`、`lufs` 在 `-14.0 ± 0.6`、`truePeakDbfs <= -0.8`、`fileSizeMB` 合理）并读一眼 `' + `${workDir}/verify_2fps.jpg` + '` 确认首帧干净明亮无废帧、尾帧自然淡黑。若某镜头有明显废帧，仅修改 `plan.json` 对应 `start/end` 重跑一次 `render` 即可，禁止改脚本。',
+      '',
+      '### 第 4 步：生成商品分层标签 + 2 套小红书活人文案 + 调用 0 鉴权本地 CLI 落库',
+      '基于你在第 1 步看到的商品真实颜色、材质、镜头框/按键结构与风格，填好以下 3 组字段：',
+      '1. `productTags`（6~8 个精准分层商品标签：第1层适用机型如 `苹果18ProMax` + 第2层**实拍图真实色系**如 `透黑`/`勃艮第红`/`酒红色`（严禁照抄克隆模版的旧颜色） + 第3层材质结构如 `软边硬背`/`全包防摔`/`高透` + 第4层风格如 `高级感`/`简约干净`，**系统将自动基于这些标签生成商品标题与 SKU 颜色**）；',
+      '2. `noteDrafts`（2 篇不同封面切角的实况图文：第 1 篇以「上机背面」为封面→聚焦上机配色/显白/贴合质感；第 2 篇以「裸壳图」为封面→聚焦裸壳材质/透度/镜头框做工，严禁封面与正文货不对板；默认 5 张配图且侧面仅保留相机键侧面）与 `videoDraft`（主图视频笔记），全部**严格遵守与自动驾驶完全一致的统一文案规范**（标题善用买点词/数字/反常识/轻互动，正文结尾可带半句低门槛提问拉评论，`videoDraft` 严禁写“往后翻/后面几张”等图文翻页词）：',
+      buildUnifiedXhsCopyPromptGuide({ isVideoNote: false }),
+      '将第 1 步判定的真实 `imageRoles`、`productTags` 与 `noteDrafts` / `videoDraft` 填入下面命令并执行（直接落库，无需 HTTP 鉴权）：',
+      '```bash',
+      `node "${assembleCardCli}" --json '${JSON.stringify({
+        taskId,
+        mainVideo: outputFilename,
+        templateProfileId: tpl?.id || '',
+        assembleNoteAfterCard: Boolean(assembleNoteAfterCard),
+        assembleVideoNoteAfterCard: true,
+        autoPublishAfterAssemble: autoPublishAfterAssemble !== false,
+        ids: [...idSet],
+        imageRoles: rolePlaceholder,
+        productTags: ['<机型标签>', '<颜色标签>', '<材质结构标签>', '<风格标签>'],
+        noteDrafts: [
+          { title: '<上机背面封面·实况图文标题>', body: '<口语化极简正文25-65字>', hashtags: ['<精准标签1>', '<精准标签2>'] },
+          { title: '<裸壳图封面·实况图文标题>', body: '<另一切角极简正文25-65字>', hashtags: ['<精准标签1>', '<精准标签2>'] },
+        ],
+        videoDraft: { title: '<主图视频笔记活人标题>', body: '<主图视频笔记极简正文25-65字>', hashtags: ['<精准标签1>', '<精准标签2>'] },
+      })}' && rm -rf "${workDir}"`,
+      '```',
+      '确认输出 `"ok":true` 后，简短汇报成片规格（时长/分辨率/LUFS/大小）、新建商品卡 ID、实况图文与视频笔记 ID 即可结束。',
+    ].filter(Boolean).join('\n');
+
+    return {
+      ok: true,
+      hasVideos: videoFiles.length > 0,
+      task: createdTask,
+      agentPrompt,
+      outputFilename,
+      videoCount: videoFiles.length,
+      imageCount: imageFiles.length,
+    };
+  }
+
+  function assembleNoteFromMedia({ ids = [], profileId = '', noteType = '', title = '', body = '', hashtags = [] } = {}) {
     const cleanIds = [...new Set((Array.isArray(ids) ? ids : []).map((x) => String(x || '').trim()).filter(Boolean))];
     if (cleanIds.length === 0) throw new GuardError('MISSING_REQUIRED_FIELD', '请至少勾选 1 个素材用于组装图文');
     const state = scopeStateByPlatforms(store.read());
     const allItems = listMediaAssets(state);
-    const picked = cleanIds.map((id) => allItems.find((x) => x.id === id)).filter(Boolean).slice(0, 9);
-    if (picked.length === 0) throw new GuardError('NOT_FOUND', '未找到勾选的素材');
+    const pickedRaw = cleanIds.map((id) => allItems.find((x) => x.id === id)).filter(Boolean).slice(0, 9);
+    if (pickedRaw.length === 0) throw new GuardError('NOT_FOUND', '未找到勾选的素材');
+
+    // 原创素材准入硬锁：严禁直接将外部对标案例原素材组装为待发图文，防侵权/搬运判重/货不对板
+    const viralPicked = pickedRaw.filter((x) => x.sourceKind === 'case' || x.sourceKind === 'viral');
+    if (viralPicked.length > 0) {
+      throw new GuardError('INVALID_MEDIA_SOURCE', '禁止直接使用外部案例原素材组装图文，请先换产品复刻生成本品原创实况');
+    }
+    const picked = pickedRaw;
 
     // 只允许绑定当前启用平台内的有效商品档案；已删除/已下架/隐藏平台的旧 profileId 一律不采用
     const activeProfiles = (state.baseProfiles || []).filter((p) => (
@@ -4671,7 +5485,15 @@ export function createService(store, options = {}) {
     }
     if (!profile) throw new GuardError('NOT_FOUND', '当前启用平台暂无可用商品档案，无法组装图文');
     const resolvedProfileId = profile.id;
-    const isCart = noteType === 'cart' && Boolean(profile && profile.douyinProductId);
+    // 货图一致硬锁：禁止把明确归属其他商品的素材混装到当前挂车商品图文
+    const foreignAsset = picked.find((x) => x.baseProfileId && activeProfiles.some((p) => p.id === x.baseProfileId) && x.baseProfileId !== resolvedProfileId);
+    if (foreignAsset) {
+      throw new GuardError('PROFILE_MISMATCH', '所选素材归属其他商品，禁止与当前挂车商品混装，请选用本品原创素材');
+    }
+    // 关联商品已上架（具备小红书或抖店商品 ID）时，未显式指定 organic 则默认设为挂车 cart，打通成交闭环
+    const mountProductId = String(profile.xhsProductId || profile.douyinProductId || '').trim();
+    const explicitNoteType = String(noteType || '').trim().toLowerCase();
+    const isCart = explicitNoteType === 'organic' ? false : Boolean(mountProductId);
 
     const images = [];
     const liveMedia = [];
@@ -4696,27 +5518,40 @@ export function createService(store, options = {}) {
       }
     }
 
-    const baseShort = String(profile?.shortTitle || profile?.title || '好物实拍').replace(/[^\u4e00-\u9fa5a-zA-Z0-9]/g, '').slice(0, 10);
-    const finalTitle = String(title || `${baseShort}实拍太绝了，闭眼冲`).trim().slice(0, 20);
-    const finalBody = String(body || (isCart
-      ? `实拍上手真的超出预期！${profile?.sellingPoints?.slice(0, 3).join('、') || '质感细节拉满'}，日常用顺手又耐看，同款已挂小黄车可直接入手。`
-      : `随手拍的实况原图，${profile?.sellingPoints?.slice(0, 3).join('、') || '上手质感真的太好了'}，越看越喜欢，姐妹们觉得怎么样？`)).trim();
-    const rawTags = Array.isArray(hashtags) && hashtags.length > 0
-      ? hashtags
-      : [...new Set([
-        ...picked.flatMap((x) => x.tags || []).filter((t) => t && !/实况图|图文配图|商品视频|素材/.test(t)),
-        ...(profile?.sellingPoints || []).slice(0, 3),
-        '好物分享',
-        '实拍图',
-      ])].slice(0, 10);
+    const cleanShort = String(profile?.shortTitle || profile?.title || '极简手机壳')
+      .replace(/(?:新品|副本)?\d+$/g, '')
+      .replace(/[^\u4e00-\u9fa5a-zA-Z0-9]/g, '')
+      .slice(0, 12) || '极简手机壳';
+    const spList = Array.isArray(profile?.sellingPoints) ? profile.sellingPoints.filter(Boolean).slice(0, 3) : [];
+    const finalTitle = Array.from(String(title || `原相机直出！这款${cleanShort}把质感拿捏住了`).trim()).slice(0, 20).join('');
+    const finalBody = String(body || (
+      `换完新壳忍不住多拍了几张实况✨\n\n`
+      + `原相机直出完全不挑光线，${spList.join('、') || '边框贴合利落、上手轻薄不发滑'}，镜头和侧边按键孔位都很利落，日常拿在手里越看越耐看～\n\n`
+      + (isCart ? '同款已经挂在下面啦，姐妹们按自己机型选就行👇' : '你们平时更喜欢这种干净耐看的壳，还是带图案的呀？')
+    )).trim();
+    const cleanedExplicitTags = Array.isArray(hashtags)
+      ? hashtags.map((t) => String(t || '').replace(/^#+/, '').trim()).filter((t) => t && !/^(产品图|实拍图|实拍|好物分享|实况图|图文配图|商品视频|素材)$/.test(t))
+      : [];
+    const rawTags = cleanedExplicitTags.length >= 3
+      ? cleanedExplicitTags.slice(0, 8)
+      : buildLayeredNoteHashtags({
+        tags: cleanedExplicitTags,
+        phoneModel: String((profile?.specs && profile.specs[0] && profile.specs[0].model) || profile?.title || ''),
+        sellingPoints: Array.isArray(profile?.sellingPoints) ? profile.sellingPoints : [],
+        title: finalTitle,
+        body: finalBody,
+        minCount: 6,
+        maxCount: 8,
+      });
 
     const noteId = makeId('note');
     const hasLive = liveMedia.some((m) => m && m.isLive && m.video);
     const noteRecord = normalizeGraphicNote({
       id: noteId,
+      platform: String(profile?.platform || '').trim(),
       baseProfileId: resolvedProfileId,
       noteType: isCart ? 'cart' : 'organic',
-      mountProductId: isCart ? String(profile?.douyinProductId || '') : '',
+      douyinProductId: isCart ? String(profile?.douyinProductId || '') : '',
       title: finalTitle,
       body: finalBody,
       hashtags: rawTags,
@@ -4748,6 +5583,110 @@ export function createService(store, options = {}) {
     });
 
     return { ok: true, note: noteRecord, assetCount: picked.length, hasLivePhoto: hasLive };
+  }
+
+  // 将剪辑好的商品主图视频自动组装为 1 条待发布视频笔记（进入待发布队列，支持入相册直传 MP4 与扫码发）
+  function assembleVideoNoteFromMainVideo({
+    profileId = '',
+    mainVideo = '',
+    coverImage = '',
+    noteType = '',
+    title = '',
+    body = '',
+    hashtags = [],
+  } = {}) {
+    const cleanVid = path.basename(String(mainVideo || '').trim());
+    if (!cleanVid || !store.resolveVideoFile(cleanVid)) {
+      throw new GuardError('NOT_FOUND', '未找到可用的主图视频文件，无法组装视频笔记');
+    }
+    const state = scopeStateByPlatforms(store.read());
+    const activeProfiles = (state.baseProfiles || []).filter((p) => (
+      p && p.id && p.publishStatus !== 'delisted' && p.deleted !== true
+    ));
+    const profile = (profileId && activeProfiles.find((p) => p.id === profileId)) || activeProfiles[0] || null;
+    if (!profile) throw new GuardError('NOT_FOUND', '当前启用平台暂无可用商品档案，无法组装视频笔记');
+
+    let finalCover = coverImage && store.resolveMediaFile(coverImage) ? path.basename(coverImage) : '';
+    if (!finalCover && profile.mainImages && profile.mainImages[0] && store.resolveMediaFile(profile.mainImages[0])) {
+      finalCover = profile.mainImages[0];
+    }
+    if (!finalCover) {
+      finalCover = ensureCoverForVideo(cleanVid) || '';
+    }
+
+    const mountProductId = String(profile.xhsProductId || profile.douyinProductId || '').trim();
+    const explicitNoteType = String(noteType || '').trim().toLowerCase();
+    const isCart = explicitNoteType === 'organic' ? false : Boolean(mountProductId);
+    const cleanShort = String(profile.shortTitle || profile.title || '极简手机壳')
+      .replace(/(?:新品|副本)?\d+$/g, '')
+      .replace(/[^\u4e00-\u9fa5a-zA-Z0-9]/g, '')
+      .slice(0, 12) || '极简手机壳';
+    const spList = Array.isArray(profile.sellingPoints) ? profile.sellingPoints.filter(Boolean).slice(0, 3) : [];
+    const finalTitle = Array.from(String(title || `360°实拍！${cleanShort}细节真的经得起细看`).trim()).slice(0, 20).join('');
+    const finalBody = String(body || (
+      `直接上动态视频给你们看真实光泽和细节🎬\n\n`
+      + `从背面镜头到侧边按键、底部开孔全角度转了一圈，${spList.join('、') || '手感贴合顺滑不顶膜'}，日常拿在手里高级感拉满✨\n\n`
+      + (isCart ? '同款已放下方，按自己手机型号拍就行👇' : '这质感真的越看越上头，姐妹们打几分？')
+    )).trim();
+    const cleanedTags = Array.isArray(hashtags)
+      ? hashtags.map((t) => String(t || '').replace(/^#+/, '').trim()).filter((t) => t && !/^(产品图|实拍图|实拍|好物分享|实况图|图文配图|商品视频|素材)$/.test(t))
+      : [];
+    const finalTags = cleanedTags.length >= 3
+      ? cleanedTags.slice(0, 8)
+      : buildLayeredNoteHashtags({
+        tags: cleanedTags,
+        phoneModel: String((profile?.specs && profile.specs[0] && profile.specs[0].model) || profile?.title || ''),
+        sellingPoints: Array.isArray(profile?.sellingPoints) ? profile.sellingPoints : [],
+        title: finalTitle,
+        body: finalBody,
+        minCount: 6,
+        maxCount: 8,
+      });
+
+    const noteId = makeId('note');
+    const noteRecord = normalizeGraphicNote({
+      id: noteId,
+      platform: String(profile.platform || '').trim(),
+      baseProfileId: profile.id,
+      noteType: isCart ? 'cart' : 'organic',
+      douyinProductId: isCart ? String(profile.douyinProductId || '') : '',
+      paradigm: '主图视频笔记',
+      title: finalTitle,
+      body: finalBody,
+      hashtags: finalTags,
+      images: finalCover ? [finalCover] : [],
+      liveMedia: [{
+        image: finalCover,
+        video: cleanVid,
+        pvtZip: '',
+        isLive: false,
+      }],
+      hasLivePhoto: false,
+      publishStatus: 'draft',
+      updatedAt: nowIso(),
+    });
+
+    store.mutate((st) => {
+      const notes = ensureGraphicNotes(st);
+      notes.unshift(noteRecord);
+      st.queue = st.queue || [];
+      if (!st.queue.some((q) => q && q.contentType === 'note' && q.noteId === noteId)) {
+        st.queue.unshift(normalizeQueueItem({
+          id: makeId('q'),
+          contentType: 'note',
+          noteId,
+          baseProfileId: profile.id,
+          platform: String(profile.platform || '').trim(),
+          title: noteRecord.title,
+          image: finalCover,
+          hasLivePhoto: false,
+          publishStatus: 'ready',
+          createdAt: nowIso(),
+        }));
+      }
+    });
+
+    return { ok: true, note: noteRecord, videoFile: cleanVid };
   }
 
   // 0-Credit Assembly #2: Stitch selected Live/video assets -> seamless 3:4 HD MP4 (optional set as product mainVideo)
@@ -4955,7 +5894,6 @@ export function createService(store, options = {}) {
       baseProfiles: scoped.baseProfiles.map((p) => (p ? { ...p, platform: profilePlatform(p) } : p)),
       graphicNotes: ensureGraphicNotes(scoped),
       shortVideos: ensureShortVideos(scoped),
-      copyPacks: ensureCopyPacks(scoped),
       sceneLibrary: listSceneLibrary(),
       mediaAssets: listMediaAssets(scoped),
       viralRefs: buildViralRefs(scoped, { sortBy: 'hasOrder' }).items,
@@ -4982,6 +5920,7 @@ export function createService(store, options = {}) {
       profileSceneStats: raceInfo.profileSceneStats,
       actionSummary: raceInfo.actionSummary,
       complianceRedlines: raceInfo.complianceRedlines,
+      promptFactors: normalizePromptFactors(state.promptFactors || []),
       negativeKeywords: state.negativeKeywords || [],
       tasks: (() => {
         const visibleTasks = visibleTasksForState(state, scoped);
@@ -4996,6 +5935,7 @@ export function createService(store, options = {}) {
       modelConfig: normalizeModelConfig(state.modelConfig),
       uiConfig: normalizeUiConfig(state.uiConfig),
       autopilot: normalizeAutopilotState(state.autopilot),
+      photosSharedWatch: normalizePhotosWatchConfig(state.photosSharedWatch),
       funnel: computeFunnel(scoped),
       // 分渠道漏斗：只算已装平台，前端 #eaFunnelRow 直接切渠道（口径与行程漏斗一致）
       funnels: listEnabledPlatforms(state).reduce((acc, p) => {
@@ -5080,6 +6020,7 @@ export function createService(store, options = {}) {
     callMcpTool,
     // Workbench CRUD & task state machine
     upsertProfile,
+    setProfileTemplate,
     updateProfileImageMeta,
     batchSaveVisionIndex,
     updateProfileAudience,
@@ -5092,6 +6033,9 @@ export function createService(store, options = {}) {
     deleteMediaAssets,
     exportMediaAssets,
     assembleNoteFromMedia,
+    assembleVideoNoteFromMainVideo,
+    assembleProductCardFromMedia,
+    prepareProductVideoEditTask,
     stitchVideoFromMedia,
     applyMediaToProduct,
     getAutopilotState,
@@ -5114,10 +6058,6 @@ export function createService(store, options = {}) {
     replaceShortVideoCover,
     deleteShortVideo,
     restoreShortVideo,
-    saveCopyPack,
-    updateCopyPack,
-    deleteCopyPack,
-    restoreCopyPack,
     autoFillProfileAttributes,
     createViralRef,
     deconstructViralRef,
@@ -5136,6 +6076,11 @@ export function createService(store, options = {}) {
     updateQuota,
     addComplianceRedline,
     deleteComplianceRedline,
+    recordPromptFactorSignal,
+    recordNoteImplicitFeedback,
+    addPromptFactor,
+    lockPromptFactor,
+    deletePromptFactor,
     dispatchTask,
     resumeTask,
     attachTaskSession,

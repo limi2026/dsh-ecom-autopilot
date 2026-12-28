@@ -203,3 +203,34 @@ test('订单导向 70/20/10：computeOrderQuota 与 buildDailyPlan 按已验证/
   assert.equal(idList.filter((id) => id.startsWith('var_')).length, 2, '同商品/相对赢家变体占 20%（2/10）');
   assert.equal(idList.filter((id) => id.startsWith('exp_')).length, 1, '新组合探索占 10%（1/10）');
 });
+
+test('computeFunnel: 隔离历史未关联与孤儿商品旧账，不污染当前有效商品漏斗诊断', () => {
+  const state = {
+    autopilot: { dailyNoteTarget: 2, lastMetricsSyncAt: iso(NOW - 3600000) },
+    baseProfiles: [
+      { id: 'p_cur', platform: 'xhs', publishStatus: 'published', title: '勃艮第红软边手机壳' },
+      { id: 'p_delisted', platform: 'xhs', publishStatus: 'delisted', title: '已下架旧商品' },
+    ],
+    graphicNotes: Array.from({ length: 8 }, (_, i) => ({
+      id: `cur_n${i}`, baseProfileId: 'p_cur', publishStatus: 'published', publishedAt: iso(NOW - 3 * DAY),
+    })),
+    raceMetrics: [
+      // 当前有效商品的 2 条真实笔记：观看 600、点击 18、出单 1
+      { id: 'r_cur_1', noteId: 'cur_n0', baseProfileId: 'p_cur', contentType: 'note', platform: 'xhs', status: '观察中', exposure: 0, browse: 600, clicks: 18, orders: 1, createdAt: iso(NOW - 3 * DAY) },
+      { id: 'r_cur_2', noteId: 'cur_n1', baseProfileId: 'p_cur', contentType: 'note', platform: 'xhs', status: '观察中', exposure: 0, browse: 600, clicks: 18, orders: 1, createdAt: iso(NOW - 3 * DAY) },
+      // 10 条历史老号未关联低观看旧账（若混入会把中位数拉到 20，误判 exposure 堵点）
+      ...Array.from({ length: 10 }, (_, i) => ({
+        id: `r_old_${i}`, contentType: 'note', platform: 'xhs', status: '观察中', exposure: 0, browse: 20, clicks: 0, orders: 0, createdAt: iso(NOW - 10 * DAY),
+      })),
+      // 1 条已下架旧商品记录
+      { id: 'r_delisted', baseProfileId: 'p_delisted', contentType: 'note', platform: 'xhs', status: '观察中', exposure: 0, browse: 15, clicks: 0, orders: 0, createdAt: iso(NOW - 5 * DAY) },
+    ],
+  };
+
+  const fn = computeFunnel(state, undefined, NOW);
+  assert.equal(fn.matureCount, 2, '只统计归属当前有效商品的 2 条成熟笔记');
+  assert.equal(fn.unlinkedRaceCount, 11, '10 条未关联历史旧帖 + 1 条已下架商品记录被隔离');
+  assert.equal(fn.reachPerNote, 600, '篇均观看不受历史旧账拉低');
+  assert.equal(fn.totalReach, 1200);
+  assert.equal(fn.bottleneck, '', '当前商品漏斗健康，不被过时老帖误报曝光堵点');
+});

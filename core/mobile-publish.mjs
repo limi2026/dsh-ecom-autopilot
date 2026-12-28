@@ -9,20 +9,33 @@ import os from 'node:os';
 import path from 'node:path';
 import { renderQrSvg } from './qr-svg.mjs';
 import { buildDailyPlan } from './funnel.mjs';
-import { scopeStateByPlatforms } from './platforms/visibility.mjs';
+import { enabledPlatformIds, scopeStateByPlatforms } from './platforms/visibility.mjs';
 
-function pickDailyPackNotes(rawSt) {
+const DEFAULT_DAILY_PACK_LIMIT = 9;
+
+function isLiveOrVideoNote(n) {
+  if (!n) return false;
+  return Boolean(
+    n.hasLivePhoto
+    || n.paradigm === '主图视频笔记'
+    || (Array.isArray(n.liveMedia) && n.liveMedia.some((m) => m && m.video))
+  );
+}
+
+function pickDailyPackNotes(rawSt, { limit = DEFAULT_DAILY_PACK_LIMIT } = {}) {
   if (!rawSt) return [];
   const st = scopeStateByPlatforms(rawSt);
   const notes = Array.isArray(st.graphicNotes) ? st.graphicNotes : [];
   const pendingQ = Array.isArray(st.queue)
-    ? st.queue.filter((q) => q && q.publishStatus !== 'published' && q.publishStatus !== 'pending_claim' && (q.contentType === 'note' || Boolean(q.noteId)))
+    ? st.queue.filter((q) => q && q.checked !== false && q.publishStatus !== 'published' && q.publishStatus !== 'pending_claim' && (q.contentType === 'note' || Boolean(q.noteId)))
     : [];
   const allPending = pendingQ
     .map((q) => notes.find((n) => n && n.id === (q.noteId || q.productId)))
     .filter(Boolean);
-  const liveOnly = allPending.filter((n) => Boolean(n.hasLivePhoto));
-  return liveOnly.length > 0 ? liveOnly : allPending;
+  const liveOnly = allPending.filter(isLiveOrVideoNote);
+  const picked = liveOnly.length > 0 ? liveOnly : allPending;
+  const maxItems = Math.max(1, Math.min(50, Math.round(Number(limit) || DEFAULT_DAILY_PACK_LIMIT)));
+  return picked.slice(0, maxItems);
 }
 
 const DEFAULT_MOBILE_PORT = 18932;
@@ -145,11 +158,28 @@ export function buildXhsIosPublishRoute({ title = '', content = '', images = [] 
   };
 }
 
-export function renderMobilePublishPage(note, platform = 'xhs', { baseOrigin = '' } = {}) {
+export function resolveMobileCartInfo(note = {}, profile = null, platform = 'xhs') {
+  const isDouyin = platform === 'douyin';
+  const noteType = String(note?.noteType || '').trim().toLowerCase();
+  const productName = String(profile?.shortTitle || profile?.title || '').trim().slice(0, 28);
+  const productId = isDouyin
+    ? String(profile?.douyinProductId || note?.mountProductId || '').trim()
+    : String(profile?.xhsProductId || note?.mountProductId || profile?.douyinProductId || '').trim();
+  const isCart = noteType !== 'organic' && Boolean(productName || productId);
+  return {
+    isCart,
+    productName,
+    productId,
+    searchTerm: productName || productId,
+  };
+}
+
+export function renderMobilePublishPage(note, platform = 'xhs', { baseOrigin = '', profile = null } = {}) {
   const isDouyin = platform === 'douyin';
   const platName = isDouyin ? '抖音' : '小红书';
   const accent = isDouyin ? '#18181b' : '#ff2442';
   const copy = buildNoteMobileCopy(note);
+  const cartInfo = resolveMobileCartInfo(note, profile, platform);
   const liveCnt = Array.isArray(note.liveMedia) ? note.liveMedia.filter((m) => m && m.video).length : 0;
   const rawImages = Array.isArray(note.images) ? note.images.filter(Boolean) : [];
   const imgCnt = rawImages.length;
@@ -172,8 +202,13 @@ export function renderMobilePublishPage(note, platform = 'xhs', { baseOrigin = '
     fullCopy: copy.fullCopy,
     images: imageUrls,
     liveCnt,
+    cartSearchTerm: cartInfo.isCart ? cartInfo.searchTerm : '',
     douyinScheme: 'snssdk1128://video/select',
   }).replace(/</g, '\\u003c');
+
+  const cartBarHtml = cartInfo.isCart
+    ? `<div class="cart-bar"><div class="cart-txt"><span class="cart-tag">挂车</span><b>${escHtml(cartInfo.productName || cartInfo.productId)}</b></div><button type="button" class="cart-copy" id="copyCartBtn">复制搜品词</button></div>`
+    : '';
 
   const thumbsHtml = imageUrls.length
     ? `<div class="pics">${imageUrls.map((u, idx) => `<img src="${escHtml(u)}" alt="配图 ${idx + 1}" />`).join('')}</div>`
@@ -203,6 +238,11 @@ export function renderMobilePublishPage(note, platform = 'xhs', { baseOrigin = '
   .title{font-size:18px;font-weight:700;margin:0;line-height:1.35}
   .body{font-size:14px;color:#3f3f46;white-space:pre-wrap;word-break:break-word;margin:0}
   .tip{font-size:12px;color:#752a20;background:#fff4ed;border:1px solid #fde2d2;border-radius:10px;padding:9px 11px}
+  .cart-bar{display:flex;align-items:center;justify-content:space-between;gap:8px;background:#fef2f2;border:1px solid #fecaca;border-radius:10px;padding:8px 10px}
+  .cart-txt{display:flex;align-items:center;gap:6px;min-width:0;font-size:12.5px;color:#991b1b}
+  .cart-txt b{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  .cart-tag{flex-shrink:0;font-size:10px;font-weight:700;padding:2px 6px;border-radius:999px;background:#dc2626;color:#fff}
+  .cart-copy{flex-shrink:0;border:1px solid #fca5a5;background:#fff;color:#b91c1c;border-radius:8px;padding:5px 9px;font-size:11.5px;font-weight:600;cursor:pointer}
   .notice{font-size:13px;background:#fefce8;border:1px solid #fef08a;color:#713f12;border-radius:10px;padding:8px 11px;display:none}
   .notice.show{display:block}
   footer{position:fixed;left:0;right:0;bottom:0;background:#fff;border-top:1px solid #efdfdf;padding:10px 14px calc(12px + env(safe-area-inset-bottom));z-index:20}
@@ -223,6 +263,7 @@ export function renderMobilePublishPage(note, platform = 'xhs', { baseOrigin = '
     <span class="sub">${escHtml(mediaHint)}</span>
   </div>
   <div class="notice" id="notice"></div>
+  ${cartBarHtml}
   ${thumbsHtml}
   ${copy.title ? `<h1 class="title">${escHtml(copy.title)}</h1>` : ''}
   ${copy.bodyWithTags ? `<p class="body">${escHtml(copy.bodyWithTags)}</p>` : ''}
@@ -402,6 +443,13 @@ document.getElementById('copyBodyBtn').onclick = async () => {
   const ok = await copyText(DATA.bodyWithTags);
   showToast(ok ? '已复制正文与标签' : '请长按上方文字手动复制');
 };
+const copyCartBtn = document.getElementById('copyCartBtn');
+if (copyCartBtn) {
+  copyCartBtn.onclick = async () => {
+    const ok = await copyText(DATA.cartSearchTerm);
+    showToast(ok ? '已复制搜品词，编辑页点「添加商品」粘贴即可' : '请手动输入上方商品名搜索挂载');
+  };
+}
 async function markPublishedAndNext(){
   if (!DATA.noteId) { showToast('缺少图文记录'); return; }
   const btn = document.getElementById('doneBtn');
@@ -524,7 +572,9 @@ export async function ensureMobilePublishServer(store, { service = undefined, ru
       if (urlObj.pathname === '/daily') {
         const st = boundStore ? boundStore.read() : null;
         const pickedNotes = pickDailyPackNotes(st);
-        const html = renderMobileDailyPackPage(pickedNotes, { baseOrigin });
+        const enabledSet = enabledPlatformIds(st);
+        const enabledPlats = enabledSet ? [...enabledSet] : ['xhs', 'douyin'];
+        const html = renderMobileDailyPackPage(pickedNotes, { baseOrigin, profiles: (st && st.baseProfiles) || [], enabledPlatforms: enabledPlats });
         res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' });
         res.end(html);
         return;
@@ -547,7 +597,10 @@ export async function ensureMobilePublishServer(store, { service = undefined, ru
         res.end('<meta charset="utf-8"><p style="font-family:sans-serif;padding:24px">未找到对应图文记录</p>');
         return;
       }
-      const html = renderMobilePublishPage(note, platform, { baseOrigin });
+      const profile = (st && Array.isArray(st.baseProfiles) && note.baseProfileId)
+        ? st.baseProfiles.find((p) => p && p.id === note.baseProfileId) || null
+        : null;
+      const html = renderMobilePublishPage(note, platform, { baseOrigin, profile });
       res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' });
       res.end(html);
     } catch (err) {
@@ -601,11 +654,21 @@ export async function buildNotePublishQrPayload(store, note, deps = {}) {
   };
 }
 
-export function renderMobileDailyPackPage(notes = [], { baseOrigin = '' } = {}) {
+export function renderMobileDailyPackPage(notes = [], { baseOrigin = '', profiles = [], enabledPlatforms = null } = {}) {
   const list = Array.isArray(notes) ? notes : [];
+  const platSet = Array.isArray(enabledPlatforms) && enabledPlatforms.length > 0
+    ? new Set(enabledPlatforms.map((x) => String(x || '').toLowerCase()))
+    : new Set(['xhs', 'douyin']);
+  const showXhs = platSet.has('xhs');
+  const showDouyin = platSet.has('douyin');
+  const platGuide = [showXhs ? '发小红书' : '', showDouyin ? '发抖音' : ''].filter(Boolean).join(' / ') || '发小红书';
+  const appGuide = [showXhs ? '小红书' : '', showDouyin ? '抖音' : ''].filter(Boolean).join(' / ') || '小红书';
+  const profileById = new Map((Array.isArray(profiles) ? profiles : []).filter((p) => p && p.id).map((p) => [p.id, p]));
   const cardsHtml = list.length > 0
     ? list.map((n, idx) => {
       const copy = buildNoteMobileCopy(n);
+      const prof = n.baseProfileId ? profileById.get(n.baseProfileId) || null : null;
+      const cartInfo = resolveMobileCartInfo(n, prof, showXhs ? 'xhs' : 'douyin');
       const img0 = (Array.isArray(n.liveMedia) && n.liveMedia[0] && n.liveMedia[0].image)
         || (Array.isArray(n.images) && n.images[0])
         || '';
@@ -617,17 +680,17 @@ export function renderMobileDailyPackPage(notes = [], { baseOrigin = '' } = {}) 
         + `<div class="row">`
         + (imgUrl ? `<img class="thumb" src="${escHtml(imgUrl)}" alt="" />` : `<div class="thumb"></div>`)
         + `<div class="info">`
-        + `<div class="top"><span class="idx">#${String(idx + 1).padStart(2, '0')}</span>${n.hasLivePhoto ? '<span class="badge live">LIVE</span>' : ''}${album ? `<span class="badge album">相簿 ${escHtml(album)}</span>` : ''}</div>`
+        + `<div class="top"><span class="idx">#${String(idx + 1).padStart(2, '0')}</span>${n.hasLivePhoto ? '<span class="badge live">LIVE</span>' : ''}${cartInfo.isCart ? `<span class="badge cart">挂车 · ${escHtml((cartInfo.productName || cartInfo.productId).slice(0, 12))}</span>` : ''}${album ? `<span class="badge album">相簿 ${escHtml(album)}</span>` : ''}</div>`
         + `<div class="title">${escHtml(copy.title || '未命名图文')}</div>`
         + `<div class="tags">${escHtml(copy.tagsLine || copy.body.slice(0, 40))}</div>`
         + `</div></div>`
         + `<div class="acts">`
-        + `<a class="btn xhs" href="${escHtml(xhsHref)}" onclick="rememberPlat('${escHtml(n.id)}','xhs')">发小红书</a>`
-        + `<a class="btn dy" href="${escHtml(dyHref)}" onclick="rememberPlat('${escHtml(n.id)}','douyin')">发抖音</a>`
+        + (showXhs ? `<a class="btn xhs" href="${escHtml(xhsHref)}" onclick="rememberPlat('${escHtml(n.id)}','xhs')">发小红书</a>` : '')
+        + (showDouyin ? `<a class="btn dy" href="${escHtml(dyHref)}" onclick="rememberPlat('${escHtml(n.id)}','douyin')">发抖音</a>` : '')
         + `<button type="button" class="btn done" onclick="toggleDone('${escHtml(n.id)}',this)">标为已发</button>`
         + `</div></div>`;
     }).join('')
-    : `<div class="empty">今日待发布实况图文已全部清空 🎉</div>`;
+    : `<div class="empty">今日待发布笔记已全部清空 🎉</div>`;
 
   return `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1"><title>今日待发清单 · 实况图文RSI</title><style>
 *{box-sizing:border-box;margin:0;padding:0}body{font-family:-apple-system,BlinkMacSystemFont,"PingFang SC",sans-serif;background:#f5f5f7;color:#18181b;padding:16px 14px 40px}
@@ -636,7 +699,7 @@ export function renderMobileDailyPackPage(notes = [], { baseOrigin = '' } = {}) 
 .row{display:flex;gap:12px}.thumb{width:64px;height:84px;border-radius:10px;object-fit:cover;background:#e4e4e7;flex-shrink:0}
 .info{min-width:0;flex:1;display:flex;flex-direction:column;gap:5px}.top{display:flex;align-items:center;gap:6px;flex-wrap:wrap}
 .idx{font-size:12px;font-weight:700;color:#18181b}.badge{font-size:10px;padding:2px 6px;border-radius:999px;font-weight:600}
-.badge.live{background:#18181b;color:#fff}.badge.album{background:#ecfdf5;color:#047857}
+.badge.live{background:#18181b;color:#fff}.badge.cart{background:#fef2f2;color:#b91c1c;border:1px solid #fecaca}.badge.album{background:#ecfdf5;color:#047857}
 .title{font-size:14px;font-weight:600;line-height:1.35}.tags{font-size:11.5px;color:#71717a;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .acts{display:flex;gap:8px;margin-top:12px}.btn{flex:1;text-align:center;text-decoration:none;border:none;border-radius:10px;padding:10px 8px;font-size:13px;font-weight:600;cursor:pointer}
 .btn.xhs{background:#ff2442;color:#fff}.btn.dy{background:#18181b;color:#fff}.btn.done{background:#f4f4f5;color:#3f3f46;flex:.7}
@@ -644,8 +707,8 @@ export function renderMobileDailyPackPage(notes = [], { baseOrigin = '' } = {}) 
 .tips b{color:#18181b}.wx-tip{display:none;background:#fff7ed;border:1px solid #fed7aa;color:#9a3412;border-radius:12px;padding:10px 12px;margin-bottom:12px;font-size:12px;line-height:1.5}
 .empty{background:#fff;border-radius:16px;padding:42px 20px;text-align:center;color:#71717a;font-size:14px}
 </style></head><body><div class="hd"><h1>今日待发清单</h1><span>共 ${list.length} 篇</span></div>
-<div id="wxTip" class="wx-tip">当前在微信内打开，请点右上角「…」选择「在默认浏览器（Safari）中打开」，才能正常唤起小红书 / 抖音 App。</div>
-<div class="tips"><b>连发指引：</b>① 点下方「发小红书 / 发抖音」自动带图文案跳转 App；② 若含实况图，选图时进入对应「相簿」勾选即可；③ 发完切回 Safari 点「标为已发」继续下一篇。</div>
+<div id="wxTip" class="wx-tip">当前在微信内打开，请点右上角「…」选择「在默认浏览器（Safari）中打开」，才能正常唤起${escHtml(appGuide)} App。</div>
+<div class="tips"><b>连发指引：</b>① 点下方「${escHtml(platGuide)}」自动带图文案跳转 App；② 若含实况图，选图时进入对应「相簿」勾选即可；③ 发完切回 Safari 点「标为已发」继续下一篇。</div>
 ${cardsHtml}<script>
 if(/MicroMessenger/i.test(navigator.userAgent||'')){var wt=document.getElementById('wxTip');if(wt)wt.style.display='block';}
 var KEY='rsi_daily_done_v1';

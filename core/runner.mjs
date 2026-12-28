@@ -11,22 +11,24 @@ import {
   CONTENT_ANGLE_META,
   REDCROW_UNIFIED_SCRAPBOOK_STYLE,
   aiTagMediaAsset as aiTagMediaAssetWithLlm,
+  classifyProductRefViewWithLlm,
   inspectLiveCoverWithLlm,
   evaluateCaseCoverWithLlm,
   extractCaseVisualSpec,
   buildAiLivePhotoPrompt,
   buildBackgroundRefPrompt,
+  buildProductSwapFirstFramePrompt,
   buildRedCrowJimengPrompt,
   buildSceneImagePrompt,
   buildScrapbookSlidePack,
   buildVideoCoverPrompt,
   buildVideoEditPrompt,
+  composeOrderDrivenLiveNoteWithLlm,
   deconstructViralBlueprint,
   deriveAudienceFromSellingPoints,
   draftProductCard,
   generateCarrierCopyWithLlm,
   generateSceneVariantCopy,
-  generateSellingPointCopyPack,
   generateViralTopicsWithLlm,
   inferSceneLibraryTags,
   isLegacyCheapScenePrompt,
@@ -40,16 +42,19 @@ import {
   planProductScenesAndCopy,
   planShortVideo,
   polishNoteCopy as polishNoteCopyWithLlm,
+  polishProductCopy as polishProductCopyWithLlm,
   resolveDistinctSceneVisual,
   resolveSellingPoints,
 } from './drafting.mjs';
 import { findScriptFile, getPlatform, isPlatformEnabled, resolve as resolvePlatformCapability } from './platforms/registry.mjs';
 import { raceMetricPlatform, scopeStateByPlatforms } from './platforms/visibility.mjs';
 import { getAdapter } from './adapters/index.mjs';
+import { selectPromptFactorsForInjection } from './factors.mjs';
 import {
   assertDailyQuota,
   assertFloorPrice,
   assertNoSevenDayDuplicate,
+  checkSevenDayDuplicate,
   ensureQuotaDate,
   sanitizeBannedWords,
 } from './guards.mjs';
@@ -243,6 +248,14 @@ export function createTaskRunner({ store, service, selectorsStore, getDshCtx = (
     pendingVideoTimers.set(taskId, timer);
   }
 
+  // 即梦 0 积分高峰期频控（ret=1312）阶梯退避：前 5 次每 60s，6~15 次每 180s，16~60 次每 300s（覆盖 > 4 小时晚高峰）
+  function computeRateLimitRetryDelayMs(nextRetry = 1, explicitMs = 0) {
+    if (Number(explicitMs) > 0) return Number(explicitMs);
+    if (nextRetry <= 5) return 60000;
+    if (nextRetry <= 15) return 180000;
+    return 300000;
+  }
+
   function scheduleRateLimitRetry(taskId, delayMs = 60000) {
     if (!taskId || cancelledTasks.has(taskId)) return;
     clearPendingVideoTimer(taskId);
@@ -250,7 +263,7 @@ export function createTaskRunner({ store, service, selectorsStore, getDshCtx = (
       pendingVideoTimers.delete(taskId);
       if (cancelledTasks.has(taskId)) return;
       const latest = (store.read().tasks || []).find((x) => x.taskId === taskId);
-      if (!latest || latest.status !== 'running' || !latest.checkpoints?.rateLimitRetry) return;
+      if (!latest || latest.status !== 'running' || (!latest.checkpoints?.rateLimitRetry && !latest.checkpoints?.transientRetry)) return;
       executeTask(taskId).catch(() => {});
     }, Math.max(1000, Number(delayMs || 60000)));
     if (typeof timer.unref === 'function') timer.unref();
@@ -259,7 +272,9 @@ export function createTaskRunner({ store, service, selectorsStore, getDshCtx = (
 
   function isLiveVideoTask(task, stateSnapshot = null) {
     if (!task || task.command !== 'generate_image') return false;
-    // 即梦并发通道有限且积分敏感：所有 generate_image 任务统一单并发排队，杜绝并行爆发扣积分/触发 1312 频控
+    // 组装实况图文是轻量 LLM 文案任务，不占用即梦视频单并发通道
+    if (task.contextRefs && task.contextRefs.mode === 'assemble_note') return false;
+    // 即梦并发通道有限且积分敏感：所有 generate_image 媒体生成任务统一单并发排队，杜绝并行爆发扣积分/触发 1312 频控
     return true;
   }
 
@@ -324,12 +339,29 @@ export function createTaskRunner({ store, service, selectorsStore, getDshCtx = (
     });
   }
 
+  let onTaskDoneCb = null;
+  function setOnTaskDone(fn) {
+    onTaskDoneCb = typeof fn === 'function' ? fn : null;
+  }
+  function notifyTaskDone(taskId, command = '') {
+    if (!onTaskDoneCb || !taskId) return;
+    try { onTaskDoneCb({ taskId, command, status: 'done' }); } catch { /* ignore hook error */ }
+  }
+
   function updateTaskState(taskId, patch) {
+    let becameDone = null;
     store.mutate((state) => {
       const task = state.tasks.find((t) => t.taskId === taskId);
       if (!task) return;
+      const prevStatus = task.status;
       Object.assign(task, patch, { updatedAt: nowIso() });
+      if (prevStatus !== 'done' && task.status === 'done') {
+        becameDone = { taskId: task.taskId, command: task.command, status: task.status };
+      }
     });
+    if (becameDone && onTaskDoneCb) {
+      try { onTaskDoneCb(becameDone); } catch { /* ignore hook error */ }
+    }
   }
 
   function makeAuthScreenshotTarget(taskId) {
@@ -609,7 +641,7 @@ export function createTaskRunner({ store, service, selectorsStore, getDshCtx = (
       let stderrBuf = '';
       let rawNoiseBuf = '';
       let finalResult = null;
-      const timeoutMs = Number(config?.scriptTimeoutMs || (Number(config?.selectors?.waitTimeoutMs || 95000) + 25000));
+      const timeoutMs = Number(config?.scriptTimeoutMs || (String(scriptFilename || '').startsWith('xhs-product-publish') ? 180000 : (Number(config?.selectors?.waitTimeoutMs || 95000) + 25000)));
       const timer = setTimeout(() => {
         try { child.kill('SIGKILL'); } catch {}
         const fromFile = readFallbackResultFile();
@@ -1003,6 +1035,167 @@ export function createTaskRunner({ store, service, selectorsStore, getDshCtx = (
     const fp = store.resolveMediaFile(hit.image);
     if (!fp) return null;
     return { id: hit.id, name: hit.name || '手模参考', image: hit.image, filePath: fp };
+  }
+
+  // 识别待复刻案例单帧的拍摄视角（背面 / 正面装机 / 侧面边框），结果缓存到 mediaMeta 供后续 0-Token 复用
+  async function detectCaseSlideViewSide({ state = null, caseImageName = '', caseImagePath = '', caseTitle = '', explicitViewSide = '', dshCtx = null } = {}) {
+    if (['back', 'front_screen', 'side'].includes(String(explicitViewSide || '').trim())) {
+      return String(explicitViewSide).trim();
+    }
+    const fn = String(caseImageName || '').trim();
+    const mediaMeta = (state?.mediaMeta && typeof state.mediaMeta === 'object') ? state.mediaMeta : {};
+    const inferFromText = (text) => {
+      const s = String(text || '').trim();
+      if (!s) return '';
+      if (/正面屏幕|亮屏|锁屏|装机正面|正面展示|前屏|正面图|屏幕图|钢化膜正面/i.test(s)) return 'front_screen';
+      if (/侧面|边框特写|按键特写|侧边/i.test(s)) return 'side';
+      if (/背面|镜头|背板|后壳|对镜|摄像头|孔位/i.test(s)) return 'back';
+      return '';
+    };
+    if (fn) {
+      for (const [mk, mv] of Object.entries(mediaMeta)) {
+        if (!mk || !mv || typeof mv !== 'object') continue;
+        if (mk === fn || mk.endsWith(`/${fn}`) || mk.endsWith(`_${fn}`)) {
+          if (['back', 'front_screen', 'side'].includes(mv.viewSide)) return mv.viewSide;
+          const byTag = inferFromText(Array.isArray(mv.tags) ? mv.tags.join(' ') : '');
+          if (byTag) return byTag;
+        }
+      }
+    }
+    if (dshCtx && caseImagePath && fs.existsSync(caseImagePath)) {
+      const cls = await classifyProductRefViewWithLlm({ dshCtx, imagePath: caseImagePath });
+      if (cls && cls.ok && cls.viewSide) {
+        if (fn) {
+          try {
+            store.mutate((s) => {
+              const mm = { ...(s.mediaMeta || {}) };
+              const key = `uploads/${fn}`;
+              mm[key] = { ...(mm[key] || {}), viewSide: cls.viewSide };
+              s.mediaMeta = mm;
+            });
+          } catch { /* ignore cache write error */ }
+        }
+        return cls.viewSide;
+      }
+    }
+    return inferFromText(caseTitle) || 'back';
+  }
+
+  // 换产品造 Live / 复刻前：按案例视角精准匹配产品参考图
+  // - 背面案例：选背面 + 细节特写 + 侧面（过滤正面亮屏图，背面置顶为 {{IMG1}}）
+  // - 正面装机案例：选正面 + 侧面（过滤背面镜头图，正面置顶为 {{IMG1}}）
+  // - 侧面案例：保留全部视角，侧面置顶为 {{IMG1}}、背面次之
+  async function selectMatchedProductRefImages({ taskId = '', state = null, profile = null, candidateFilenames = [], targetViewSide = 'back', dshCtx = null } = {}) {
+    const viewSide = ['back', 'front_screen', 'side'].includes(String(targetViewSide || '').trim())
+      ? String(targetViewSide).trim()
+      : 'back';
+    const rawList = Array.from(new Set((Array.isArray(candidateFilenames) ? candidateFilenames : []).map((x) => String(x || '').trim()).filter(Boolean)));
+    const items = [];
+    for (let idx = 0; idx < rawList.length; idx += 1) {
+      const fn = rawList[idx];
+      const fp = store.resolveMediaFile(fn) || '';
+      if (!fp) continue;
+      items.push({ fn, path: fp, idx, viewSide: '' });
+    }
+    if (items.length === 0) return { paths: [], filenames: [], filteredCount: 0, viewSide };
+
+    const imgMeta = (profile?.imageMeta && typeof profile.imageMeta === 'object') ? profile.imageMeta : {};
+    const mediaMeta = (state?.mediaMeta && typeof state.mediaMeta === 'object') ? state.mediaMeta : {};
+    const inferFromText = (text) => {
+      const s = String(text || '').trim();
+      if (!s) return '';
+      if (/裸壳|空壳|单壳|裸机壳|bare_case|bare/i.test(s)) return 'bare_case';
+      if (/正面屏幕|亮屏|锁屏|手机屏幕|屏幕界面|正面展示|前屏|正面图|屏幕图|上机正面/i.test(s)) return 'front_screen';
+      if (/底部孔位|底部|充电口|扬声器/i.test(s)) return 'bottom';
+      if (/背面|上机背面|镜头|背板|后壳|摄像头|孔位|细节特写/i.test(s)) return 'back';
+      if (/侧面|音量键|相机键|电源键|边框|按键|侧边/i.test(s)) return 'side';
+      return '';
+    };
+
+    const discovered = {};
+    for (const it of items) {
+      const m = imgMeta[it.fn] || null;
+      const mediaTags = [];
+      for (const [mk, mv] of Object.entries(mediaMeta)) {
+        if (mk && (mk === it.fn || mk.endsWith(`/${it.fn}`) || mk.endsWith(`_${it.fn}`)) && Array.isArray(mv?.tags)) {
+          mediaTags.push(...mv.tags);
+        }
+      }
+      const hintText = [m?.role || '', ...(Array.isArray(m?.tags) ? m.tags : []), m?.visualDesc || '', m?.visualHook || '', ...mediaTags].join(' ');
+      const inferred = inferFromText(hintText);
+      // 显式标注为「裸壳图」时，强制归类为 bare_case，覆盖历史误存的 viewSide='back'
+      if (inferred === 'bare_case') {
+        it.viewSide = 'bare_case';
+        continue;
+      }
+      if (m && ['back', 'front_screen', 'side', 'bare_case', 'bottom'].includes(m.viewSide)) {
+        it.viewSide = m.viewSide;
+        continue;
+      }
+      if (inferred) {
+        it.viewSide = inferred;
+        continue;
+      }
+      if (dshCtx) {
+        const cls = await classifyProductRefViewWithLlm({ dshCtx, imagePath: it.path });
+        if (cls && cls.ok && cls.viewSide) {
+          it.viewSide = cls.viewSide;
+          discovered[it.fn] = cls.viewSide;
+        }
+      }
+    }
+
+    // 将首次视觉识别结果写回 profile.imageMeta，后续全部 0-Token 复用
+    if (Object.keys(discovered).length > 0 && profile?.id) {
+      try {
+        store.mutate((s) => {
+          const p = (s.baseProfiles || []).find((x) => x && x.id === profile.id);
+          if (!p) return;
+          const nextMeta = { ...(p.imageMeta || {}) };
+          for (const [fn, vs] of Object.entries(discovered)) {
+            nextMeta[fn] = { ...(nextMeta[fn] || {}), viewSide: vs };
+          }
+          p.imageMeta = nextMeta;
+        });
+      } catch { /* ignore cache write error */ }
+    }
+
+    // 生成装机实况图时，严禁混入「裸壳图（空壳无真机）」，避免视频模型把空壳与装机图混叠导致“一眼假”或镂空穿帮
+    const nonBareItems = items.filter((it) => it.viewSide !== 'bare_case');
+    const bareFilteredCount = items.length - nonBareItems.length;
+    const basePool = nonBareItems.length > 0 ? nonBareItems : items;
+
+    const filtered = viewSide === 'front_screen'
+      ? basePool.filter((it) => it.viewSide !== 'back' && it.viewSide !== 'bottom')
+      : (viewSide === 'back' ? basePool.filter((it) => it.viewSide !== 'front_screen' && it.viewSide !== 'bottom') : basePool);
+    const filteredCount = items.length - filtered.length;
+    const pool = filtered.length > 0 ? filtered : basePool;
+    const rank = (vs) => {
+      if (viewSide === 'front_screen') return vs === 'front_screen' ? 0 : (vs === '' ? 1 : (vs === 'side' ? 2 : 3));
+      if (viewSide === 'side') return vs === 'side' ? 0 : (vs === 'back' ? 1 : (vs === '' ? 2 : 3));
+      return vs === 'back' ? 0 : (vs === '' ? 1 : (vs === 'side' ? 2 : 3));
+    };
+    // 精选最多 3 张最匹配的装机视角图（如 上机背面 + 左右侧面），避免过多冲突角度干扰 Seedance 一致性
+    const ordered = [...pool].sort((a, b) => (rank(a.viewSide) - rank(b.viewSide)) || (a.idx - b.idx)).slice(0, 3);
+    const reordered = ordered.length > 0 && ordered[0].fn !== items[0].fn;
+    if (taskId && (filteredCount > 0 || reordered)) {
+      const viewLabel = viewSide === 'front_screen' ? '正面装机' : (viewSide === 'side' ? '侧面边框' : '背面装机');
+      const dropParts = [];
+      if (bareFilteredCount > 0) dropParts.push(`${bareFilteredCount} 张裸壳空壳图`);
+      const angleDropped = Math.max(0, filteredCount - bareFilteredCount);
+      if (angleDropped > 0) dropParts.push(`${angleDropped} 张非目标视角图`);
+      const primaryLabel = viewSide === 'front_screen' ? '正面装机图' : (viewSide === 'side' ? '侧面装机图' : '背面装机图');
+      const parts = [];
+      if (dropParts.length > 0) parts.push(`已过滤 ${dropParts.join(' + ')}`);
+      if (ordered[0]?.viewSide === viewSide) parts.push(`${primaryLabel}已置顶为主参考 {{IMG1}}`);
+      appendLog(taskId, `产品参考图按案例视角（${viewLabel}）匹配：${parts.join('，')}（精选 ${ordered.length} 张装机图）`, 0);
+    }
+    return {
+      paths: ordered.map((x) => x.path),
+      filenames: ordered.map((x) => x.fn),
+      filteredCount,
+      viewSide,
+    };
   }
 
   // 解析关联产品（若用户显式选择 sceneId / sceneImageId 则支持精准锁定或跨商品复用）的使用场景图作为背景参考
@@ -1487,63 +1680,8 @@ export function createTaskRunner({ store, service, selectorsStore, getDshCtx = (
     return '只加文案';
   }
 
-  function resolveSelectedCopy(state, refs = {}, carrierType = 'card') {
-    const packs = Array.isArray(state.copyPacks) ? state.copyPacks : [];
-    const packId = String(refs.copyPackId || '').trim();
-    if (!packId) return { copyPack: null, copyAsset: null };
-    const copyPack = packs.find((p) => p.id === packId) || null;
-    if (!copyPack) return { copyPack: null, copyAsset: null };
-    if (carrierType === 'card') return { copyPack, copyAsset: null };
-    const expectedType = carrierType === 'video' ? '视频' : '图文';
-    const assetId = String(refs.copyAssetId || '').trim();
-    const assets = Array.isArray(copyPack.content_assets) ? copyPack.content_assets : [];
-    const copyAsset = (assetId && assets.find((a) => a.id === assetId))
-      || assets.find((a) => a.type === expectedType)
-      || assets[0]
-      || null;
-    return { copyPack, copyAsset };
-  }
-
-  async function generateCopyPack({ id = '', profileId = '', product = '', sellingPoints = [] } = {}) {
-    const state = store.read();
-    const profile = profileId
-      ? (state.baseProfiles || []).find((p) => p.id === profileId) || null
-      : null;
-    const productName = String(product || profile?.shortTitle || profile?.title || '').trim();
-    let pointsList = [];
-    if (Array.isArray(sellingPoints)) {
-      pointsList = sellingPoints.map((s) => String(s || '').trim()).filter(Boolean);
-    } else if (typeof sellingPoints === 'string' && sellingPoints.trim()) {
-      pointsList = sellingPoints
-        .split(/[,，、/\n;；|]+/)
-        .map((s) => s.trim())
-        .filter(Boolean);
-    }
-    if (pointsList.length === 0 && profile && Array.isArray(profile.sellingPoints)) {
-      pointsList = profile.sellingPoints.map((s) => String(s || '').trim()).filter(Boolean);
-    }
-    if (!productName) {
-      throw new Error('请输入产品名称或选择商品档案');
-    }
-    if (pointsList.length === 0) {
-      throw new Error('请至少输入 1 个产品卖点');
-    }
-
-    const generated = await generateSellingPointCopyPack({
-      dshCtx: getDshCtx(),
-      profile,
-      product: productName,
-      sellingPoints: pointsList,
-      negativeKeywords: state.negativeKeywords || [],
-    });
-    const saved = service.saveCopyPack({
-      ...generated,
-      ...(id ? { id } : {}),
-      baseProfileId: profile?.id || generated.baseProfileId || '',
-      product: productName,
-      selling_points: pointsList,
-    });
-    return saved;
+  function resolveSelectedCopy() {
+    return { copyPack: null, copyAsset: null };
   }
 
   async function ensureProfileAudience(taskId, profile, negWords) {
@@ -1606,9 +1744,32 @@ export function createTaskRunner({ store, service, selectorsStore, getDshCtx = (
         : ((Array.isArray(prevCfg.selectedBaseImages) && prevCfg.selectedBaseImages.length > 0)
           ? prevCfg.selectedBaseImages
           : (Array.isArray(profile?.mainImages) ? profile.mainImages : []));
-      const prodRefPaths = liveEditMode === 'product_only'
-        ? Array.from(new Set(inheritedBaseImgs.map((fn) => store.resolveMediaFile(fn) || '').filter(Boolean))).slice(0, 6)
-        : [];
+      const repSlideFromRefs = Array.isArray(refs.replicateSlides) ? (refs.replicateSlides[slotIndex] || null) : null;
+      const srcImgName = String(repSlideFromRefs?.image || slotLive?.image || imgList[slotIndex] || '').trim();
+      const srcVidName = String(repSlideFromRefs?.video || slotLive?.video || '').trim();
+      const srcImgPath = srcImgName ? (store.resolveMediaFile(srcImgName) || '') : '';
+      const srcVidPath = srcVidName ? (store.resolveVideoFile(srcVidName) || '') : '';
+      const slotCaseViewSide = liveEditMode === 'product_only'
+        ? await detectCaseSlideViewSide({
+          state,
+          caseImageName: srcImgName,
+          caseImagePath: srcImgPath,
+          caseTitle: note.title || '',
+          explicitViewSide: refs.caseViewSide || repSlideFromRefs?.viewSide || '',
+          dshCtx: getDshCtx(),
+        })
+        : 'back';
+      const prodRefPick = liveEditMode === 'product_only'
+        ? await selectMatchedProductRefImages({
+          taskId: task.taskId,
+          state,
+          profile,
+          candidateFilenames: inheritedBaseImgs,
+          targetViewSide: slotCaseViewSide,
+          dshCtx: getDshCtx(),
+        })
+        : { paths: [] };
+      const prodRefPaths = prodRefPick.paths;
       const prodRefPath = prodRefPaths[0] || '';
       const sceneRefForLive = liveEditMode === 'bg_only'
         ? resolveProductSceneRef(state, profile, { ...refs, sceneImageId: effectiveSceneImageId })
@@ -1618,11 +1779,6 @@ export function createTaskRunner({ store, service, selectorsStore, getDshCtx = (
         : null;
       const bgRefPath = liveEditMode === 'bg_only' ? (sceneRefForLive?.filePath || '') : '';
       const handRefPath = liveEditMode === 'hand_only' ? (handRefForLive?.filePath || '') : '';
-      const repSlideFromRefs = Array.isArray(refs.replicateSlides) ? (refs.replicateSlides[slotIndex] || null) : null;
-      const srcImgName = String(repSlideFromRefs?.image || slotLive?.image || imgList[slotIndex] || '').trim();
-      const srcVidName = String(repSlideFromRefs?.video || slotLive?.video || '').trim();
-      const srcImgPath = srcImgName ? (store.resolveMediaFile(srcImgName) || '') : '';
-      const srcVidPath = srcVidName ? (store.resolveVideoFile(srcVidName) || '') : '';
       const isMagSafeLive = /magsafe|磁吸/i.test(`${profile?.title || ''} ${(profile?.sellingPoints || []).join(' ')}`);
       const slideOverlayText = String(
         (Array.isArray(refs.customSlideCopies) && refs.customSlideCopies[slotIndex])
@@ -1656,6 +1812,7 @@ export function createTaskRunner({ store, service, selectorsStore, getDshCtx = (
         sourceVideoPath: srcVidPath,
         productRefImagePath: prodRefPath,
         productRefImagePaths: prodRefPaths,
+        caseViewSide: slotCaseViewSide,
         handRefImagePath: handRefPath,
         backgroundRefImagePath: bgRefPath,
         liveReplicateEditMode: liveEditMode,
@@ -1678,6 +1835,7 @@ export function createTaskRunner({ store, service, selectorsStore, getDshCtx = (
         slideIndexForCheckpoint: slotIndex,
       });
       if (liveRes && liveRes.queued && liveRes.historyId) {
+        const freshCk = ((store.read().tasks || []).find((x) => x.taskId === task.taskId)?.checkpoints) || existingCheckpoints;
         const prevPollCnt = Number(pendingCk?.pollCount || 0);
         const nextPollCnt = prevPollCnt + 1;
         const queuedAt = Number(pendingCk?.queuedAt || Date.now());
@@ -1685,7 +1843,7 @@ export function createTaskRunner({ store, service, selectorsStore, getDshCtx = (
         updateTaskState(task.taskId, {
           status: 'running',
           checkpoints: {
-            ...existingCheckpoints,
+            ...freshCk,
             pendingLiveVideo: {
               historyId: liveRes.historyId,
               slideIndex: slotIndex,
@@ -1711,13 +1869,27 @@ export function createTaskRunner({ store, service, selectorsStore, getDshCtx = (
       clearPendingVideoTimer(task.taskId);
       if (!liveRes || !liveRes.ok) {
         const failReason = (liveRes && liveRes.reason) || '即梦 AI 实况图编辑失败';
+        const isJimengCancelled = Boolean(
+          (liveRes && liveRes.code === 'VIDEO_GEN_CANCELLED')
+          || /fail_code=7000000|生成已取消|即梦生成已取消/.test(failReason),
+        );
+        if (isJimengCancelled) {
+          updateTaskState(task.taskId, {
+            status: 'failed',
+            error: '即梦已取消生成',
+            checkpoints: { ...existingCheckpoints, waitingInLiveQueue: null, pendingLiveVideo: null, rateLimitRetry: null },
+            elapsedMs: Date.now() - started,
+          });
+          appendLog(task.taskId, `检测到即梦端已取消生成，任务已同步标为已取消：${failReason}`, 2);
+          return;
+        }
         const isRateLimited = Boolean((liveRes && liveRes.code === 'VIDEO_RATE_LIMITED') || /ret=1312\b/.test(failReason));
         if (isRateLimited) {
           const prevRetryCnt = Number(existingCheckpoints.rateLimitRetry?.retryCount || 0);
-          const maxRetries = Number(refs.maxRateLimitRetries || 20);
+          const maxRetries = Number(refs.maxRateLimitRetries || 60);
           if (prevRetryCnt < maxRetries) {
             const nextRetry = prevRetryCnt + 1;
-            const retryDelayMs = Number(refs.rateLimitRetryDelayMs || 60000);
+            const retryDelayMs = computeRateLimitRetryDelayMs(nextRetry, refs.rateLimitRetryDelayMs);
             updateTaskState(task.taskId, {
               status: 'running',
               error: '',
@@ -2137,6 +2309,45 @@ export function createTaskRunner({ store, service, selectorsStore, getDshCtx = (
       );
     }
 
+    // 0-Token 7 天查重前置：在调用即梦生图/造 Live 之前完成校验与自动避重，避免耗尽生图时间后才被查重拦截
+    const explicitCustomTitle = String(refs.customTitle || '').trim();
+    const preferCaseTitle = !explicitCustomTitle
+      && Boolean(isLiveCaseReplicate || refs.preserveCaseCopy)
+      && Boolean(sourceNote?.title || viralRef?.title);
+    let resolvedNoteTitle = explicitCustomTitle
+      || (preferCaseTitle ? String(sourceNote?.title || viralRef?.title || '').trim() : String(plan?.title || '').trim());
+    if (resolvedNoteTitle) {
+      const preDup = checkSevenDayDuplicate({
+        title: resolvedNoteTitle,
+        contentType: 'note',
+        state,
+        excludeNoteId: refs.sourceNoteId || '',
+      });
+      if (preDup.duplicate) {
+        if (explicitCustomTitle) {
+          throw new Error(`7 天查重拦截：${preDup.reason}`);
+        }
+        const shortProd = String(profile?.shortTitle || profile?.title || '好物').replace(/[^\u4e00-\u9fa5a-zA-Z0-9]/g, '').slice(0, 8) || '好物';
+        const fallbackCandidates = [
+          String(plan?.title || '').trim(),
+          `${shortProd}实况上机质感绝了`,
+          `${shortProd}自然光实拍太高级`,
+          `${shortProd}日常上手越看越喜欢`,
+        ].filter(Boolean);
+        let freshTitle = '';
+        for (const cand of fallbackCandidates) {
+          const check = checkSevenDayDuplicate({ title: cand, contentType: 'note', state, excludeNoteId: refs.sourceNoteId || '' });
+          if (!check.duplicate) { freshTitle = cand; break; }
+        }
+        if (!freshTitle) {
+          const mmdd = new Date().toISOString().slice(5, 10).replace('-', '');
+          freshTitle = `${String(plan?.title || resolvedNoteTitle).slice(0, 14)}·${mmdd}`;
+        }
+        appendLog(task.taskId, `0-Token 查重前置避重：原标题「${resolvedNoteTitle}」近 7 天已用，自动切换为「${freshTitle}」`, 1);
+        resolvedNoteTitle = freshTitle;
+      }
+    }
+
     let finalImages = [];
     let lastModeTag = '复用套图 (0积分)';
     const failedNoteSlots = [];
@@ -2186,6 +2397,23 @@ export function createTaskRunner({ store, service, selectorsStore, getDshCtx = (
       const pendingCk = existingCheckpoints.pendingLiveVideo || null;
       const doneSlidesMap = { ...(existingCheckpoints.completedLiveSlides || {}) };
       const failedSlidesMap = { ...(existingCheckpoints.failedLiveSlides || {}) };
+      const prevCancelEntry = Object.entries(failedSlidesMap).find(([, msg]) => /fail_code=7000000|生成已取消|即梦生成已取消/.test(String(msg || '')));
+      if (prevCancelEntry) {
+        clearPendingVideoTimer(task.taskId);
+        updateTaskState(task.taskId, {
+          status: 'failed',
+          error: '即梦已取消生成',
+          checkpoints: {
+            ...existingCheckpoints,
+            waitingInLiveQueue: null,
+            pendingLiveVideo: null,
+            rateLimitRetry: null,
+          },
+          elapsedMs: Date.now() - started,
+        });
+        appendLog(task.taskId, `检测到该任务第 ${Number(prevCancelEntry[0]) + 1} 张已在即梦端取消生成，已同步中止任务并释放队列`, 2);
+        return;
+      }
       const isResumePoll = Boolean(pendingCk && pendingCk.historyId);
       const editActionLabel = liveEditMode === 'product_only' ? '换产品' : (liveEditMode === 'bg_only' ? '换背景' : (liveEditMode === 'hand_only' ? '换手模' : '加文案'));
       if (!isResumePoll) {
@@ -2198,6 +2426,7 @@ export function createTaskRunner({ store, service, selectorsStore, getDshCtx = (
         );
       }
       const repCoverStyle = String(refs.coverStyle || 'xhs_note').trim() || 'xhs_note';
+      const candidateProdImgs = pickedSources.length > 0 ? pickedSources : (profile.mainImages || []);
       for (let li = 0; li < caseSlides.length; li += 1) {
         if (cancelledTasks.has(task.taskId)) return;
         const cs = caseSlides[li];
@@ -2205,6 +2434,8 @@ export function createTaskRunner({ store, service, selectorsStore, getDshCtx = (
         const caseImgPath = caseImgName ? (store.resolveMediaFile(caseImgName) || '') : '';
         const caseVidPath = cs.video ? (store.resolveVideoFile(cs.video) || '') : '';
         if (!isSlideChecked(cs, li)) {
+          // 自动驾驶仅复刻爆款封面时（onlyGeneratedSlides=true），严禁将未复刻的外部案例原内页混入产物，防搬运与货不对板
+          if (refs.onlyGeneratedSlides) continue;
           if (caseImgName) {
             finalImages.push(caseImgName);
             liveMediaPrebuilt.push({
@@ -2236,10 +2467,29 @@ export function createTaskRunner({ store, service, selectorsStore, getDshCtx = (
           }
           continue;
         }
-        const tsTag = `${Date.now().toString(36)}_${li + 1}`;
-        const prodRefPaths = liveEditMode === 'product_only'
-          ? Array.from(new Set((pickedSources.length > 0 ? pickedSources : (profile.mainImages || []).slice(0, 1)).map((fn) => store.resolveMediaFile(fn) || '').filter(Boolean))).slice(0, 6)
-          : [];
+        const taskSuffix = String(task.taskId || '').replace(/[^a-zA-Z0-9]/g, '').slice(-5) || Math.random().toString(36).slice(2, 6);
+        const tsTag = `${Date.now().toString(36)}_${taskSuffix}_${li + 1}`;
+        const slideCaseViewSide = liveEditMode === 'product_only'
+          ? await detectCaseSlideViewSide({
+            state: store.read(),
+            caseImageName: caseImgName,
+            caseImagePath: caseImgPath,
+            caseTitle: viralRef?.title || sourceNote?.title || '',
+            explicitViewSide: cs.viewSide || refs.caseViewSide || '',
+            dshCtx: getDshCtx(),
+          })
+          : 'back';
+        const slideProdRefPick = liveEditMode === 'product_only'
+          ? await selectMatchedProductRefImages({
+            taskId: task.taskId,
+            state: store.read(),
+            profile: (store.read().baseProfiles || []).find((x) => x && x.id === profile?.id) || profile,
+            candidateFilenames: candidateProdImgs,
+            targetViewSide: slideCaseViewSide,
+            dshCtx: getDshCtx(),
+          })
+          : { paths: [] };
+        const prodRefPaths = slideProdRefPick.paths;
         const prodRefPath = prodRefPaths[0] || '';
         const bgRefPath = liveEditMode === 'bg_only' ? (sceneRefForLive?.filePath || '') : '';
         const handRefPath = liveEditMode === 'hand_only' ? (handRefForLive?.filePath || '') : '';
@@ -2277,10 +2527,13 @@ export function createTaskRunner({ store, service, selectorsStore, getDshCtx = (
           const imgBgPath = liveEditMode === 'product_only' ? prodRefPath : (liveEditMode === 'hand_only' ? handRefPath : bgRefPath);
           const extraProdRefPaths = liveEditMode === 'product_only' ? prodRefPaths.slice(1) : [];
           const prodImgTokens = Array.from({ length: Math.max(1, prodRefPaths.length) }, (_, idx) => `{{IMG${idx + 2}}}`).join('、');
+          const imgAngleLock = slideCaseViewSide === 'front_screen'
+            ? '必须彻底替换为参考图所示手机壳的正面包边颜色、边框厚度、高出屏幕保护边与按键细节，严格保留{{IMG1}}中的手机正面屏幕壁纸与界面不变，严禁把背面镜头框画到正面屏幕上'
+            : '必须彻底抹除并重构{{IMG1}}中旧手机壳的整个镜头框、镜头盖板与背板，严禁保留原图旧壳的镜头框形状，严禁把任何正面手机屏幕界面重绘到手机壳背面上';
           const repPrompt = liveEditMode === 'product_only'
             ? (prodRefPaths.length > 1
-              ? `在{{IMG1}}原有画面基础上做原位只换产品替换（其余一切像素保持不变）：严格锁定{{IMG1}}原有的拍摄机位、视角、景别、焦距、光圈浅景深、自然光线、构图角度与全部背景环境完全不变（严禁照搬${prodImgTokens}的背景或手部）；综合参考${prodImgTokens}共同展示的同一款手机壳/产品多角度实拍外观（严格对齐正面、背面、侧面、镜头框开孔、按键、材质纹理与真实色泽，${isMagSafeLive ? '含 MagSafe 磁吸环' : '无磁吸环背板，严禁凭空新增磁吸环'}，严禁凭空臆造未展示角度的多余装饰或结构），按{{IMG1}}原产品的透视角度、比例与自然光影无缝原位替换；若{{IMG1}}有人物手部，严格保持原手型、肤色、握持姿势以及手上的全部饰品（手链/戒指/手表）与美甲款式完全不变（严禁换手、改美甲或增删饰品），严禁重绘手机屏幕内容或添加任何文字水印。`
-              : `在{{IMG1}}原有画面基础上做原位只换产品替换（其余一切像素保持不变）：严格锁定{{IMG1}}原有的拍摄机位、视角、景别、焦距、光圈浅景深、自然光线、构图角度与全部背景环境完全不变（严禁照搬{{IMG2}}的背景或手部）；仅提取{{IMG2}}中的手机壳/产品主体（${isMagSafeLive ? '含 MagSafe 磁吸环' : '无磁吸环背板，严禁凭空新增磁吸环'}），按{{IMG1}}原产品的透视角度、比例与自然光影无缝原位替换；若{{IMG1}}有人物手部，严格保持原手型、肤色、握持姿势以及手上的全部饰品（手链/戒指/手表）与美甲款式完全不变（严禁换手、改美甲或增删饰品），严禁重绘手机屏幕内容或添加任何文字水印。`)
+              ? `在{{IMG1}}原有画面基础上做原位只换产品替换（其余一切像素保持不变）：${imgAngleLock}；严格锁定{{IMG1}}原有的拍摄机位、视角、景别、焦距、光圈浅景深、自然光线、构图角度与全部背景环境完全不变（严禁照搬${prodImgTokens}的背景或手部）；综合参考${prodImgTokens}共同展示的同一款手机壳实拍外观（严格 1:1 对齐对应视角的开孔/包边轮廓、按键、材质纹理与真实色泽，${isMagSafeLive ? '含 MagSafe 磁吸环' : '无磁吸环背板，严禁凭空新增磁吸环'}，严禁凭空臆造多余装饰或结构），按{{IMG1}}原产品的透视角度、比例与自然光影无缝原位替换；若{{IMG1}}有人物手部，严格保持原手型、肤色、握持姿势以及手上的全部饰品（手链/戒指/手表）与美甲款式完全不变（严禁换手、改美甲或增删饰品），严禁添加任何文字水印。`
+              : `在{{IMG1}}原有画面基础上做原位只换产品替换（其余一切像素保持不变）：${imgAngleLock}；严格锁定{{IMG1}}原有的拍摄机位、视角、景别、焦距、光圈浅景深、自然光线、构图角度与全部背景环境完全不变（严禁照搬{{IMG2}}的背景或手部）；仅提取{{IMG2}}中的手机壳主体外观（${isMagSafeLive ? '含 MagSafe 磁吸环' : '无磁吸环背板，严禁凭空新增磁吸环'}），按{{IMG1}}原产品的透视角度、比例与自然光影无缝原位替换；若{{IMG1}}有人物手部，严格保持原手型、肤色、握持姿势以及手上的全部饰品（手链/戒指/手表）与美甲款式完全不变（严禁换手、改美甲或增删饰品），严禁添加任何文字水印。`)
             : (liveEditMode === 'hand_only'
               ? `精准换手模（只替换图中出现的手部，其他像素完全不变）：将主参考图中出现的人物手部无缝替换为第二张参考图中的手模手型、肤色、美甲款式与手部饰品，严格贴合原图手部握持角度与手指位置（不穿帮、不多指少指）；严格锁死原图产品主体（${isMagSafeLive ? '含 MagSafe 磁吸环' : '无磁吸环背板'}）、手机屏幕内容、所有背景环境与光影透视完全不变，严禁重绘背景或产品、严禁添加文字水印。`
               : buildBackgroundRefPrompt({
@@ -2310,6 +2563,7 @@ export function createTaskRunner({ store, service, selectorsStore, getDshCtx = (
             draftForFallback: { ...plan, contentType: 'note' },
             aspectRatio: repAspect,
             imageEditMode: 'bg_only',
+            productSwapMode: liveEditMode === 'product_only',
             skipBackgroundRef: !imgBgPath,
           });
           if (cancelledTasks.has(task.taskId)) return;
@@ -2335,6 +2589,7 @@ export function createTaskRunner({ store, service, selectorsStore, getDshCtx = (
           sourceVideoPath: caseVidPath,
           productRefImagePath: prodRefPath,
           productRefImagePaths: prodRefPaths,
+          caseViewSide: slideCaseViewSide,
           handRefImagePath: handRefPath,
           backgroundRefImagePath: bgRefPath,
           liveReplicateEditMode: liveEditMode,
@@ -2358,6 +2613,7 @@ export function createTaskRunner({ store, service, selectorsStore, getDshCtx = (
         });
         if (cancelledTasks.has(task.taskId)) return;
         if (liveRes && liveRes.queued && liveRes.historyId) {
+          const freshCk = ((store.read().tasks || []).find((x) => x.taskId === task.taskId)?.checkpoints) || existingCheckpoints;
           const prevPollCnt = Number(pendingCk?.pollCount || 0);
           const nextPollCnt = prevPollCnt + 1;
           const queuedAt = Number(pendingCk?.queuedAt || Date.now());
@@ -2365,7 +2621,7 @@ export function createTaskRunner({ store, service, selectorsStore, getDshCtx = (
           updateTaskState(task.taskId, {
             status: 'running',
             checkpoints: {
-              ...existingCheckpoints,
+              ...freshCk,
               completedLiveSlides: doneSlidesMap,
               failedLiveSlides: failedSlidesMap,
               pendingLiveVideo: {
@@ -2393,13 +2649,34 @@ export function createTaskRunner({ store, service, selectorsStore, getDshCtx = (
         if (!liveRes || !liveRes.ok) {
           clearPendingVideoTimer(task.taskId);
           const failReason = (liveRes && liveRes.reason) || '即梦 AI 实况图编辑失败';
+          const isJimengCancelled = Boolean(
+            (liveRes && liveRes.code === 'VIDEO_GEN_CANCELLED')
+            || /fail_code=7000000|生成已取消|即梦生成已取消/.test(failReason),
+          );
+          if (isJimengCancelled) {
+            updateTaskState(task.taskId, {
+              status: 'failed',
+              error: '即梦已取消生成',
+              checkpoints: {
+                ...existingCheckpoints,
+                waitingInLiveQueue: null,
+                completedLiveSlides: doneSlidesMap,
+                failedLiveSlides: failedSlidesMap,
+                pendingLiveVideo: null,
+                rateLimitRetry: null,
+              },
+              elapsedMs: Date.now() - started,
+            });
+            appendLog(task.taskId, `第 ${li + 1} 张在即梦端已取消生成，已中止整批任务并释放队列：${failReason}`, 2);
+            return;
+          }
           const isRateLimited = Boolean((liveRes && liveRes.code === 'VIDEO_RATE_LIMITED') || /ret=1312\b/.test(failReason));
           if (isRateLimited) {
             const prevRetryCnt = Number(existingCheckpoints.rateLimitRetry?.retryCount || 0);
-            const maxRetries = Number(refs.maxRateLimitRetries || 20);
+            const maxRetries = Number(refs.maxRateLimitRetries || 60);
             if (prevRetryCnt < maxRetries) {
               const nextRetry = prevRetryCnt + 1;
-              const retryDelayMs = Number(refs.rateLimitRetryDelayMs || 60000);
+              const retryDelayMs = computeRateLimitRetryDelayMs(nextRetry, refs.rateLimitRetryDelayMs);
               updateTaskState(task.taskId, {
                 status: 'running',
                 error: '',
@@ -2461,7 +2738,7 @@ export function createTaskRunner({ store, service, selectorsStore, getDshCtx = (
         }
         const outImg = (fs.existsSync(covPath) ? covName : (caseImgName || prodImgName));
         if (outImg) finalImages.push(outImg);
-        const slideObj = { image: outImg, video: vidName, pvtZip: zipName, isLive: true };
+        const slideObj = { image: outImg, video: vidName, pvtZip: zipName, isLive: true, viewSide: slideCaseViewSide, slideIndex: li };
         liveMediaPrebuilt.push(slideObj);
         doneSlidesMap[String(li)] = slideObj;
         // 每完成 1 张立即持久化断点，避免后续失败或重启丢失已生成视频
@@ -3047,7 +3324,8 @@ export function createTaskRunner({ store, service, selectorsStore, getDshCtx = (
           generatedLiveMedia.push({ image: imgName, video: '', pvtZip: '', isLive: false });
           continue;
         }
-        const tsTag = `${Date.now().toString(36)}_${li + 1}`;
+        const taskSuffix = String(task.taskId || '').replace(/[^a-zA-Z0-9]/g, '').slice(-5) || Math.random().toString(36).slice(2, 6);
+        const tsTag = `${Date.now().toString(36)}_${taskSuffix}_${li + 1}`;
         const vidName = `live_note_${tsTag}.mov`;
         const zipName = `live_note_${tsTag}.pvt.zip`;
         const liveRes = livePhotoMode === 'ai'
@@ -3086,26 +3364,42 @@ export function createTaskRunner({ store, service, selectorsStore, getDshCtx = (
       }
     }
 
-    appendLog(task.taskId, `图文素材与文案就绪（${finalImages.length} 张），执行 0-Token 硬锁校验并入队今日发车`, 3);
+    const isAssetOnlyLiveGen = Boolean(refs.assetOnly || (refs.onlyGeneratedSlides && finalImages.length < 3));
+    appendLog(
+      task.taskId,
+      isAssetOnlyLiveGen
+        ? `本品实况素材已就绪（${finalImages.length} 条），落库素材池等待 Copy-First 自动组装实况图文`
+        : `图文素材与文案就绪（${finalImages.length} 张），执行 0-Token 硬锁校验并入队今日发车`,
+      3,
+    );
     const saved = service.saveGeneratedNote({
       taskId: task.taskId,
+      assetOnly: isAssetOnlyLiveGen,
       note: {
         baseProfileId: profile.id,
+        platform: String(refs.platform || profile.platform || '').trim(),
         douyinProductId: plan.noteType === 'organic' ? '' : (profile.douyinProductId || (profile.publishStatus === 'published' ? profile.code : '')),
         noteType: plan.noteType || noteType,
+        assetOnly: isAssetOnlyLiveGen,
         contentAngle: plan.contentAngle || '',
         viralRefId: viralRef?.id || refs.viralRefId || sourceNote?.viralRefId || '',
         paradigm: plan.paradigm,
         imageMode,
         aspectRatio: '3:4',
-        title: String(refs.customTitle || '').trim() || ((isLiveCaseReplicate || refs.preserveCaseCopy) && (sourceNote?.title || viralRef?.title) ? (sourceNote?.title || viralRef?.title) : plan.title),
-        body: String(refs.customBody || '').trim() || ((isLiveCaseReplicate || refs.preserveCaseCopy) && (sourceNote?.body || viralRef?.body) ? (sourceNote?.body || viralRef?.body) : plan.body),
+        title: isAssetOnlyLiveGen
+          ? `${String(profile.shortTitle || profile.title || '本品').slice(0, 14)} · 实况素材`
+          : (resolvedNoteTitle || String(refs.customTitle || '').trim() || ((isLiveCaseReplicate || refs.preserveCaseCopy) && (sourceNote?.title || viralRef?.title) ? (sourceNote?.title || viralRef?.title) : plan.title)),
+        body: isAssetOnlyLiveGen
+          ? ''
+          : (String(refs.customBody || '').trim() || ((isLiveCaseReplicate || refs.preserveCaseCopy) && (sourceNote?.body || viralRef?.body) ? (sourceNote?.body || viralRef?.body) : plan.body)),
         funnelTier: String(refs.funnelTier || selectedScene?.funnelTier || '').trim(),
-        hashtags: Array.isArray(refs.customHashtags) && refs.customHashtags.filter(Boolean).length > 0
-          ? refs.customHashtags.filter(Boolean).slice(0, 12)
-          : ((isLiveCaseReplicate || refs.preserveCaseCopy) && Array.isArray(sourceNote?.hashtags || viralRef?.hashtags) && (sourceNote?.hashtags || viralRef?.hashtags).length > 0
-            ? (sourceNote?.hashtags || viralRef?.hashtags).slice(0, 12)
-            : plan.hashtags),
+        hashtags: isAssetOnlyLiveGen
+          ? []
+          : (Array.isArray(refs.customHashtags) && refs.customHashtags.filter(Boolean).length > 0
+            ? refs.customHashtags.filter(Boolean).slice(0, 12)
+            : ((isLiveCaseReplicate || refs.preserveCaseCopy) && Array.isArray(sourceNote?.hashtags || viralRef?.hashtags) && (sourceNote?.hashtags || viralRef?.hashtags).length > 0
+              ? (sourceNote?.hashtags || viralRef?.hashtags).slice(0, 12)
+              : plan.hashtags)),
         images: finalImages,
         liveMedia: generatedLiveMedia,
         hasLivePhoto: generatedLiveMedia.some((m) => m.isLive || m.video),
@@ -3142,11 +3436,27 @@ export function createTaskRunner({ store, service, selectorsStore, getDshCtx = (
       },
     });
     updateTaskState(task.taskId, { elapsedMs: Date.now() - started });
+    notifyTaskDone(task.taskId, task.command);
     appendLog(
       task.taskId,
-      `带货图文生成完成（${lastModeTag}，耗时 ${((Date.now() - started) / 1000).toFixed(1)}s）：${saved.noteId} 已推入今日发车`,
+      isAssetOnlyLiveGen
+        ? `本品实况素材入库完成（${lastModeTag}，耗时 ${((Date.now() - started) / 1000).toFixed(1)}s），已触发自动组装实况图文`
+        : `带货图文生成完成（${lastModeTag}，耗时 ${((Date.now() - started) / 1000).toFixed(1)}s）：${saved.noteId} 已推入今日发车`,
       3,
     );
+    // 实况落库后静默补打 5 维结构化标签（不阻塞任务完成，便于后续 Copy-First 大模型精准选图）
+    const dshCtxForTag = getDshCtx();
+    const freshLiveVideos = (Array.isArray(generatedLiveMedia) ? generatedLiveMedia : [])
+      .filter((m) => m && m.video && /^live_rep_/i.test(String(m.video)))
+      .slice(0, 4);
+    if (dshCtxForTag && freshLiveVideos.length > 0 && typeof aiTagMediaAsset === 'function') {
+      Promise.resolve().then(async () => {
+        for (const lm of freshLiveVideos) {
+          const medId = `med_${String(lm.video).replace(/[^a-zA-Z0-9._-]/g, '_')}`;
+          try { await aiTagMediaAsset({ id: medId }); } catch {}
+        }
+      }).catch(() => {});
+    }
   }
 
   async function runSingleJimengVideo({
@@ -4358,10 +4668,12 @@ export function createTaskRunner({ store, service, selectorsStore, getDshCtx = (
     started,
     draftForFallback,
     aspectRatio = '1:1',
+    imageEditMode: overrideImageEditMode = '',
+    productSwapMode = false,
     allowPartialFailure = false,
   }) {
     const refs = task.contextRefs || {};
-    const imageEditMode = normalizeImageEditMode(refs.imageEditMode, 'copy_only');
+    const imageEditMode = normalizeImageEditMode(overrideImageEditMode || refs.imageEditMode, 'copy_only');
     // 生图计费策略：默认 0积分畅用；仅当配置显式关闭（授权积分）才允许扣积分
     const mcNow = (store.read().modelConfig) || {};
     const imageUnlimitedWanted = refs.imageUnlimited !== undefined
@@ -4451,6 +4763,10 @@ export function createTaskRunner({ store, service, selectorsStore, getDshCtx = (
       ? stripTextInstructionsForBgOnly(item.imagePrompt)
       : item.imagePrompt;
 
+    const imgPollTimeoutMs = Math.max(
+      Number(selectors.jimeng?.waitTimeoutMs || 95000),
+      imageUnlimitedWanted ? 900000 : 180000,
+    );
     const authShot = makeAuthScreenshotTarget(task.taskId);
     const res = await runEgoScript('jimeng-gen.mjs', {
       taskSpaceName: selectors.taskSpaceName || 'ecom-autopilot',
@@ -4460,6 +4776,7 @@ export function createTaskRunner({ store, service, selectorsStore, getDshCtx = (
       jimengResolution: refs.jimengResolution || selectors.jimeng?.defaultResolution || '1.5k',
       aspectRatio: aspectRatio || '1:1',
       imageEditMode: effectiveJimengMode,
+      productSwapMode: Boolean(productSwapMode),
       enableUnlimited: imageUnlimitedWanted,
       allowPaid: !imageUnlimitedWanted,
       minCreditsToKeep: Number(selectors.jimeng?.minCreditsToKeep ?? 0),
@@ -4469,7 +4786,8 @@ export function createTaskRunner({ store, service, selectorsStore, getDshCtx = (
       imagePrompt: effectiveJimengPrompt,
       outputPath,
       outputFilename,
-      scriptTimeoutMs: Math.max(Number(selectors.jimeng?.waitTimeoutMs || 95000), 120000) + 35000,
+      pollTimeoutMs: imgPollTimeoutMs,
+      scriptTimeoutMs: imgPollTimeoutMs + 60000,
       ...authShot,
     }, (step, msg) => appendLog(task.taskId, msg, step));
 
@@ -5056,14 +5374,25 @@ export function createTaskRunner({ store, service, selectorsStore, getDshCtx = (
       const firstSpecStock = Number((profile?.specs || [])[0]?.stock || 100);
       const mainVideoFile = String((setMedia && setMedia.mainVideo) || profile?.mainVideo || '').trim();
       const mainVideoPath = mainVideoFile ? (store.resolveVideoFile(mainVideoFile) || '') : '';
+      // SKU 默认图优先匹配主图中的「裸壳图」，无裸壳图时回退主图首图
+      const defaultSkuImgFile = (() => {
+        const metaMap = (profile?.imageMeta && typeof profile.imageMeta === 'object') ? profile.imageMeta : {};
+        for (const f of profileMains) {
+          const m = metaMap[f] || {};
+          const desc = [m.role || '', Array.isArray(m.tags) ? m.tags.join(' ') : '', String(f || '')].join(' ');
+          if (/裸壳|单壳|空壳|裸机壳|白底/i.test(desc)) return f;
+        }
+        return profileMains[0] || '';
+      })();
       const specItems = (Array.isArray(profile?.specs) ? profile.specs : []).map((sp) => {
         const col = String(sp?.color || '').trim();
-        const imgFile = String((setMedia?.specImages && col && setMedia.specImages[col]) || sp?.previewImg || '').trim();
+        const imgFile = String((setMedia?.specImages && col && setMedia.specImages[col]) || sp?.previewImg || defaultSkuImgFile || '').trim();
         return {
           color: col || '默认规格',
           model: String(sp?.model || '').trim(),
-          price: Number(sp?.price || qItem.price || 19.9),
-          stock: Number(sp?.stock || 100),
+          price: Number(sp?.price ?? qItem.price ?? 19.9),
+          stock: Number(sp?.stock ?? 100),
+          skuCode: String(sp?.skuCode || '').trim(),
           imagePath: imgFile ? (store.resolveMediaFile(imgFile) || '') : '',
         };
       });
@@ -5072,18 +5401,22 @@ export function createTaskRunner({ store, service, selectorsStore, getDshCtx = (
       appendLog(
         task.taskId,
         isXhsCardPub
-          ? `[${i + 1}/${pendingIds.length}] 正在上架商品「${qItem.title}」至小红书千帆店铺（${allMainPaths.length} 张主图${mainVideoPath ? ' + 主图视频' : ''} · 售价 ¥${qItem.price}）`
+          ? `[${i + 1}/${pendingIds.length}] 正在上架商品「${qItem.title}」至小红书千帆店铺（${allMainPaths.length} 张主图${mainVideoPath ? ' + 主图视频' : ''} · ${specItems.length || 1} 个规格 · 售价 ¥${qItem.price}）`
           : `[${i + 1}/${pendingIds.length}] 正在发布「${qItem.title}」（复制主品 ${mainCardCode}，同步替换 ${imageSlots.length} 张主图${mainVideoPath ? ' + 主图视频' : ''}）`,
         1,
       );
 
       const authShot = makeAuthScreenshotTarget(task.taskId);
       const proofShot = makeProofScreenshotTarget(task.taskId, isXhsCardPub ? 'xhs_prod_pub' : 'pub');
+      const profileStyles = Array.isArray(profile?.styles) && profile.styles.length > 0
+        ? profile.styles.map((x) => String(x || '').trim()).filter(Boolean)
+        : ['极简风', '小众', '气质'];
       const res = await runEgoScript(cardPubExec.script, {
+        scriptTimeoutMs: isXhsCardPub && profileMains.length > 0 && specItems.length > 0 ? 300000 : undefined,
         _taskId: task.taskId,
         taskSpaceName: selectors.taskSpaceName || 'ecom-autopilot',
         selectors: selectors[cardPubExec.selectors] || {},
-        ...(isXhsCardPub ? { createUrl: cardPubExec.publishUrl, mainImagePaths: allMainPaths, stock: firstSpecStock, minPrice: profile?.minPrice || qItem.price, specItems } : {}),
+        ...(isXhsCardPub ? { createUrl: cardPubExec.publishUrl, mainImagePaths: allMainPaths, stock: firstSpecStock, minPrice: profile?.minPrice ?? qItem.price, specItems, styles: profileStyles } : {}),
         mainCardCode,
         title: qItem.title,
         price: qItem.price,
@@ -5166,7 +5499,7 @@ export function createTaskRunner({ store, service, selectorsStore, getDshCtx = (
         items: [{
           queueId: qid,
           status: 'published',
-          douyinProductId: listedProdId,
+          ...(isXhsCardPub ? { xhsProductId: listedProdId } : { douyinProductId: listedProdId }),
           proofImage: res.proofImage || '',
         }],
       });
@@ -5357,6 +5690,63 @@ export function createTaskRunner({ store, service, selectorsStore, getDshCtx = (
     return (2 * inter) / (sa.size + sb.size);
   }
 
+  /**
+   * 仅保留通过当前插件发布/托管的小红书图文记录，过滤账号内历史外部笔记（避免污染已发布列表与赛马榜）。
+   * 必须在 claimPublishedXhsNotes 之后调用，确保手机端刚发的待认领笔记已完成真实 xhsNoteId 绑定。
+   */
+  function filterPluginOwnedXhsRecords(records = []) {
+    if (!Array.isArray(records) || records.length === 0) {
+      return { matchedRecords: [], skippedExternalCount: 0 };
+    }
+    const st = store.read();
+    const notes = Array.isArray(st.graphicNotes) ? st.graphicNotes : [];
+    const queueList = Array.isArray(st.queue) ? st.queue : [];
+    const raceList = Array.isArray(st.raceMetrics) ? st.raceMetrics : [];
+
+    const ownedXhsIds = new Set();
+    const ownedNoteIds = new Set();
+    const ownedTitles = [];
+
+    for (const n of notes) {
+      if (!n) continue;
+      if (n.id) ownedNoteIds.add(String(n.id).trim());
+      const xid = String(n.xhsNoteId || '').trim();
+      if (xid) ownedXhsIds.add(xid);
+      if (n.title && (n.publishStatus === 'published' || n.publishStatus === 'pending_claim')) {
+        ownedTitles.push(String(n.title));
+      }
+    }
+    for (const q of queueList) {
+      if (!q) continue;
+      if (q.noteId) ownedNoteIds.add(String(q.noteId).trim());
+      const xid = String(q.xhsNoteId || '').trim();
+      if (xid) ownedXhsIds.add(xid);
+    }
+    for (const r of raceList) {
+      if (!r || (!r.noteId && !r.baseProfileId)) continue;
+      const xid = String(r.xhsNoteId || '').trim();
+      if (xid) ownedXhsIds.add(xid);
+      if (r.noteId) ownedNoteIds.add(String(r.noteId).trim());
+    }
+
+    const matchedRecords = [];
+    let skippedExternalCount = 0;
+    for (const rec of records) {
+      if (!rec) continue;
+      const xid = String(rec.xhsNoteId || (String(rec.platform || '').toLowerCase() === 'xhs' ? rec.douyinNoteId : '') || '').trim();
+      const nid = String(rec.noteId || '').trim();
+      const matchedById = (xid && ownedXhsIds.has(xid)) || (nid && ownedNoteIds.has(nid));
+      const matchedByTitle = !matchedById && !xid && Boolean(rec.title)
+        && ownedTitles.some((t) => titleSimilarityScore(t, rec.title) >= 0.65);
+      if (matchedById || matchedByTitle) {
+        matchedRecords.push(rec);
+      } else {
+        skippedExternalCount += 1;
+      }
+    }
+    return { matchedRecords, skippedExternalCount };
+  }
+
   function claimPublishedXhsNotes(records = []) {
     if (!Array.isArray(records) || records.length === 0) return { claimedCount: 0, claimedIds: [] };
     const claimedIds = [];
@@ -5508,14 +5898,44 @@ export function createTaskRunner({ store, service, selectorsStore, getDshCtx = (
     }
     const started = Date.now();
     const selectors = selectorsStore.read();
-    // 取数按启用平台隔离：停用抖音后不再抓取/回写抖音侧在投记录
-    const state = scopeStateByPlatforms(store.read());
+    const rawState = store.read();
+    const douyinEnabled = isPlatformEnabled(rawState, 'douyin');
+    const xhsEnabled = isPlatformEnabled(rawState, 'xhs');
+    // 取数按启用平台隔离：停用抖音后不再抓取/回写抖音侧在投记录，严禁偷偷调用抖店脚本
+    const state = scopeStateByPlatforms(rawState);
     const platformHint = String(task.contextRefs?.platform || '').toLowerCase();
     const filterType = String(task.contextRefs?.contentType || 'all').toLowerCase();
 
+    if (platformHint === 'douyin' && !douyinEnabled) {
+      updateTaskState(task.taskId, {
+        status: 'failed',
+        error: '抖音平台已停用，已跳过抖音数据同步',
+        elapsedMs: Date.now() - started,
+      });
+      appendLog(task.taskId, '抖音平台已停用，已拦截抖音数据同步请求', 1);
+      return;
+    }
+
     // Xiaohongshu Creator + Ark (千帆) auto-sync & mobile-published auto-claim
-    if (platformHint === 'xhs') {
-      const xhsFetchExec = resolveExec({ platform: 'xhs', contentType: 'note', action: 'sync' });
+    if (platformHint === 'xhs' || (!platformHint && xhsEnabled && !douyinEnabled)) {
+      if (!xhsEnabled) {
+        updateTaskState(task.taskId, {
+          status: 'failed',
+          error: '小红书平台已停用，已跳过小红书数据同步',
+          elapsedMs: Date.now() - started,
+        });
+        appendLog(task.taskId, '小红书平台已停用，已拦截小红书数据同步请求', 1);
+        return;
+      }
+      const xhsFetchExec = resolvePlatformCapability({ platform: 'xhs', contentType: 'note', action: 'sync' });
+      if (!xhsFetchExec) {
+        updateTaskState(task.taskId, {
+          status: 'failed',
+          error: '小红书平台包未声明图文数据同步能力',
+          elapsedMs: Date.now() - started,
+        });
+        return;
+      }
       appendLog(task.taskId, '正在连接小红书创作者服务平台 + 千帆后台抓取笔记数据并自动认领已发布作品…', 1);
       const authShot = makeAuthScreenshotTarget(task.taskId);
       const xhsRes = await runEgoScript(xhsFetchExec.script, {
@@ -5563,20 +5983,22 @@ export function createTaskRunner({ store, service, selectorsStore, getDshCtx = (
         appendLog(task.taskId, '创作者后台确认：该账号暂未发布笔记（健康空结果，非接口故障）', 3);
       }
       const claimed = claimPublishedXhsNotes(xhsRecords);
+      const { matchedRecords, skippedExternalCount } = filterPluginOwnedXhsRecords(xhsRecords);
       const syncOut = service.syncRaceMetrics({
         taskId: task.taskId,
-        records: xhsRecords.map((r) => ({ contentType: 'note', ...r })),
+        records: matchedRecords.map((r) => ({ contentType: 'note', ...r })),
         errors: [],
       });
+      const skipHint = skippedExternalCount > 0 ? `（已忽略 ${skippedExternalCount} 篇账号历史外部笔记）` : '';
       updateTaskState(task.taskId, {
         status: 'done',
         stepIndex: 3,
         elapsedMs: Date.now() - started,
-        resultSummary: `已同步 ${xhsRecords.length} 条小红书笔记数据，自动认领 ${claimed.claimedCount} 篇手机端已发作品`,
+        resultSummary: `已同步 ${matchedRecords.length} 篇本插件小红书图文${skipHint}，自动认领 ${claimed.claimedCount} 篇手机端已发作品`,
       });
       appendLog(
         task.taskId,
-        `同步完成：拉取 ${xhsRecords.length} 条小红书数据，自动认领 ${claimed.claimedCount} 篇手机端已发笔记，更新 ${syncOut.updatedCount || 0} 条赛马记录`,
+        `同步完成：仅同步本插件发布的 ${matchedRecords.length} 篇小红书图文${skipHint}，自动认领 ${claimed.claimedCount} 篇，更新 ${syncOut.updatedCount || 0} 条赛马记录`,
         3,
       );
       return;
@@ -5597,7 +6019,7 @@ export function createTaskRunner({ store, service, selectorsStore, getDshCtx = (
     const partialFailures = [];
     let succeededCarriers = 0;
 
-    if (liveCards.length > 0 || (filterType !== 'note' && filterType !== 'video' && liveNotes.length === 0 && liveVideos.length === 0)) {
+    if (douyinEnabled && (liveCards.length > 0 || (filterType !== 'note' && filterType !== 'video' && liveNotes.length === 0 && liveVideos.length === 0))) {
       const targetProductIds = liveCards.map((r) => r.douyinProductId).filter(Boolean);
       appendLog(task.taskId, `正在通过 XHR/Fetch JSON 同步 ${liveCards.length} 条在投商品卡数据`, 1);
       const authShot = makeAuthScreenshotTarget(task.taskId);
@@ -5635,7 +6057,7 @@ export function createTaskRunner({ store, service, selectorsStore, getDshCtx = (
       }
     }
 
-    if (liveNotes.length > 0 || (filterType === 'note' && xhsLiveNotes.length === 0)) {
+    if (douyinEnabled && (liveNotes.length > 0 || (filterType === 'note' && xhsLiveNotes.length === 0))) {
       const targetNoteIds = liveNotes.map((r) => r.douyinNoteId).filter(Boolean);
       const targetTitles = liveNotes.map((r) => r.title).filter(Boolean);
       appendLog(task.taskId, `正在通过罗盘 XHR/Fetch JSON 同步 ${liveNotes.length} 条带货图文曝光/点击/出单数据`, 2);
@@ -5679,7 +6101,7 @@ export function createTaskRunner({ store, service, selectorsStore, getDshCtx = (
       }
     }
 
-    if (xhsLiveNotes.length > 0) {
+    if (xhsEnabled && (xhsLiveNotes.length > 0 || filterType === 'note' || filterType === 'all')) {
       const xhsSyncExec = resolvePlatformCapability({ platform: 'xhs', contentType: 'note', action: 'sync' });
       if (xhsSyncExec) {
         appendLog(task.taskId, `正在通过小红书创作者后台 + 千帆同步 ${xhsLiveNotes.length} 条小红书图文数据`, 2);
@@ -5727,17 +6149,21 @@ export function createTaskRunner({ store, service, selectorsStore, getDshCtx = (
             });
           } else {
             const claimed = claimPublishedXhsNotes(xhsRecords);
+            const { matchedRecords, skippedExternalCount } = filterPluginOwnedXhsRecords(xhsRecords);
             if (claimed.claimedCount > 0) {
               appendLog(task.taskId, `已自动认领 ${claimed.claimedCount} 篇手机端已发小红书笔记`, 2);
             }
+            if (skippedExternalCount > 0) {
+              appendLog(task.taskId, `已过滤 ${skippedExternalCount} 篇非本插件发布的账号历史笔记，仅同步本插件图文`, 2);
+            }
             succeededCarriers += 1;
-            for (const rec of xhsRecords) mergedRecords.push({ contentType: 'note', platform: 'xhs', ...rec });
+            for (const rec of matchedRecords) mergedRecords.push({ contentType: 'note', platform: 'xhs', ...rec });
           }
         }
       }
     }
 
-    if (liveVideos.length > 0 || filterType === 'video') {
+    if (douyinEnabled && (liveVideos.length > 0 || filterType === 'video')) {
       const targetVideoIds = liveVideos.map((r) => r.douyinVideoId).filter(Boolean);
       const targetTitles = liveVideos.map((r) => r.title).filter(Boolean);
       appendLog(task.taskId, `正在通过罗盘 XHR/Fetch JSON 同步 ${liveVideos.length} 条带货视频播放/点击/出单数据`, 2);
@@ -6050,11 +6476,34 @@ export function createTaskRunner({ store, service, selectorsStore, getDshCtx = (
       else if (task.command === 'delist_product') await runDelistProduct(task);
       else throw new Error(`未知指令：${task.command}`);
     } catch (err) {
-      updateTaskState(taskId, {
-        status: 'failed',
-        error: String(err && err.message ? err.message : err),
-      });
-      appendLog(taskId, `执行异常：${err && err.message ? err.message : err}`);
+      const errMsg = String(err && err.message ? err.message : err);
+      const curTkErr = service.getTask(taskId);
+      const curCkErr = (curTkErr && curTkErr.checkpoints) || {};
+      const prevTransRetry = Number(curCkErr.transientRetry?.retryCount || 0);
+      const isNonRetryable = cancelledTasks.has(taskId)
+        || /已手动取消|即梦已取消|积分不足|已停用|已下架|已删除|未找到/.test(errMsg);
+      if (liveTaskFlag && !isNonRetryable && prevTransRetry < 2) {
+        const nextRetry = prevTransRetry + 1;
+        const delayMs = nextRetry === 1 ? 30000 : 90000;
+        updateTaskState(taskId, {
+          status: 'running',
+          error: '',
+          checkpoints: {
+            ...curCkErr,
+            waitingInLiveQueue: null,
+            transientRetry: { retryCount: nextRetry, lastError: errMsg, nextRetryAt: Date.now() + delayMs },
+          },
+        });
+        appendLog(taskId, `检测到运行瞬时异常（${errMsg.slice(0, 80)}），已保留已完成张数断点，${Math.round(delayMs / 1000)} 秒后自动第 ${nextRetry}/2 次重启…`, 2);
+        scheduleRateLimitRetry(taskId, delayMs);
+      } else {
+        updateTaskState(taskId, {
+          status: 'failed',
+          error: errMsg,
+          checkpoints: { ...curCkErr, waitingInLiveQueue: null, transientRetry: null },
+        });
+        appendLog(taskId, `执行异常：${errMsg}`);
+      }
     } finally {
       activeRuns.delete(taskId);
       if (liveTaskFlag) {
@@ -6063,7 +6512,9 @@ export function createTaskRunner({ store, service, selectorsStore, getDshCtx = (
           latestAfter
           && latestAfter.status === 'running'
           && !latestAfter.checkpoints?.waitingInLiveQueue
-          && (latestAfter.checkpoints?.pendingLiveVideo?.historyId || latestAfter.checkpoints?.rateLimitRetry),
+          && (latestAfter.checkpoints?.pendingLiveVideo?.historyId
+            || latestAfter.checkpoints?.rateLimitRetry
+            || latestAfter.checkpoints?.transientRetry),
         );
         const pausedForAuth = Boolean(latestAfter && latestAfter.status === 'waiting_auth');
         if (!stillHolding && !pausedForAuth) {
@@ -6992,7 +7443,7 @@ export function createTaskRunner({ store, service, selectorsStore, getDshCtx = (
       'POST /ecom-autopilot/vision/save-batch',
       'Body JSON 格式：',
       '{"sceneItems":[{"id":"scl_...","name":"6~12字精准差异化短名(严禁多张同名)","spaceType":"损失痛点|新机磨损|按键磕损|发黄对比|摔机现场|咖啡馆|工位桌搭|居家卧室|居家客厅|穿衣镜|车内通勤|日常桌面","audienceTags":["3~4个具体画面关键词"],"visualDesc":"20~55字客观画面描述(写清具体受损部位/视角/主体/背景)","visualHook":"12~30字最适合做哪种封面或选题钩子"}],',
-      '"profileImages":[{"profileId":"bp_...","filename":"xxx.jpg","role":"细节特写|结构防护|上机实拍|配色展示|手持场景|对比实拍","tags":["3~4个画面关键词"],"visualDesc":"20~55字客观画面描述","visualHook":"12~30字最适合承接什么卖点或封面钩子"}]}',
+      '"profileImages":[{"profileId":"bp_...","filename":"xxx.jpg","role":"上机背面|音量键侧面|相机键侧面|底部孔位|上机正面|裸壳图","tags":["3~4个画面关键词"],"visualDesc":"20~55字客观画面描述","visualHook":"12~30字最适合承接什么卖点或封面钩子"}]}',
       '写入成功后告知用户刷新即可。',
     ].filter(Boolean).join('\n');
 
@@ -7152,7 +7603,7 @@ export function createTaskRunner({ store, service, selectorsStore, getDshCtx = (
     const stateNow = store.read();
     const existing = (stateNow.viralRefs || []).find((v) => v && v.sourceUrl && v.sourceUrl === payload.sourceUrl);
     const saved = existing
-      ? service.updateViralRef(existing.id, payload)
+      ? service.updateViralRef(existing.id, { ...payload, bringToTop: true })
       : service.createViralRef(payload);
 
     // 静默补齐结构骨架（失败不影响导入成功）
@@ -7264,6 +7715,7 @@ export function createTaskRunner({ store, service, selectorsStore, getDshCtx = (
     sourceVideoPath = '',
     productRefImagePath = '',
     productRefImagePaths = [],
+    caseViewSide = 'back',
     handRefImagePath = '',
     backgroundRefImagePath = '',
     liveReplicateEditMode = 'natural',
@@ -7288,7 +7740,8 @@ export function createTaskRunner({ store, service, selectorsStore, getDshCtx = (
     _qaRetried = false,
   } = {}) {
     const sel = selectors || selectorsStore.read();
-    const rawAiMp4 = path.join(os.tmpdir(), `eap_ai_live_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}.mp4`);
+    const taskTag = String(task?.taskId || '').replace(/[^a-zA-Z0-9]/g, '').slice(-5) || 'run';
+    const rawAiMp4 = path.join(os.tmpdir(), `eap_ai_live_${taskTag}_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}.mp4`);
     const hasSrcVid = Boolean(sourceVideoPath && fs.existsSync(sourceVideoPath));
     const resolvedModel = String(jimengVideoModel || sel.jimeng?.defaultLiveVideoModel || 'dreamina_seedance_40_vision').trim();
     const resolvedRes = String(resolution || '720p').trim().toLowerCase();
@@ -7313,6 +7766,7 @@ export function createTaskRunner({ store, service, selectorsStore, getDshCtx = (
       negativeKeywords,
       productRefCount: Math.max(1, resolvedProdPaths.length),
       caseSpec: resolvedCaseSpec,
+      caseViewSide,
     });
     let lastFailReason = '';
     let lastFailCode = '';
@@ -7347,10 +7801,17 @@ export function createTaskRunner({ store, service, selectorsStore, getDshCtx = (
         if (task && item && item.type === 'jimeng_history_id' && item.historyId) {
           const curTk = (store.read().tasks || []).find((x) => x.taskId === task.taskId);
           const curCk = (curTk && curTk.checkpoints) || {};
+          const slideKey = String(Number(slideIndexForCheckpoint || 0));
+          const prevSubmits = { ...(curCk.slideSubmitCounts || {}) };
+          const prevHid = String(curCk.pendingLiveVideo?.historyId || '');
+          if (prevHid !== String(item.historyId)) {
+            prevSubmits[slideKey] = Number(prevSubmits[slideKey] || 0) + 1;
+          }
           updateTaskState(task.taskId, {
             checkpoints: {
               ...curCk,
               rateLimitRetry: null,
+              slideSubmitCounts: prevSubmits,
               pendingLiveVideo: {
                 historyId: String(item.historyId),
                 slideIndex: Number(slideIndexForCheckpoint || 0),
@@ -7373,6 +7834,20 @@ export function createTaskRunner({ store, service, selectorsStore, getDshCtx = (
         };
       }
       if (vRes && vRes.ok && fs.existsSync(rawAiMp4)) {
+        // 断点续跑校验：返回的 historyId 必须严格等于本任务记录的 resumeHistoryId，防止串存其他队列任务的成品
+        const expectedHid = String(resumeHistoryId || '').trim();
+        const actualHid = String(vRes.historyId || '').trim();
+        if (expectedHid && actualHid && actualHid !== expectedHid) {
+          try { fs.unlinkSync(rawAiMp4); } catch {}
+          if (task) appendLog(task.taskId, `检测到即梦返回的任务 ID（${actualHid}）与本任务（${expectedHid}）不一致，已丢弃防串存并继续轮询原任务`, 2);
+          return {
+            ok: false,
+            queued: true,
+            code: 'VIDEO_QUEUED',
+            historyId: expectedHid,
+            reason: `即梦返回 historyId 不一致（expected=${expectedHid} actual=${actualHid}），已丢弃并继续轮询`,
+          };
+        }
         const packed = await runLocalLivePhoto({
           baseImagePath,
           packageVideoPath: rawAiMp4,
@@ -7397,12 +7872,26 @@ export function createTaskRunner({ store, service, selectorsStore, getDshCtx = (
               modelKey: mc.tagModelKey || '',
               thinkingLevel: mc.tagThinkingLevel || 'auto',
             });
-            if (qaResult && !qaResult.skipped && !qaResult.passed && !_qaRetried) {
+            const slideKeyQa = String(Number(slideIndexForCheckpoint || 0));
+            const latestTaskForQa = task ? (store.read().tasks || []).find((x) => x.taskId === task.taskId) : null;
+            const ckForQa = (latestTaskForQa && latestTaskForQa.checkpoints) || {};
+            const persistedQaRetried = Boolean(ckForQa.qaRetriedSlides && ckForQa.qaRetriedSlides[slideKeyQa]);
+            const submitCntForSlide = Number((ckForQa.slideSubmitCounts && ckForQa.slideSubmitCounts[slideKeyQa]) || 0);
+            const canQaRetry = Boolean(qaResult && !qaResult.skipped && !qaResult.passed && !_qaRetried && !persistedQaRetried && submitCntForSlide < 2);
+            if (canQaRetry) {
               const issueSummary = (qaResult.issues || []).join('、') || qaResult.summary || '外观偏差';
               if (task) {
-                appendLog(task.taskId, `视觉自检未通过（${issueSummary}），自动按缺陷纠正重试 1 次…`, 2);
+                // 必须持久化 qaRetriedSlides 到 checkpoints，防止后台断点轮询续跑后 _qaRetried 内存重置导致无限重复提交即梦！
+                updateTaskState(task.taskId, {
+                  checkpoints: {
+                    ...ckForQa,
+                    pendingLiveVideo: null,
+                    qaRetriedSlides: { ...(ckForQa.qaRetriedSlides || {}), [slideKeyQa]: true },
+                  },
+                });
+                appendLog(task.taskId, `视觉自检未通过（${issueSummary}），自动按缺陷纠正重试 1 次（最多仅重试 1 次）…`, 2);
               }
-              const retryMotion = [customMotion, `重点修正上轮问题（${issueSummary}），严格1:1还原参考图的镜头孔位与透明/透黑背板色泽`].filter(Boolean).join('；');
+              const retryMotion = [customMotion, `重点修正上轮问题（${issueSummary}），严格1:1还原参考图的镜头框、背板材质图案与颜色细节`].filter(Boolean).join('；');
               return runAiLivePhoto({
                 task,
                 profile,
@@ -7411,6 +7900,7 @@ export function createTaskRunner({ store, service, selectorsStore, getDshCtx = (
                 sourceVideoPath,
                 productRefImagePath,
                 productRefImagePaths,
+                caseViewSide,
                 handRefImagePath,
                 backgroundRefImagePath,
                 liveReplicateEditMode,
@@ -7435,6 +7925,10 @@ export function createTaskRunner({ store, service, selectorsStore, getDshCtx = (
                 _qaRetried: true,
               });
             }
+            if (qaResult && !qaResult.skipped && !qaResult.passed && task) {
+              const issueSummary = (qaResult.issues || []).join('、') || qaResult.summary || '外观偏差';
+              appendLog(task.taskId, `视觉自检提示（${issueSummary}），已达重试上限（1 次），保留本版成片不再重复提交即梦`, 2);
+            }
           }
           return {
             ...packed,
@@ -7450,7 +7944,16 @@ export function createTaskRunner({ store, service, selectorsStore, getDshCtx = (
         lastFailCode = String(vRes?.code || '');
         lastAuthImage = String(vRes?.authImage || '');
         lastFailReason = String(vRes?.reason || '即梦视频生成未返回成片');
-        const terminalResumeFail = new Set(['WAITING_AUTH', 'INSUFFICIENT_CREDITS', 'CONTENT_REJECTED', 'VIDEO_FAILED']);
+        const terminalResumeFail = new Set([
+          'WAITING_AUTH',
+          'INSUFFICIENT_CREDITS',
+          'CONTENT_REJECTED',
+          'VIDEO_FAILED',
+          'VIDEO_GEN_FAILED',
+          'VIDEO_GEN_CANCELLED',
+          'VIDEO_RATE_LIMITED',
+          'UNLIMITED_CHARGE_GUARD',
+        ]);
         if (resumeHistoryId && !terminalResumeFail.has(lastFailCode)) {
           try { fs.unlinkSync(rawAiMp4); } catch {}
           return {
@@ -7554,6 +8057,22 @@ export function createTaskRunner({ store, service, selectorsStore, getDshCtx = (
       const now = Date.now();
       for (const tk of tasks) {
         if (!tk || tk.status !== 'running') continue;
+        const failedMap = (tk.checkpoints && tk.checkpoints.failedLiveSlides) || {};
+        const prevCancel = Object.entries(failedMap).find(([, msg]) => /fail_code=7000000|生成已取消|即梦生成已取消/.test(String(msg || '')));
+        if (prevCancel) {
+          updateTaskState(tk.taskId, {
+            status: 'failed',
+            error: '即梦已取消生成',
+            checkpoints: {
+              ...(tk.checkpoints || {}),
+              waitingInLiveQueue: null,
+              pendingLiveVideo: null,
+              rateLimitRetry: null,
+            },
+          });
+          appendLog(tk.taskId, `重启恢复检测到第 ${Number(prevCancel[0]) + 1} 张已在即梦端取消生成，已标为已取消并释放后续排队任务`);
+          continue;
+        }
         if (tk.checkpoints?.pendingLiveVideo?.historyId) {
           hasPendingActive = true;
           schedulePendingVideoPoll(tk.taskId, 5000);
@@ -7563,11 +8082,14 @@ export function createTaskRunner({ store, service, selectorsStore, getDshCtx = (
         } else if (!tk.checkpoints?.waitingInLiveQueue && !activeRuns.has(tk.taskId)) {
           const updatedTs = Date.parse(tk.updatedAt || tk.createdAt || '') || 0;
           if (updatedTs > 0 && (now - updatedTs) > 5 * 60 * 1000) {
+            const isVideoGen = tk.command === 'generate_image' || tk.command === 'generate_video' || tk.command === 'replicate_note';
             updateTaskState(tk.taskId, {
               status: 'failed',
-              error: '插件重启导致该任务中断（未收到即梦任务 ID），请重新生成',
+              error: isVideoGen
+                ? '插件重启导致该任务中断（未收到即梦任务 ID），请重新生成'
+                : '插件重启导致该任务中断，请重新执行',
             });
-            appendLog(tk.taskId, '检测到重启遗留的无进度任务，已自动结束以便重新生成');
+            appendLog(tk.taskId, isVideoGen ? '检测到重启遗留的无进度任务，已自动结束以便重新生成' : '检测到重启遗留的中断任务，已自动结束以便重新执行');
           }
         }
       }
@@ -7619,6 +8141,38 @@ export function createTaskRunner({ store, service, selectorsStore, getDshCtx = (
     });
   }
 
+  async function polishProductCopy({
+    field = 'title',
+    title = '',
+    tags = [],
+    profileId = '',
+    profileOverride = null,
+    modelKey = '',
+    thinkingLevel = '',
+  } = {}) {
+    const dshCtx = typeof getDshCtx === 'function' ? getDshCtx() : null;
+    const st = store.read();
+    const mc = (st && st.modelConfig && typeof st.modelConfig === 'object') ? st.modelConfig : {};
+    const effectiveModelKey = String(modelKey || mc.copyModelKey || '').trim();
+    const effectiveThinking = String(thinkingLevel || mc.copyThinkingLevel || 'auto').trim() || 'auto';
+    const storedProfile = profileId
+      ? (st.baseProfiles || []).find((p) => p && p.id === profileId) || null
+      : null;
+    const mergedProfile = {
+      ...(storedProfile || {}),
+      ...(profileOverride && typeof profileOverride === 'object' ? profileOverride : {}),
+    };
+    return polishProductCopyWithLlm({
+      dshCtx,
+      field,
+      title,
+      tags,
+      profile: mergedProfile,
+      modelKey: effectiveModelKey,
+      thinkingLevel: effectiveThinking,
+    });
+  }
+
   async function aiTagMediaAsset({
     mediaId = '',
     modelKey = '',
@@ -7649,7 +8203,25 @@ export function createTaskRunner({ store, service, selectorsStore, getDshCtx = (
       thinkingLevel: effectiveThinking,
     });
     if (res && res.ok && Array.isArray(res.tags) && res.tags.length > 0 && typeof service.updateMediaAssetMeta === 'function') {
-      service.updateMediaAssetMeta({ id: item.id, tags: res.tags });
+      // 保留用户导入时显式选择的场景标签，并由视觉识别结果推导拍摄视角 viewSide（供造 Live 与组图文封面避雷）
+      const mergedTags = [...new Set([
+        ...(item.sceneTag ? [item.sceneTag] : []),
+        ...res.tags,
+        ...(Array.isArray(item.tags) ? item.tags.filter((tg) => tg === '实拍' || tg === '实况图') : []),
+      ])].slice(0, 16);
+      const tagBlob = mergedTags.join(' ');
+      const inferredViewSide = item.viewSide || (
+        /正面|亮屏|锁屏|屏幕/.test(tagBlob)
+          ? 'front_screen'
+          : (/侧面|按键|边框特写/.test(tagBlob)
+            ? 'side'
+            : (/背面|镜头|裸壳|上机/.test(tagBlob) ? 'back' : ''))
+      );
+      service.updateMediaAssetMeta({
+        id: item.id,
+        tags: mergedTags,
+        ...(inferredViewSide ? { viewSide: inferredViewSide } : {}),
+      });
     }
     return { ...res, id: item.id };
   }
@@ -8317,18 +8889,539 @@ export function createTaskRunner({ store, service, selectorsStore, getDshCtx = (
     };
   }
 
+  // 订单导向 Copy-First 实况图文组装：先结合案例骨架+产品由大模型生成原创爆款文案，再按文案意图从本品原创实况池选配图顺序
+  async function composeAndAssembleLiveNote({
+    ids = [],
+    profileId = '',
+    viralRefId = '',
+    assemblyStrategy = '',
+    recordTask = false,
+    noteType = '',
+    title = '',
+    body = '',
+    hashtags = [],
+    targetNoteId = '',
+    preferredCoverId = '',
+  } = {}) {
+    const asmStarted = Date.now();
+    let asmTaskId = '';
+    if (recordTask) {
+      try {
+        const stratTxt = assemblyStrategy === 'case_cover_rotation' ? '换封面轮换' : '同案例原序';
+        const createdTask = service.dispatchTask({
+          command: 'generate_image',
+          prompt: `自动组装实况图文（${stratTxt} · ${Array.isArray(ids) ? ids.length : 0} 张同源实况）`,
+          contextRefs: {
+            contentType: 'note',
+            mode: 'assemble_note',
+            profileId: String(profileId || ''),
+            viralRefId: String(viralRefId || ''),
+            assemblyStrategy: String(assemblyStrategy || ''),
+            ids: Array.isArray(ids) ? ids : [],
+          },
+        });
+        asmTaskId = createdTask && createdTask.taskId ? createdTask.taskId : '';
+        if (asmTaskId) {
+          updateTaskState(asmTaskId, { status: 'running', stepIndex: 0 });
+          appendLog(asmTaskId, `已锁定 ${Array.isArray(ids) ? ids.length : 0} 张同源实况素材，开始创作极简高转化文案…`, 1);
+        }
+      } catch {}
+    }
+    const finalizeAsmTask = (resObj, errMsg = '') => {
+      if (!asmTaskId) return;
+      try {
+        if (resObj && resObj.ok && resObj.note) {
+          const n = resObj.note;
+          const imgCnt = Array.isArray(n.images) ? n.images.length : 0;
+          appendLog(asmTaskId, `已组装实况图文「${n.title}」（${imgCnt} 图 · ${resObj.copyEngine === 'dsh_llm' ? '大模型原创文案' : '本地文案'}）并推入待发布`, 3);
+          updateTaskState(asmTaskId, {
+            status: 'done',
+            stepIndex: 3,
+            elapsedMs: Date.now() - asmStarted,
+            resultIds: [n.id],
+            resultLines: [{
+              label: n.title || n.id,
+              status: `已组装 ${imgCnt} 图入待发布`,
+              ok: true,
+              noteId: n.id,
+              newImage: (Array.isArray(n.images) && n.images[0]) || '',
+            }],
+          });
+        } else {
+          const reason = String(errMsg || resObj?.reason || '实况图文组装失败');
+          appendLog(asmTaskId, `组装失败：${reason}`, 2);
+          updateTaskState(asmTaskId, {
+            status: 'failed',
+            error: reason,
+            elapsedMs: Date.now() - asmStarted,
+          });
+        }
+      } catch {}
+    };
+    try {
+    const state = scopeStateByPlatforms(store.read());
+    const activeProfiles = (state.baseProfiles || []).filter((p) => (
+      p && p.id && p.publishStatus !== 'delisted' && p.deleted !== true
+    ));
+    const allAssets = service.listMediaAssets(state);
+    const wantedIds = [...new Set((Array.isArray(ids) ? ids : []).map((x) => String(x || '').trim()).filter(Boolean))];
+    const pickedSeed = wantedIds.length > 0
+      ? wantedIds.map((id) => allAssets.find((a) => a && a.id === id)).filter(Boolean)
+      : [];
+    const wantedPid = String(profileId || '').trim();
+    let profile = wantedPid ? activeProfiles.find((p) => p.id === wantedPid) : null;
+    if (!profile) {
+      const assetPid = pickedSeed.find((a) => a.baseProfileId && activeProfiles.some((p) => p.id === a.baseProfileId))?.baseProfileId || '';
+      profile = activeProfiles.find((p) => p.id === assetPid) || activeProfiles[0] || null;
+    }
+    if (!profile) {
+      return service.assembleNoteFromMedia({ ids, profileId, noteType, title, body, hashtags });
+    }
+
+    // 仅允许本品原创素材（严禁外部案例 sourceKind === 'case'/'viral'、原始 case_xhs_*/case_dy_* 文件与跨商品素材）
+    const isRawExtCaseFile = (a) => /^case_(?:xhs|dy)_/i.test(String(a?.video || a?.image || '').trim());
+    const basePool = (pickedSeed.length > 0 ? pickedSeed : allAssets).filter((a) => (
+      a
+      && a.sourceKind !== 'case'
+      && a.sourceKind !== 'viral'
+      && !isRawExtCaseFile(a)
+      && a.baseProfileId === profile.id
+      && (a.mediaType === 'live' || a.mediaType === 'image')
+    ));
+    const hasExplicitCopy = Boolean(String(title || '').trim() && String(body || '').trim());
+    const liveCandidatesRaw = basePool.filter((a) => a.mediaType === 'live');
+    const profileImageFiles = new Set([
+      ...(Array.isArray(profile.mainImages) ? profile.mainImages : []),
+      ...(Array.isArray(profile.imageSets) ? profile.imageSets.flatMap((s) => (Array.isArray(s?.mainImages) ? s.mainImages : [])) : []),
+    ].map((x) => String(x || '').trim()).filter(Boolean));
+    const isProfileDetailAsset = (a) => Boolean(
+      a
+      && a.mediaType === 'image'
+      && a.baseProfileId === profile.id
+      && (a.sourceKind === 'profile' || a.isProfileMedia || (a.image && profileImageFiles.has(String(a.image).trim()))),
+    );
+    const otherOwnImages = basePool.filter((a) => a.mediaType === 'image' && !isProfileDetailAsset(a));
+    const profileDetailPool = allAssets.filter(isProfileDetailAsset);
+
+    // 【同源一致性锁】同一篇实况图文严禁混拼来自不同案例或不同实拍批次（不同人/手/背景）的实况图：
+    // 1) 优先按同 shootBatchId（用户同批实拍）或同 sourceViralRefId（无则按同 sourceId）聚合，挑 1 组同源实况；
+    // 2) 若该组仅 1 张单封面实况，则严格走「P1 单封面实况 + P2~P4 本品干净细节实拍图」，绝不塞入其他案例的实况图。
+    const liveOriginKey = (a) => {
+      const sb = String(a?.shootBatchId || '').trim();
+      if (sb) return `batch:${sb}`;
+      const vr = String(a?.sourceViralRefId || '').trim();
+      if (vr) return `vr:${vr}`;
+      const sid = String(a?.sourceId || '').trim();
+      if (sid) return `note:${sid}`;
+      return `id:${String(a?.id || '')}`;
+    };
+
+    const strategy = String(assemblyStrategy || '').trim();
+    const isLockedOrderStrategy = strategy === 'case_original_order' || strategy === 'case_cover_rotation';
+    const resolveAssetRole = (a) => {
+      const fn = String(a?.image || '').trim();
+      const metaRole = String((fn && profile?.imageMeta && profile.imageMeta[fn] && profile.imageMeta[fn].role) || '').trim();
+      if (metaRole) return metaRole;
+      const tagsStr = Array.isArray(a?.tags) ? a.tags.join(' ') : '';
+      if (/音量键侧面/.test(tagsStr)) return '音量键侧面';
+      if (/相机键侧面/.test(tagsStr)) return '相机键侧面';
+      if (/裸壳图/.test(tagsStr)) return '裸壳图';
+      if (/上机背面/.test(tagsStr)) return '上机背面';
+      if (/上机正面/.test(tagsStr)) return '上机正面';
+      if (/底部孔位/.test(tagsStr)) return '底部孔位';
+      return '';
+    };
+    // 实况图文自动组装：侧面图只保留「相机键侧面」，自动过滤「音量键侧面」
+    const isExcludedSideAsset = (a) => resolveAssetRole(a) === '音量键侧面';
+    // 封面准入硬规则：有明确视角标签时仅「上机背面」与「裸壳图」可作封面；无视角标签的案例复刻实况沿用非正面/非侧面兜底
+    const isCoverEligible = (a) => {
+      const role = resolveAssetRole(a);
+      if (role) return role === '上机背面' || role === '裸壳图';
+      const vs = String(a?.viewSide || '').trim().toLowerCase();
+      return vs !== 'front_screen' && vs !== 'side';
+    };
+
+    const filteredLiveRaw = liveCandidatesRaw.filter((a) => !isExcludedSideAsset(a));
+    const effectiveLiveRaw = filteredLiveRaw.length > 0 ? filteredLiveRaw : liveCandidatesRaw;
+    let selectedLiveGroup = effectiveLiveRaw;
+    let coherenceMode = 'static_only';
+    let coherenceGroupKey = '';
+    if (effectiveLiveRaw.length > 0) {
+      const groupMap = new Map();
+      for (const item of effectiveLiveRaw) {
+        const gk = liveOriginKey(item);
+        if (!groupMap.has(gk)) groupMap.set(gk, []);
+        groupMap.get(gk).push(item);
+      }
+      const groups = [...groupMap.entries()].map(([key, items], orderIdx) => ({
+        key,
+        items,
+        orderIdx,
+        hasPreferredCover: Boolean(preferredCoverId && items.some((x) => x.id === preferredCoverId)),
+        hasUnusedCover: items.some((x) => Number(x.coverCount || 0) === 0 && isCoverEligible(x)),
+        hasUnused: items.some((x) => Number(x.usedCount || 0) === 0),
+        isMultiSet: items.length >= 2,
+      }));
+      if (!isLockedOrderStrategy) {
+        groups.sort((a, b) => {
+          if (a.hasPreferredCover !== b.hasPreferredCover) return a.hasPreferredCover ? -1 : 1;
+          if (a.hasUnusedCover !== b.hasUnusedCover) return a.hasUnusedCover ? -1 : 1;
+          if (a.hasUnused !== b.hasUnused) return a.hasUnused ? -1 : 1;
+          if (a.isMultiSet !== b.isMultiSet) return a.isMultiSet ? -1 : 1;
+          if (a.isMultiSet && b.isMultiSet && a.items.length !== b.items.length) return b.items.length - a.items.length;
+          return a.orderIdx - b.orderIdx;
+        });
+      }
+      const chosenGroup = groups[0];
+      selectedLiveGroup = chosenGroup.items.slice(0, 5);
+      // 优先置顶显式指定的封面（如上机背面 / 裸壳图）；否则若当前 P1 不符合封面条件或已当过封面，自动把未当过且合格的封面提至 P1
+      if (preferredCoverId) {
+        const prefIdx = selectedLiveGroup.findIndex((x) => x.id === preferredCoverId);
+        if (prefIdx > 0) {
+          const [prefItem] = selectedLiveGroup.splice(prefIdx, 1);
+          selectedLiveGroup.unshift(prefItem);
+        }
+      } else if (!isLockedOrderStrategy && selectedLiveGroup.length >= 2) {
+        const headBad = !isCoverEligible(selectedLiveGroup[0]) || Number(selectedLiveGroup[0].coverCount || 0) > 0;
+        if (headBad) {
+          const freshCoverIdx = selectedLiveGroup.findIndex((x) => Number(x.coverCount || 0) === 0 && isCoverEligible(x));
+          const anyEligibleIdx = freshCoverIdx >= 0 ? freshCoverIdx : selectedLiveGroup.findIndex((x) => isCoverEligible(x));
+          if (anyEligibleIdx > 0) {
+            const [pickedCover] = selectedLiveGroup.splice(anyEligibleIdx, 1);
+            selectedLiveGroup.unshift(pickedCover);
+          }
+        }
+      }
+      coherenceGroupKey = chosenGroup.key;
+      coherenceMode = selectedLiveGroup.length >= 2
+        ? (strategy === 'case_cover_rotation' ? 'case_cover_rotation' : 'same_case_set')
+        : 'single_cover_plus_details';
+    }
+
+    const selectedLiveIdSet = new Set(selectedLiveGroup.map((a) => a.id));
+    const lockedCoverId = ((isLockedOrderStrategy || Boolean(preferredCoverId)) && selectedLiveGroup[0]) ? selectedLiveGroup[0].id : '';
+    // 自动驾驶整套实况模式（case_original_order / case_cover_rotation）或同案例 ≥2 张实况组套：严禁混入商品主图，保持 100% 纯同人实况连拍
+    const needDetailCount = (isLockedOrderStrategy || selectedLiveGroup.length >= 2)
+      ? 0
+      : (selectedLiveGroup.length > 0
+        ? Math.max(0, 5 - selectedLiveGroup.length)
+        : Math.max(0, 5 - otherOwnImages.length));
+    const extraProfileDetails = profileDetailPool
+      .filter((a) => !isExcludedSideAsset(a) && !selectedLiveIdSet.has(a.id) && !otherOwnImages.some((b) => b.id === a.id))
+      .slice(0, needDetailCount);
+
+    // 同案例多张实况组套时只用同案例实况（保持 100% 同人同场景连拍感），不再混入其他手的产品主图
+    const ownCandidates = selectedLiveGroup.length > 0
+      ? [...selectedLiveGroup, ...extraProfileDetails]
+      : [...otherOwnImages.filter((a) => !isExcludedSideAsset(a)), ...extraProfileDetails];
+
+    const visualStructureHint = coherenceMode === 'case_cover_rotation'
+      ? `本次采用「同案例换封面轮换实况组套」（共 ${selectedLiveGroup.length} 张同源实况），已锁定未当过封面的 P1 实况作为新封面，其余同案例实况做内页连拍承接，请围绕新封面写全新角度的短文案。`
+      : (coherenceMode === 'same_case_set'
+        ? `本次采用「同案例原序同人多角度实况组套」（共 ${selectedLiveGroup.length} 张同源实况，同手同光影），请保持原案例连拍顺序，文案自然呼应“实况原图直出、多角度越看越好看”。`
+        : (coherenceMode === 'single_cover_plus_details'
+          ? `本次采用「1 张氛围实况封面 + 本品实拍细节图」结构：必须将唯一「本品实况图」排在 P1 做封面拿点击，P2~P${Math.min(5, ownCandidates.length)} 搭配「本品实拍细节图」展示镜头框与透明背板做工，文案自然呼应“首图实况看上机氛围，往后翻看实物细节”。`
+          : ''));
+
+    const mountId = String(profile.xhsProductId || profile.douyinProductId || '').trim();
+    const resolvedNoteType = String(noteType || '').trim().toLowerCase() === 'organic'
+      ? 'organic'
+      : (mountId ? 'cart' : 'organic');
+
+    let finalTitle = String(title || '').trim();
+    let finalBody = String(body || '').trim();
+    let finalTags = Array.isArray(hashtags) && hashtags.length > 0 ? hashtags : [];
+    const defaultPickIds = ownCandidates.slice(0, Math.min(5, ownCandidates.length)).map((a) => a.id);
+    let finalIds = defaultPickIds.length > 0 ? defaultPickIds : wantedIds;
+    let copyEngine = 'fallback';
+    let selectionReason = '';
+    let appliedFactorIds = [];
+    let factorMeta = null;
+    const copyFactorSlice = selectPromptFactorsForInjection(state.promptFactors || [], { scope: 'copy' });
+
+    if (!hasExplicitCopy && ownCandidates.length > 0) {
+      const dshCtx = getDshCtx();
+      const mc = (state.modelConfig && typeof state.modelConfig === 'object') ? state.modelConfig : {};
+      const lockedVrId = (selectedLiveGroup[0] && selectedLiveGroup[0].sourceViralRefId) || viralRefId || '';
+      const viralRef = (lockedVrId && (state.viralRefs || []).find((v) => v && v.id === lockedVrId))
+        || (viralRefId && (state.viralRefs || []).find((v) => v && v.id === viralRefId))
+        || (state.viralRefs || []).find((v) => v && (v.title || v.body))
+        || null;
+      const sevenDaysAgo = Date.now() - 7 * 86400000;
+      const recentTitles = [
+        ...(state.graphicNotes || []).filter((n) => n && n.title && (Date.parse(n.publishedAt || n.updatedAt || '') || 0) >= sevenDaysAgo).map((n) => n.title),
+        ...(state.queue || []).filter((q) => q && q.title && (Date.parse(q.createdAt || q.updatedAt || '') || 0) >= sevenDaysAgo).map((q) => q.title),
+      ].filter((t, i, arr) => t && arr.indexOf(t) === i);
+
+      const plannedCoverAsset = selectedLiveGroup[0] || ownCandidates[0] || null;
+      const plannedCoverRole = plannedCoverAsset ? resolveAssetRole(plannedCoverAsset) : '';
+      const composed = await composeOrderDrivenLiveNoteWithLlm({
+        dshCtx,
+        profile,
+        viralRef,
+        candidateAssets: ownCandidates,
+        visualStructureHint,
+        recentTitles,
+        negativeKeywords: state.negativeKeywords || [],
+        complianceRedlines: state.complianceRedlines || [],
+        factorSlice: copyFactorSlice,
+        coverRole: plannedCoverRole,
+        noteType: resolvedNoteType,
+        modelKey: mc.copyModelKey || '',
+        thinkingLevel: mc.copyThinkingLevel || 'auto',
+        maxPick: Math.min(5, ownCandidates.length),
+      });
+      if (composed && composed.ok) {
+        copyEngine = composed.engine || 'dsh_llm';
+        finalTitle = finalTitle || composed.title;
+        finalBody = finalBody || composed.body;
+        if (finalTags.length === 0 && Array.isArray(composed.hashtags) && composed.hashtags.length > 0) {
+          finalTags = composed.hashtags;
+        }
+        if (Array.isArray(composed.selectedAssetIds) && composed.selectedAssetIds.length > 0) {
+          finalIds = composed.selectedAssetIds;
+        }
+        selectionReason = composed.selectionReason || '';
+        appliedFactorIds = Array.isArray(composed.appliedFactorIds) ? composed.appliedFactorIds : [];
+        factorMeta = composed.factorMeta || null;
+      }
+    }
+
+    // 兜底硬保底：
+    // 1) 同案例原序/换封面轮换策略下，强制锁定 P1 = 未当过封面的指定实况（严禁大模型把已当过封面的图换回 P1），并保齐同案例所有内页；
+    // 2) 其他场景确保 P1 必为本品实况封面；若单封面实况成篇不足 3 图且有本品实拍细节图，自动补齐到 3~4 图
+    if (selectedLiveGroup.length > 0) {
+      if ((isLockedOrderStrategy || Boolean(preferredCoverId)) && lockedCoverId && selectedLiveGroup.length >= 2) {
+        finalIds = selectedLiveGroup.map((a) => a.id);
+      } else {
+        const coverFirstIdx = finalIds.findIndex((id) => {
+          const hit = selectedLiveGroup.find((a) => a.id === id);
+          return Boolean(hit && isCoverEligible(hit));
+        });
+        if (coverFirstIdx > 0) {
+          const [coverHead] = finalIds.splice(coverFirstIdx, 1);
+          finalIds.unshift(coverHead);
+        } else if (coverFirstIdx < 0) {
+          const fallbackCover = selectedLiveGroup.find((a) => isCoverEligible(a)) || selectedLiveGroup[0];
+          finalIds = [fallbackCover.id, ...finalIds.filter((id) => id !== fallbackCover.id)].slice(0, 5);
+        }
+        if (coherenceMode === 'single_cover_plus_details' && finalIds.length < 3 && extraProfileDetails.length > 0) {
+          for (const det of extraProfileDetails) {
+            if (finalIds.length >= 3) break;
+            if (!finalIds.includes(det.id)) finalIds.push(det.id);
+          }
+        }
+      }
+    }
+
+    if (targetNoteId) {
+      const pickedAssets = finalIds
+        .map((id) => allAssets.find((a) => a && a.id === id))
+        .filter(Boolean);
+      const nextImages = [];
+      const nextLiveMedia = [];
+      for (const a of pickedAssets) {
+        const img = String(a.image || '').trim();
+        if (!img || nextImages.includes(img)) continue;
+        nextImages.push(img);
+        if (a.video) nextLiveMedia.push({ image: img, video: String(a.video).trim() });
+      }
+      let updatedNote = null;
+      const nowIso = new Date().toISOString();
+      store.mutate((st) => {
+        const idx = (st.graphicNotes || []).findIndex((n) => n && n.id === targetNoteId);
+        if (idx < 0) return;
+        const cur = st.graphicNotes[idx];
+        const useImages = nextImages.length > 0 ? nextImages : (Array.isArray(cur.images) ? cur.images : []);
+        const useLive = nextImages.length > 0 ? nextLiveMedia : (Array.isArray(cur.liveMedia) ? cur.liveMedia : []);
+        const nextTitleVal = String(finalTitle || cur.title || '').trim().slice(0, 20);
+        const nextBodyVal = String(finalBody || cur.body || '').trim();
+        const nextTagsVal = (Array.isArray(finalTags) && finalTags.length > 0) ? finalTags : (Array.isArray(cur.hashtags) ? cur.hashtags : []);
+        const nextHasLive = useLive.some((m) => m && m.video);
+        const imagesChanged = JSON.stringify(useImages) !== JSON.stringify(cur.images || []);
+        const coverAsset = pickedAssets[0] || null;
+        const resolvedCoverRole = coverAsset ? resolveAssetRole(coverAsset) : '';
+        updatedNote = {
+          ...cur,
+          baseProfileId: profile.id,
+          noteType: resolvedNoteType,
+          title: nextTitleVal,
+          body: nextBodyVal,
+          hashtags: nextTagsVal,
+          images: useImages,
+          liveMedia: useLive,
+          hasLivePhoto: nextHasLive,
+          appliedFactorIds,
+          factorMeta: (factorMeta || resolvedCoverRole) ? { ...(factorMeta || {}), coverRole: resolvedCoverRole } : (cur.factorMeta || null),
+          photosAlbumName: imagesChanged ? '' : (cur.photosAlbumName || ''),
+          photosImportedAt: imagesChanged ? '' : (cur.photosImportedAt || ''),
+          updatedAt: nowIso,
+        };
+        st.graphicNotes[idx] = updatedNote;
+        for (const q of (st.queue || [])) {
+          if (q && (q.noteId === targetNoteId || q.productId === targetNoteId)) {
+            q.title = updatedNote.title;
+            q.image = (updatedNote.images && updatedNote.images[0]) || q.image;
+            q.hasLivePhoto = updatedNote.hasLivePhoto;
+            q.noteType = updatedNote.noteType;
+            q.baseProfileId = updatedNote.baseProfileId;
+            q.updatedAt = nowIso;
+          }
+        }
+      });
+      if (!updatedNote) throw new GuardError('NOTE_NOT_FOUND', '未找到对应笔记，无法重新组装');
+      const outObj = {
+        ok: true,
+        note: updatedNote,
+        copyEngine,
+        selectionReason,
+        coherenceMode,
+        coherenceGroupKey,
+      };
+      finalizeAsmTask(outObj);
+      return outObj;
+    }
+
+    const assembled = service.assembleNoteFromMedia({
+      ids: finalIds,
+      profileId: profile.id,
+      noteType: resolvedNoteType,
+      title: finalTitle,
+      body: finalBody,
+      hashtags: finalTags,
+    });
+    if (assembled && assembled.note && assembled.note.id && (appliedFactorIds.length > 0 || factorMeta)) {
+      const firstImg = Array.isArray(assembled.note.images) ? assembled.note.images[0] : '';
+      const coverRole = String((firstImg && profile?.imageMeta?.[firstImg]?.role) || '').trim();
+      store.mutate((st) => {
+        const hit = (st.graphicNotes || []).find((n) => n && n.id === assembled.note.id);
+        if (!hit) return;
+        hit.appliedFactorIds = appliedFactorIds;
+        hit.factorMeta = { ...(factorMeta || {}), coverRole };
+      });
+    }
+    const outObj = {
+      ...assembled,
+      copyEngine,
+      selectionReason,
+      coherenceMode,
+      coherenceGroupKey,
+      taskId: asmTaskId || '',
+    };
+    finalizeAsmTask(outObj);
+    return outObj;
+    } catch (asmErr) {
+      finalizeAsmTask(null, asmErr?.message || String(asmErr));
+      throw asmErr;
+    }
+  }
+
+  async function composeVideoNoteCopy({
+    profileId = '',
+    viralRefId = '',
+    noteType = '',
+  } = {}) {
+    const st = scopeStateByPlatforms(store.read());
+    const activeProfiles = (st.baseProfiles || []).filter((p) => p && p.id && p.publishStatus !== 'delisted' && p.deleted !== true);
+    const profile = (profileId && activeProfiles.find((p) => p.id === profileId)) || activeProfiles[0] || null;
+    if (!profile) return { ok: false, engine: 'fallback', reason: 'missing_profile' };
+    const resolvedNoteType = noteType
+      || (String(profile.xhsProductId || profile.douyinProductId || '').trim() ? 'cart' : 'organic');
+    const viralRef = (viralRefId && (st.viralRefs || []).find((v) => v && v.id === viralRefId))
+      || (st.viralRefs || []).find((v) => v && (v.title || v.body))
+      || null;
+    const sevenDaysAgo = Date.now() - 7 * 86400000;
+    const recentTitles = [
+      ...(st.graphicNotes || []).filter((n) => n && n.title && (Date.parse(n.publishedAt || n.updatedAt || '') || 0) >= sevenDaysAgo).map((n) => n.title),
+      ...(st.queue || []).filter((q) => q && q.title && (Date.parse(q.createdAt || q.updatedAt || '') || 0) >= sevenDaysAgo).map((q) => q.title),
+    ].filter((t, i, arr) => t && arr.indexOf(t) === i);
+    const mc = (st.modelConfig && typeof st.modelConfig === 'object') ? st.modelConfig : {};
+    const videoFactorSlice = selectPromptFactorsForInjection(st.promptFactors || [], { scope: 'copy' });
+    return composeOrderDrivenLiveNoteWithLlm({
+      dshCtx: getDshCtx(),
+      profile,
+      viralRef,
+      candidateAssets: [],
+      recentTitles,
+      negativeKeywords: st.negativeKeywords || [],
+      complianceRedlines: st.complianceRedlines || [],
+      factorSlice: videoFactorSlice,
+      noteType: resolvedNoteType,
+      isVideoNote: true,
+      modelKey: mc.copyModelKey || '',
+      thinkingLevel: mc.copyThinkingLevel || 'auto',
+      maxPick: 1,
+    });
+  }
+
+  async function reassembleNote({ noteId = '' } = {}) {
+    const nid = String(noteId || '').trim();
+    if (!nid) throw new GuardError('INVALID_INPUT', '缺少笔记 ID');
+    const st = scopeStateByPlatforms(store.read());
+    const existing = (st.graphicNotes || []).find((n) => n && n.id === nid);
+    if (!existing) throw new GuardError('NOTE_NOT_FOUND', '未找到对应笔记');
+    // 隐式人工负向信号：用户手动点击「重组装」说明旧文案/配图未达预期
+    if (typeof service.recordNoteImplicitFeedback === 'function') {
+      try { service.recordNoteImplicitFeedback(nid, 'loss', '详情页点重组装'); } catch {}
+    }
+    const isVideoNote = Boolean(
+      existing.paradigm === '主图视频笔记'
+      || (!existing.hasLivePhoto && Array.isArray(existing.liveMedia) && existing.liveMedia.some((m) => m && m.video)),
+    );
+    if (isVideoNote) {
+      // 视频笔记与实况图文完全共用同一套 composeOrderDrivenLiveNoteWithLlm 极简高转化引擎与后置守卫
+      const composed = await composeVideoNoteCopy({
+        profileId: existing.baseProfileId || '',
+        viralRefId: existing.viralRefId || '',
+        noteType: existing.noteType || '',
+      });
+      let updatedNote = null;
+      const nowIso = new Date().toISOString();
+      store.mutate((raw) => {
+        const idx = (raw.graphicNotes || []).findIndex((n) => n && n.id === nid);
+        if (idx < 0) return;
+        const cur = raw.graphicNotes[idx];
+        updatedNote = {
+          ...cur,
+          title: String(composed?.title || cur.title || '').trim().slice(0, 20),
+          body: String(composed?.body || cur.body || '').trim(),
+          hashtags: (Array.isArray(composed?.hashtags) && composed.hashtags.length > 0) ? composed.hashtags : (cur.hashtags || []),
+          updatedAt: nowIso,
+        };
+        raw.graphicNotes[idx] = updatedNote;
+        for (const q of (raw.queue || [])) {
+          if (q && (q.noteId === nid || q.productId === nid)) {
+            q.title = updatedNote.title;
+            q.updatedAt = nowIso;
+          }
+        }
+      });
+      return { ok: true, note: updatedNote || existing, copyEngine: composed?.engine || 'fallback' };
+    }
+    return composeAndAssembleLiveNote({
+      profileId: existing.baseProfileId || '',
+      viralRefId: existing.viralRefId || '',
+      noteType: existing.noteType || '',
+      targetNoteId: nid,
+    });
+  }
+
   return {
     executeTask,
     startTaskAsync,
+    setOnTaskDone,
     cancelTask,
     resumePendingVideoTasks,
+    composeAndAssembleLiveNote,
+    composeVideoNoteCopy,
+    reassembleNote,
     getJimengMeta,
     listLlmModels,
     polishNoteCopy,
+    polishProductCopy,
     aiTagMediaAsset,
     runAutoRsiEvolution,
     patrolXhsCases,
-    generateCopyPack,
     planScenesAndCopy,
     createSceneVariant,
     deconstructViralRef,

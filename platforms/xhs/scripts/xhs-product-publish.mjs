@@ -15,13 +15,50 @@ async function sleep(ms) {
   return new Promise((r) => setTimeout(r, ms));
 }
 
+async function safeClick(page, selector) {
+  try {
+    await page.click(selector, { timeout: 2200 });
+    return true;
+  } catch (err) {
+    // 若被页面浮动 <img> / 提示条遮挡拦截指针事件，直接 DOM scrollIntoView + focus + click 绕过遮挡
+    const ok = await page.evaluate((sel) => {
+      const el = document.querySelector(sel);
+      if (!el) return false;
+      try { el.scrollIntoView({ block: 'center', inline: 'center' }); } catch {}
+      try { el.focus(); } catch {}
+      try { el.click(); } catch {}
+      return true;
+    }, selector);
+    if (!ok) throw err;
+    return true;
+  }
+}
+
+async function safeFill(page, selector, val) {
+  try {
+    await page.fill(selector, String(val));
+  } catch {
+    await page.evaluate(({ sel, v }) => {
+      const el = document.querySelector(sel);
+      if (!el) return;
+      el.focus();
+      const proto = el.tagName === 'TEXTAREA' ? window.HTMLTextAreaElement.prototype : window.HTMLInputElement.prototype;
+      const setter = Object.getOwnPropertyDescriptor(proto, 'value')?.set;
+      if (setter) setter.call(el, v);
+      else el.value = v;
+      el.dispatchEvent(new Event('input', { bubbles: true }));
+      el.dispatchEvent(new Event('change', { bubbles: true }));
+    }, { sel: selector, v: String(val) });
+  }
+}
+
 async function typeIntoTaggedInput(page, selector, text) {
   await page.evaluate((sel) => {
     const el = document.querySelector(sel);
     if (el) el.scrollIntoView({ block: 'center' });
   }, selector);
   await sleep(150);
-  await page.click(selector);
+  await safeClick(page, selector);
   await page.keyboard.press('Meta+a');
   await page.keyboard.press('Backspace');
   await page.keyboard.type(String(text), { delay: 10 });
@@ -144,13 +181,28 @@ async function uploadViaArkImagePicker(page, openPickerFn, filePaths) {
 
 async function main() {
   const spaceName = (CONFIG && CONFIG.taskSpaceName) || 'ecom-autopilot';
-  const rawTitle = String((CONFIG && CONFIG.title) || '').trim();
-  const title = rawTitle.length > 30 ? rawTitle.slice(0, 30) : rawTitle;
-  const price = Math.max(1, Number((CONFIG && CONFIG.price) || (CONFIG && CONFIG.minPrice) || 19.9));
+  const rawTitle = String((CONFIG && CONFIG.arkTitle) || (CONFIG && CONFIG.title) || '').trim();
+  // 千帆商品标题上限 60 字符（中文按 2 单位、ASCII 按 1 单位计），自动按单位截断防止超限拦截
+  const title = (() => {
+    let units = 0;
+    let out = '';
+    for (const ch of Array.from(rawTitle)) {
+      const w = ch.charCodeAt(0) > 127 ? 2 : 1;
+      if (units + w > 60) break;
+      out += ch;
+      units += w;
+    }
+    return out.trim();
+  })();
+  const minPrice = Math.max(0.01, Number((CONFIG && CONFIG.minPrice) || 0));
+  const price = Math.max(minPrice || 1, Number((CONFIG && CONFIG.price) || minPrice || 19.9));
   const stock = Math.max(1, Number((CONFIG && CONFIG.stock) || 100));
   const mainImagePaths = Array.isArray(CONFIG && CONFIG.mainImagePaths) ? CONFIG.mainImagePaths.filter(Boolean) : [];
   const mainVideoPath = String((CONFIG && CONFIG.mainVideoPath) || '').trim();
   const specItems = Array.isArray(CONFIG && CONFIG.specItems) ? CONFIG.specItems.filter(Boolean) : [];
+  const styles = Array.isArray(CONFIG && CONFIG.styles)
+    ? [...new Set(CONFIG.styles.map((s) => String(s || '').trim()).filter(Boolean))]
+    : [];
 
   if (!title || mainImagePaths.length === 0) {
     emitResult({
@@ -251,16 +303,101 @@ async function main() {
       if (lb) lb.click();
     });
 
-    // Wait up to 14s for 「为您智能推荐类目中」 to complete and 「已选类目」 to appear
+    // 等待智能识别类目完成（排除「抱歉未成功生成类目」「请选择商品类目」等假命中）
+    let catReady = false;
     for (let cw = 0; cw < 14; cw += 1) {
       await sleep(1000);
-      const catReady = await page.evaluate(() => {
+      const catState = await page.evaluate(() => {
         const txt = String(document.body?.innerText || '');
         const pending = /为您智能推荐类目中|上传图片并完成标题后为您智能识别类目|正在识别类目|类目识别中|请输入商品标题/.test(txt);
-        const hasSelected = /已选类目/.test(txt);
-        return !pending && hasSelected;
+        const failed = /抱歉未成功生成类目|请选择商品类目|暂无已选类目/.test(txt);
+        const selectedEl = document.querySelector('.selected-categories .categories');
+        const selectedTxt = String(selectedEl?.textContent || '').trim();
+        const hasRealCat = (selectedTxt && selectedTxt.includes('>') && !failed) || (/已选类目/.test(txt) && !failed);
+        return { pending, failed, ready: !pending && !failed && hasRealCat };
       });
-      if (catReady) break;
+      if (catState.ready) {
+        catReady = true;
+        break;
+      }
+      // 千帆已明确提示未成功生成类目时立即跳出等待，走 0-Token 自动选类目兜底
+      if (!catState.pending && catState.failed) break;
+    }
+
+    // 0-Token 自动选类目兜底：智能识别未命中时优先点「最近选择：」匹配类目，其次关键词搜索选中
+    if (!catReady) {
+      const catHints = (() => {
+        const t = String(title || '');
+        if (/手机壳|保护套|保护壳|防摔壳|透明壳|硅胶壳/.test(t)) return ['手机保护套/壳', '手机保护套', '手机壳'];
+        if (/钢化膜|贴膜|水凝膜|防窥膜/.test(t)) return ['手机贴膜', '钢化膜'];
+        if (/耳机壳|耳机套|airpods/i.test(t)) return ['耳机保护套', '耳机套'];
+        if (/支架|桌面架/.test(t)) return ['手机支架', '支架'];
+        if (/数据线|充电线|快充线/.test(t)) return ['数据线', '充电线'];
+        if (/充电宝|移动电源/.test(t)) return ['移动电源', '充电宝'];
+        const cn = t.replace(/[A-Za-z0-9\s/]+/g, '');
+        return [cn.slice(-6) || t.slice(0, 6)];
+      })();
+
+      emitLog(1, `千帆智能识别类目未命中，正在自动匹配类目（${catHints[0]}）…`);
+      const recentPicked = await page.evaluate((hints) => {
+        const anchor = Array.from(document.querySelectorAll('div, span, p')).find((el) => /最近选择/.test(String(el.textContent || '').trim()) && el.offsetParent !== null);
+        const scope = (anchor && anchor.parentElement) || document.body;
+        const nodes = Array.from(scope.querySelectorAll('span, div, a, button, li')).filter((el) => {
+          if (el.offsetParent === null) return false;
+          const txt = String(el.innerText || '').trim();
+          return txt.length > 0 && txt.length <= 40;
+        });
+        for (const h of hints) {
+          const hit = nodes.find((el) => {
+            const txt = String(el.innerText || '').trim();
+            return txt === h || txt.includes(h);
+          });
+          if (hit) {
+            hit.scrollIntoView({ block: 'center' });
+            hit.click();
+            return String(hit.innerText || '').trim();
+          }
+        }
+        return '';
+      }, catHints);
+
+      if (recentPicked) {
+        emitLog(1, `已从「最近选择」自动选中类目：${recentPicked}`);
+        await sleep(900);
+      } else {
+        const hasSearchBox = await page.evaluate(() => {
+          document.querySelectorAll('[data-eap-xhs-cat-search]').forEach((e) => e.removeAttribute('data-eap-xhs-cat-search'));
+          const inp = document.querySelector('input[placeholder*="请输入商品名称关键词搜索"], input[placeholder*="关键词搜索"]');
+          if (!inp || inp.offsetParent === null) return false;
+          inp.scrollIntoView({ block: 'center' });
+          inp.setAttribute('data-eap-xhs-cat-search', '1');
+          return true;
+        });
+        if (hasSearchBox) {
+          await safeClick(page, '[data-eap-xhs-cat-search="1"]');
+          await safeFill(page, '[data-eap-xhs-cat-search="1"]', catHints[1] || catHints[0]);
+          await sleep(1600);
+          const searchPicked = await page.evaluate((hints) => {
+            const items = Array.from(document.querySelectorAll('li, [role="option"], [class*="option"], [class*="item"], div, span')).filter((el) => {
+              if (el.offsetParent === null) return false;
+              const txt = String(el.innerText || '').trim();
+              return txt.length > 0 && txt.length <= 80 && !/请输入商品名称关键词搜索/.test(txt);
+            });
+            for (const h of hints) {
+              const hit = items.find((el) => String(el.innerText || '').includes(h));
+              if (hit) {
+                hit.click();
+                return String(hit.innerText || '').trim();
+              }
+            }
+            return '';
+          }, catHints);
+          if (searchPicked) {
+            emitLog(1, `已通过类目搜索自动选中：${searchPicked}`);
+            await sleep(900);
+          }
+        }
+      }
     }
   }
 
@@ -341,15 +478,254 @@ async function main() {
   await page.evaluate(() => {
     const els = Array.from(document.querySelectorAll('button, a, span, div'));
     const fillDetailBtn = els.find((el) => String(el.textContent || '').trim() === '从商品主图填入' && el.offsetParent !== null);
-    if (fillDetailBtn) fillDetailBtn.click();
+    // Do not delete an existing detail gallery when there is no add-image button.
+    const detailArea = Array.from(document.querySelectorAll('.FormItemLine')).find(el => el.innerText.includes('详情页图片') && el.innerText.includes('从商品主图填入'));
+    if (fillDetailBtn && detailArea && !detailArea.innerText.includes('上传图片')) fillDetailBtn.click();
   });
   await sleep(600);
 
-  // 7. Step 2c: Locate Ark SKU table (header table + body table) and fill EVERY SKU row's spec image, price & stock!
+  // 6.2 Step 2b-attr: 同步填写商品属性「风格」（实机校准：定位 [data-create-field="风格"] → 点击 .d-select-wrapper 展开下拉
+  // → 优先点选 .custom-option，下拉无该项则填入弹窗底部 input[placeholder*="自定义"] 回车添加）
+  if (styles.length > 0) {
+    emitLog(2, `正在同步填写商品属性「风格」：${styles.join('、')}…`);
+    const styleLocated = await page.evaluate((desiredStyles) => {
+      document.querySelectorAll('[data-eap-xhs-style-box], [data-eap-xhs-style-trigger]').forEach((el) => {
+        el.removeAttribute('data-eap-xhs-style-box');
+        el.removeAttribute('data-eap-xhs-style-trigger');
+      });
+      let box = document.querySelector('[data-create-field="风格"]');
+      if (!box || box.offsetParent === null) {
+        const labelCandidates = Array.from(document.querySelectorAll('.form-item-line-label, label, span, div')).filter((n) => (
+          n.offsetParent !== null && n.children.length <= 2 && /^风格\s*\*?$/.test(String(n.innerText || n.textContent || '').trim())
+        ));
+        for (const lb of labelCandidates) {
+          const line = lb.closest('.FormItemLine') || lb.parentElement?.parentElement?.parentElement;
+          if (line && line.querySelector('.d-select-wrapper, .d-select')) {
+            box = line;
+            break;
+          }
+        }
+      }
+      if (!box) return { found: false };
+      box.scrollIntoView({ block: 'center' });
+      box.setAttribute('data-eap-xhs-style-box', '1');
+      // 清除千帆 AI 自动预填的无关风格标签（保留已在 desiredStyles 中的标签）
+      const tagEls = Array.from(box.querySelectorAll('.d-tag, .d-select-tag'));
+      for (const tg of tagEls) {
+        const txt = String(tg.innerText || '').trim();
+        if (!txt || desiredStyles.includes(txt)) continue;
+        const closeBtn = tg.querySelector('.d-tag-close, [class*="close"], svg, i, button');
+        if (closeBtn) closeBtn.click();
+      }
+      const trigger = box.querySelector('.d-select-wrapper, .d-select');
+      if (trigger) trigger.setAttribute('data-eap-xhs-style-trigger', '1');
+      return { found: Boolean(trigger) };
+    }, styles);
+
+    if (styleLocated && styleLocated.found) {
+      await sleep(250);
+      await safeClick(page, '[data-eap-xhs-style-trigger="1"]');
+      await sleep(500);
+      for (const stVal of styles) {
+        const alreadyHas = await page.evaluate((v) => {
+          const box = document.querySelector('[data-eap-xhs-style-box="1"]');
+          if (!box) return false;
+          return Array.from(box.querySelectorAll('.d-tag, .d-select-tag, .d-select-tags span')).some((tg) => String(tg.innerText || '').trim() === v);
+        }, stVal);
+        if (alreadyHas) continue;
+        // 确保下拉面板处于展开状态
+        const popState = await page.evaluate((v) => {
+          document.querySelectorAll('[data-eap-xhs-style-custom-inp]').forEach((el) => el.removeAttribute('data-eap-xhs-style-custom-inp'));
+          const findPop = () => Array.from(document.querySelectorAll('.d-popover.d-dropdown, .d-dropdown')).find(
+            (el) => el.offsetParent !== null && el.querySelector('.custom-option, input[placeholder*="自定义"]'),
+          );
+          let pop = findPop();
+          if (!pop) {
+            const trg = document.querySelector('[data-eap-xhs-style-trigger="1"]');
+            if (trg) trg.click();
+            return { needReopen: true };
+          }
+          const opts = Array.from(pop.querySelectorAll('.custom-option')).filter((el) => el.offsetParent !== null);
+          const exact = opts.find((el) => String(el.innerText || '').trim() === v);
+          if (exact) {
+            exact.click();
+            return { picked: true };
+          }
+          const customInp = pop.querySelector('input[placeholder*="自定义"]');
+          if (customInp) {
+            customInp.setAttribute('data-eap-xhs-style-custom-inp', '1');
+            return { needCustomInput: true };
+          }
+          return { picked: false };
+        }, stVal);
+
+        if (popState && popState.needReopen) {
+          await sleep(450);
+          const retryState = await page.evaluate((v) => {
+            const pop = Array.from(document.querySelectorAll('.d-popover.d-dropdown, .d-dropdown')).find(
+              (el) => el.offsetParent !== null && el.querySelector('.custom-option, input[placeholder*="自定义"]'),
+            );
+            if (!pop) return {};
+            const exact = Array.from(pop.querySelectorAll('.custom-option')).find((el) => el.offsetParent !== null && String(el.innerText || '').trim() === v);
+            if (exact) { exact.click(); return { picked: true }; }
+            const customInp = pop.querySelector('input[placeholder*="自定义"]');
+            if (customInp) { customInp.setAttribute('data-eap-xhs-style-custom-inp', '1'); return { needCustomInput: true }; }
+            return {};
+          }, stVal);
+          if (retryState && retryState.needCustomInput) {
+            await safeClick(page, '[data-eap-xhs-style-custom-inp="1"]');
+            await safeFill(page, '[data-eap-xhs-style-custom-inp="1"]', stVal);
+            await sleep(200);
+            await page.keyboard.press('Enter');
+            await sleep(400);
+          } else {
+            await sleep(300);
+          }
+        } else if (popState && popState.needCustomInput) {
+          await safeClick(page, '[data-eap-xhs-style-custom-inp="1"]');
+          await safeFill(page, '[data-eap-xhs-style-custom-inp="1"]', stVal);
+          await sleep(200);
+          await page.keyboard.press('Enter');
+          await sleep(400);
+        } else {
+          await sleep(300);
+        }
+      }
+      // 点击标签标题收起下拉面板，防止遮挡下方多规格区域
+      await page.evaluate(() => {
+        const lb = document.querySelector('[data-eap-xhs-style-box="1"] .form-item-line-label')
+          || document.querySelector('[data-create-field="风格"] .form-item-line-label');
+        if (lb) lb.click();
+      });
+      await sleep(350);
+    }
+  }
+
+  // 6.5 Step 2c-pre: Configure multi-SKU spec dimensions (颜色分类 × 手机型号) when profile has multiple specs or explicit color/model
+  const uniqueColors = [];
+  const uniqueModels = [];
+  for (const sp of specItems) {
+    const c = String(sp && sp.color || '').trim();
+    const m = String(sp && sp.model || '').trim();
+    if (c && c !== '默认规格' && !uniqueColors.includes(c)) uniqueColors.push(c);
+    if (m && !uniqueModels.includes(m)) uniqueModels.push(m);
+  }
+  const shouldConfigureMultiSku = uniqueModels.length > 0 || uniqueColors.length > 1 || (uniqueColors.length === 1 && specItems.length >= 1);
+  if (shouldConfigureMultiSku) {
+    emitLog(2, `正在配置商品多规格：${uniqueColors.length || 0} 个颜色分类 × ${uniqueModels.length || 0} 个手机型号…`);
+
+    // 先滚动到「价格及库存 / 商品规格」区域，避免懒加载或视口外导致多规格复选框未渲染
+    await page.evaluate(() => {
+      const headers = Array.from(document.querySelectorAll('h2, h3, h4, .d-text, [class*="title"], [class*="label"], div, span'));
+      const sec = headers.find((el) => /^(?:商品规格|销售规格|价格及库存|规格信息)$/.test(String(el.innerText || '').trim()) && el.offsetParent !== null);
+      if (sec) sec.scrollIntoView({ block: 'center' });
+    });
+    await sleep(600);
+
+    const enableSpecCheckboxes = async () => page.evaluate(({ wantColor, wantModel }) => {
+      const out = { colorLabel: '', modelLabel: '' };
+      const cbs = Array.from(document.querySelectorAll('input[type="checkbox"]'));
+      const pickAndClick = (candidates) => {
+        for (const target of candidates) {
+          const hit = cbs.find((cb) => {
+            const box = cb.closest('label, .d-checkbox, [class*="checkbox"], div, span') || cb.parentElement;
+            const txt = String((box && (box.innerText || box.textContent)) || '').trim();
+            return box && txt === target && box.offsetParent !== null;
+          });
+          if (hit) {
+            const box = hit.closest('label, .d-checkbox, [class*="checkbox"], div, span') || hit;
+            box.scrollIntoView({ block: 'center' });
+            if (!hit.checked) box.click();
+            return target;
+          }
+        }
+        return '';
+      };
+      if (wantColor) out.colorLabel = pickAndClick(['颜色分类', '颜色', '款式']);
+      if (wantModel) out.modelLabel = pickAndClick(['手机型号', '适用手机型号', '型号', '尺码', '规格']);
+      return out;
+    }, { wantColor: uniqueColors.length > 0, wantModel: uniqueModels.length > 0 });
+
+    let enabledTypes = await enableSpecCheckboxes();
+    await sleep(1000);
+    if ((uniqueColors.length > 0 && !enabledTypes.colorLabel) || (uniqueModels.length > 0 && !enabledTypes.modelLabel)) {
+      await sleep(800);
+      const retryTypes = await enableSpecCheckboxes();
+      enabledTypes = {
+        colorLabel: enabledTypes.colorLabel || retryTypes.colorLabel,
+        modelLabel: enabledTypes.modelLabel || retryTypes.modelLabel,
+      };
+      await sleep(800);
+    }
+
+    // 每次动态重新定位指定规格块内空的规格值输入框（Vue 添加规格值后会重渲染 DOM）
+    const addArkSpecValue = async (sectionName, otherName, val) => {
+      const valStr = String(val || '').trim();
+      if (!valStr) return false;
+      const tagged = await page.evaluate(({ sec, other, targetVal }) => {
+        document.querySelectorAll('[data-eap-active-spec]').forEach((el) => el.removeAttribute('data-eap-active-spec'));
+        const inputs = Array.from(document.querySelectorAll(
+          'input[placeholder*="规格值"], input[placeholder*="自定义"], input[placeholder*="选择或输入"]',
+        )).filter((el) => el.offsetParent !== null);
+        const matches = inputs.filter((inp) => {
+          let p = inp.parentElement;
+          for (let i = 0; i < 12 && p; i += 1) {
+            const t = String(p.innerText || '');
+            if (t.includes(sec) && (!other || !t.includes(other))) return true;
+            p = p.parentElement;
+          }
+          return false;
+        });
+        // 已存在同值则跳过重复添加
+        if (matches.some((inp) => String(inp.value || '').trim() === targetVal)) return 'already';
+        const target = matches.find((inp) => !String(inp.value || '').trim()) || matches[matches.length - 1];
+        if (!target) return false;
+        target.scrollIntoView({ block: 'center' });
+        target.setAttribute('data-eap-active-spec', '1');
+        return 'ok';
+      }, { sec: sectionName, other: otherName, targetVal: valStr });
+      if (tagged === 'already') return true;
+      if (!tagged) return false;
+      await sleep(150);
+      await safeClick(page, '[data-eap-active-spec="1"]');
+      await sleep(200);
+      await safeFill(page, '[data-eap-active-spec="1"]', valStr);
+      await sleep(320);
+      await page.keyboard.press('Enter');
+      await sleep(450);
+      // 若下拉弹出「添加自定义/候选选项」未被 Enter 选中，兜底点一下匹配选项
+      await page.evaluate((targetVal) => {
+        const opts = Array.from(document.querySelectorAll('.d-option, .custom-option, [role="option"], .d-select-option, [class*="dropdown"] li'));
+        const exact = opts.find((el) => el.offsetParent !== null && String(el.innerText || '').trim() === targetVal);
+        if (exact) exact.click();
+      }, valStr).catch(() => {});
+      await sleep(300);
+      return true;
+    };
+
+    const fillAllSpecValues = async () => {
+      if (enabledTypes.colorLabel) {
+        for (const colorVal of uniqueColors) {
+          await addArkSpecValue(enabledTypes.colorLabel, enabledTypes.modelLabel, colorVal);
+        }
+      }
+      if (enabledTypes.modelLabel) {
+        for (const modelVal of uniqueModels) {
+          await addArkSpecValue(enabledTypes.modelLabel, enabledTypes.colorLabel, modelVal);
+        }
+      }
+      await sleep(1000);
+    };
+
+    await fillAllSpecValues();
+  }
+
+  // 7. Step 2c: Locate Ark SKU table (header table + body table, rowspan-aware) and fill EVERY SKU row's spec image, price & stock!
   const skuTableMeta = await page.evaluate(() => {
-    document.querySelectorAll('[data-eap-sku-price], [data-eap-sku-stock], [data-eap-sku-img]').forEach((el) => {
+    document.querySelectorAll('[data-eap-sku-price], [data-eap-sku-stock], [data-eap-sku-code], [data-eap-sku-img]').forEach((el) => {
       el.removeAttribute('data-eap-sku-price');
       el.removeAttribute('data-eap-sku-stock');
+      el.removeAttribute('data-eap-sku-code');
       el.removeAttribute('data-eap-sku-img');
     });
     const tables = Array.from(document.querySelectorAll('table'));
@@ -363,10 +739,14 @@ async function main() {
         break;
       }
     }
-    if (hdrIdx < 0) return { found: false, rows: 0 };
+    if (hdrIdx < 0) return { found: false, rows: 0, rowMeta: [], imgMeta: [] };
+    const totalCols = ths.length;
+    const colorCol = ths.findIndex((h) => /颜色/.test(h));
+    const modelCol = ths.findIndex((h) => /型号/.test(h));
     const specImgCol = ths.findIndex((h) => /规格图/.test(h));
     const priceCol = ths.findIndex((h) => /售价/.test(h));
     const stockCol = ths.findIndex((h) => /库存/.test(h));
+    const skuCodeCol = ths.findIndex((h) => /商家编码/.test(h));
 
     // Body rows may be in the same table OR the immediately following table (Ant/Delight split header+body table)
     let bodyRows = Array.from(tables[hdrIdx].querySelectorAll('tbody tr'));
@@ -374,52 +754,124 @@ async function main() {
       bodyRows = Array.from(tables[hdrIdx + 1].querySelectorAll('tbody tr'));
     }
 
+    const cleanCellText = (raw) => String(raw || '')
+      .replace(/不启用|启用|删除|主图/g, '')
+      .replace(/\s+/g, ' ')
+      .trim();
+
     let priceTagged = 0;
     let stockTagged = 0;
+    let codeTagged = 0;
     let imgTagged = 0;
+    let currentColor = '';
+    const rowMeta = [];
+    const imgMeta = [];
+
     bodyRows.forEach((tr, ri) => {
       const tds = Array.from(tr.querySelectorAll('td'));
-      if (specImgCol >= 0 && tds[specImgCol]) {
-        const trigger = tds[specImgCol].querySelector('.upload-trigger, .upload-anchor, button, svg') || tds[specImgCol];
-        if (trigger) {
-          trigger.setAttribute('data-eap-sku-img', String(ri));
+      // 千帆多规格表格中首列（如颜色分类）会合并 rowspan，后续行 tds 数量少于 ths.length，需按列偏移对齐
+      const colOffset = Math.max(0, totalCols - tds.length);
+      const cellAt = (colIdx) => {
+        if (colIdx < 0) return null;
+        const actual = colIdx - colOffset;
+        if (actual < 0 || actual >= tds.length) return null;
+        return tds[actual];
+      };
+
+      const colorTd = cellAt(colorCol);
+      if (colorTd) {
+        const cTxt = cleanCellText(colorTd.innerText);
+        if (cTxt) currentColor = cTxt;
+        // 多规格时「颜色分类」单元格内自带规格图上传入口（按颜色合并，每个颜色传 1 次即可覆盖该颜色全部型号）
+        const cUpload = colorTd.querySelector('.upload-trigger, .upload-anchor, .d-upload, [class*="upload"], button, svg');
+        if (cUpload) {
+          cUpload.setAttribute('data-eap-sku-img', String(imgTagged));
+          imgMeta.push({ imgIndex: imgTagged, color: currentColor });
           imgTagged += 1;
         }
+      } else if (specImgCol >= 0) {
+        const imgTd = cellAt(specImgCol);
+        if (imgTd) {
+          const trigger = imgTd.querySelector('.upload-trigger, .upload-anchor, .d-upload, [class*="upload"], button, svg') || imgTd;
+          if (trigger) {
+            trigger.setAttribute('data-eap-sku-img', String(imgTagged));
+            imgMeta.push({ imgIndex: imgTagged, color: currentColor });
+            imgTagged += 1;
+          }
+        }
       }
-      if (priceCol >= 0 && tds[priceCol]) {
-        const pInp = tds[priceCol].querySelector('input');
+
+      const modelTd = cellAt(modelCol);
+      const rowModel = modelTd ? cleanCellText(modelTd.innerText) : '';
+      rowMeta.push({ rowIndex: ri, color: currentColor, model: rowModel });
+
+      const priceTd = cellAt(priceCol);
+      if (priceTd) {
+        const pInp = priceTd.querySelector('input');
         if (pInp) {
           pInp.setAttribute('data-eap-sku-price', String(ri));
           priceTagged += 1;
         }
       }
-      if (stockCol >= 0 && tds[stockCol]) {
-        const sInp = tds[stockCol].querySelector('input');
+      const stockTd = cellAt(stockCol);
+      if (stockTd) {
+        const sInp = stockTd.querySelector('input');
         if (sInp) {
           sInp.setAttribute('data-eap-sku-stock', String(ri));
           stockTagged += 1;
         }
       }
+      const codeTd = cellAt(skuCodeCol);
+      if (codeTd) {
+        const kInp = codeTd.querySelector('input');
+        if (kInp) {
+          kInp.setAttribute('data-eap-sku-code', String(ri));
+          codeTagged += 1;
+        }
+      }
     });
-    return { found: true, rows: bodyRows.length, priceTagged, stockTagged, imgTagged };
+    return { found: true, rows: bodyRows.length, priceTagged, stockTagged, codeTagged, imgTagged, rowMeta, imgMeta };
   });
 
-  // Upload SKU spec image(s) for each SKU row if specItems has imagePath
+  // 多规格硬核验门禁：档案有多个 SKU（如 1 颜色 × 4 型号 = 4 行）但千帆实际仅展开 1 行时，严禁静默按单规格提交上架
+  const expectedSkuRows = Math.max(1, uniqueColors.length) * Math.max(1, uniqueModels.length);
+  if (expectedSkuRows > 1 && skuTableMeta.rows < expectedSkuRows) {
+    const snap = await safeSnapshot(page);
+    emitResult({
+      ok: false,
+      code: 'SKU_MISMATCH',
+      stage: 'xhs_ark_sku_verify',
+      platform: 'xhs',
+      url: await page.url().catch(() => ARK_CREATE_URL),
+      snapshot: snap,
+      expectedSkuRows,
+      actualSkuRows: skuTableMeta.rows,
+      reason: `商品档案配置了 ${expectedSkuRows} 个 SKU（${uniqueColors.length || 1} 颜色 × ${uniqueModels.length || 1} 型号），但千帆规格表仅展开 ${skuTableMeta.rows} 行，已中止提交避免上架成单规格商品`,
+    });
+    return;
+  }
+
+  // Upload SKU spec image(s) for each tagged color/SKU upload slot if specItems has imagePath
   let specImagesUploaded = 0;
   const specImgPaths = specItems.map((s) => s && s.imagePath).filter(Boolean);
   if (skuTableMeta && skuTableMeta.found && skuTableMeta.imgTagged > 0 && specImgPaths.length > 0) {
-    emitLog(2, `正在为 ${skuTableMeta.imgTagged} 行 SKU 上传规格图…`);
-    for (let ri = 0; ri < skuTableMeta.imgTagged; ri += 1) {
-      const imgPath = specImgPaths[ri] || specImgPaths[0];
+    emitLog(2, `正在为 ${skuTableMeta.imgTagged} 个规格槽位上传规格图…`);
+    for (let ii = 0; ii < skuTableMeta.imgTagged; ii += 1) {
+      const slotColor = String(skuTableMeta.imgMeta?.[ii]?.color || '').trim();
+      const matchedSpec = (slotColor && specItems.find((s) => String(s.color || '').trim() === slotColor && s.imagePath))
+        || specItems[ii]
+        || null;
+      const imgPath = (matchedSpec && matchedSpec.imagePath) || specImgPaths[0];
+      if (!imgPath) continue;
       const ok = await uploadViaArkImagePicker(
         page,
         async () => {
           await page.evaluate((idx) => {
             const el = document.querySelector(`[data-eap-sku-img="${idx}"]`);
             if (el) el.scrollIntoView({ block: 'center' });
-          }, ri);
+          }, ii);
           await sleep(200);
-          await page.click(`[data-eap-sku-img="${ri}"]`);
+          await safeClick(page, `[data-eap-sku-img="${ii}"]`);
         },
         [imgPath],
       );
@@ -428,24 +880,69 @@ async function main() {
     if (specImagesUploaded > 0) emitLog(2, `已上传 ${specImagesUploaded} 张 SKU 规格图`);
   }
 
-  // Fill EVERY SKU row's price & stock (including the very last SKU!) with real keyboard input
-  emitLog(2, `正在填写全量 ${skuTableMeta?.rows || 1} 行 SKU 售价 ¥${price} 与库存 ${stock}…`);
+  // Fill EVERY SKU row's price (enforcing minPrice floor), stock & optional skuCode with real keyboard input
+  emitLog(2, `已展开 ${skuTableMeta?.rows || 1} 行 SKU，正在逐行填写售价与库存…`);
   let filledPrices = 0;
   let filledStocks = 0;
   if (skuTableMeta && skuTableMeta.found) {
-    for (let ri = 0; ri < skuTableMeta.priceTagged; ri += 1) {
-      const rowPrice = Number(specItems[ri]?.price || price);
+    const matchSpecForRow = (ri) => {
+      const meta = skuTableMeta.rowMeta?.[ri] || {};
+      const c = String(meta.color || '').trim();
+      const m = String(meta.model || '').trim();
+      if (c && m) {
+        const exact = specItems.find((s) => String(s.color || '').trim() === c && String(s.model || '').trim() === m);
+        if (exact) return exact;
+      }
+      if (m) {
+        const byModel = specItems.find((s) => String(s.model || '').trim() === m);
+        if (byModel) return byModel;
+      }
+      if (c) {
+        const byColor = specItems.find((s) => String(s.color || '').trim() === c);
+        if (byColor) return byColor;
+      }
+      return specItems[ri] || null;
+    };
+
+    for (let ri = 0; ri < skuTableMeta.rows; ri += 1) {
+      const sp = matchSpecForRow(ri);
+      const rawRowPrice = Number(sp?.price ?? price);
+      const safeRowPrice = Math.max(minPrice || 1, rawRowPrice);
+      const safeRowStock = Math.max(1, Number(sp?.stock ?? stock));
       try {
-        await typeIntoTaggedInput(page, `[data-eap-sku-price="${ri}"]`, String(Math.max(1, rowPrice)));
+        await typeIntoTaggedInput(page, `[data-eap-sku-price="${ri}"]`, String(safeRowPrice));
         filledPrices += 1;
       } catch {}
-    }
-    for (let ri = 0; ri < skuTableMeta.stockTagged; ri += 1) {
-      const rowStock = Number(specItems[ri]?.stock || stock);
       try {
-        await typeIntoTaggedInput(page, `[data-eap-sku-stock="${ri}"]`, String(Math.max(1, rowStock)));
+        await typeIntoTaggedInput(page, `[data-eap-sku-stock="${ri}"]`, String(safeRowStock));
         filledStocks += 1;
       } catch {}
+      const skuCode = String(sp?.skuCode || '').trim();
+      if (skuCode && skuTableMeta.codeTagged > 0) {
+        try {
+          await typeIntoTaggedInput(page, `[data-eap-sku-code="${ri}"]`, skuCode);
+        } catch {}
+      }
+    }
+
+    // 逐行读回校验：确保每一行售价均 >= minPrice 且库存 > 0
+    const postFillCheck = await page.evaluate(({ rows, floor }) => {
+      const bad = [];
+      for (let ri = 0; ri < rows; ri += 1) {
+        const pv = Number(document.querySelector(`[data-eap-sku-price="${ri}"]`)?.value || 0);
+        const sv = Number(document.querySelector(`[data-eap-sku-stock="${ri}"]`)?.value || 0);
+        if (!(pv >= floor && pv > 0 && sv > 0)) bad.push({ ri, pv, sv });
+      }
+      return bad;
+    }, { rows: skuTableMeta.rows, floor: minPrice });
+    if (postFillCheck.length > 0) {
+      emitResult({
+        ok: false,
+        code: 'PUBLISH_NOT_CONFIRMED',
+        stage: 'xhs_ark_sku_verification',
+        reason: `SKU 售价/库存读回校验未通过（${postFillCheck.length} 行异常），已拒绝提交`,
+      });
+      return;
     }
   }
 
@@ -472,7 +969,7 @@ async function main() {
       const cands = [
         j.product_id, j.productId, j.goods_id, j.goodsId, j.item_id, j.itemId, j.spu_id, j.spuId,
         j.data && (j.data.product_id || j.data.productId || j.data.goods_id || j.data.goodsId || j.data.item_id || j.data.itemId || j.data.spu_id),
-        j.data && j.data.data && (j.data.data.product_id || j.data.data.productId || j.data.data.goods_id || j.data.data.goodsId || j.data.data.item_id),
+        j.data && j.data.data && (j.data.data.product_id || j.data.data.productId || j.data.data.goods_id || j.data.data.goodsId || j.data.data.item_id || j.data.data.itemId || j.data.data.spu_id),
       ];
       for (const c of cands) {
         const s = String(c || '').trim();
@@ -530,6 +1027,17 @@ async function main() {
     } catch {}
   }).catch(() => {});
 
+  // 8.9 提交前确认「开售时间/上架设置」优先勾选「立刻开售 / 立即上架」（若存在且未选中）
+  await page.evaluate(() => {
+    const labels = Array.from(document.querySelectorAll('label, .d-radio, [role="radio"]'));
+    const immediate = labels.find((el) => /^(?:立刻开售|立即上架|审核通过后立即上架)$/.test(String(el.innerText || '').trim()) && el.offsetParent !== null);
+    if (immediate) {
+      const inp = immediate.querySelector('input[type="radio"]');
+      if (!inp || !inp.checked) immediate.click();
+    }
+  }).catch(() => {});
+  await sleep(250);
+
   // 9. Submit product listing
   emitLog(3, '正在提交上架小红书店铺商品…');
   const submitRes = await page.evaluate(() => {
@@ -568,11 +1076,17 @@ async function main() {
       const url = String(location.href || '');
       const txt = String(document.body?.innerText || '');
       const sn = window.__eapXhsProdPub || { ids: [], toasts: [] };
-      const errMatch = txt.match(/(?:提交失败|发布失败|请填写[^\n]{2,30}|不能为空|未填写[^\n]{2,20}|商品名称和商品[^\n]{0,40}重名)/);
+      // 仅扫描真实红字表单校验错误节点与错误 Toast，绝不把页面静态提示文案（「请填写...」）误判为提交失败
+      const errNodes = Array.from(document.querySelectorAll(
+        '.d-form-item-explain-error, .d-form-error, [class*="error-msg"], [class*="error-text"], .d-message-error, [role="alert"]:not([class*="info"])',
+      )).filter((el) => el.offsetParent !== null);
+      const nodeErr = errNodes
+        .map((el) => String(el.innerText || el.textContent || '').replace(/\s+/g, ' ').trim())
+        .find((t) => t.length >= 2 && t.length <= 80 && /(?:失败|不能为空|必填|请填写|请选择|请输入|重名|超过|不合法|格式)/.test(t)) || '';
       const errToast = (sn.toasts || []).find((t) => /提交失败|发布失败|不能为空|请填写|请选择|重名/.test(t));
-      const okToast = (sn.toasts || []).find((t) => /商品发布成功|发布成功|提交成功|已进入审核/.test(t));
-      const successUrl = /\/good\/success|good\/list|list\/auditing|app-item\/list/i.test(url);
-      const successText = /商品发布成功|商品创建成功|发布成功|提交成功|已进入审核/.test(txt);
+      const okToast = (sn.toasts || []).find((t) => /商品发布成功|发布成功|提交成功|已进入审核|已保存|已提交/.test(t));
+      const successUrl = /\/good\/success(?:[/?#]|$)|\/app-item\/list\//i.test(url);
+      const successText = /商品发布成功|商品创建成功|发布成功|提交成功|已进入审核|继续发布商品/.test(txt);
       const urlId = (url.match(/[?&](?:product_id|productId|goods_id|item_id|id)=([0-9a-f]{24}|\d{10,24})/i)
         || url.match(/\/([0-9a-f]{24})(?:$|[/?#])/i)
         || url.match(/(\d{12,24})/)
@@ -581,7 +1095,7 @@ async function main() {
       const apiId = (sn.ids || [])[0] || '';
       return {
         url,
-        errText: errToast || (errMatch ? errMatch[0] : ''),
+        errText: errToast || nodeErr,
         successUrl,
         successText,
         okToast: okToast || '',
@@ -589,12 +1103,12 @@ async function main() {
       };
     });
     finalUrl = st.url || finalUrl;
-    if (st.errText && !errText) errText = st.errText;
     if (st.id && !productId) productId = st.id;
     if (!successReceipt && (st.successUrl || st.successText || st.okToast)) {
       successReceipt = st.okToast || (st.successUrl ? 'success_url' : 'success_text');
     }
-    if (errText || (successReceipt && productId)) break;
+    if (st.errText && !errText && !successReceipt && !productId) errText = st.errText;
+    if ((errText && !successReceipt && !productId) || (successReceipt && productId)) break;
   }
 
   let proofImage = '';
@@ -605,7 +1119,7 @@ async function main() {
     }
   } catch {}
 
-  if (errText) {
+  if (errText && !successReceipt && !productId) {
     const snap = await safeSnapshot(page);
     emitResult({
       ok: false,
@@ -619,7 +1133,140 @@ async function main() {
     return;
   }
 
-  if (!successReceipt) {
+  // 无论成功提示是否一闪而过、也无论商品落在「售卖中 / 审核中 / 已下架」，只要未拿到真实 ID 就先按标题反查千帆列表
+  if (!productId) {
+    const matchTargetTitle = String(arkTitle || title || '').trim();
+    const lookupViaApi = async () => page.evaluate(async (rawTitle) => {
+      const norm = (s) => String(s || '').replace(/\s+/g, '').toLowerCase();
+      const target = norm(rawTitle);
+      const key8 = target.slice(0, 8);
+      const key6 = target.slice(0, 6);
+      const hexRe = /^([0-9a-f]{24}|\d{10,24})$/i;
+      const filters = [
+        { is_channel: false },
+        { card_type: 1, is_channel: false },
+        { card_type: 4, is_channel: false },
+        { card_type: 3, is_channel: false },
+        { card_type: 5, is_channel: false },
+        { card_type: 2, is_channel: false },
+        { card_type: 6, is_channel: false },
+        { card_type: 7, is_channel: false },
+      ];
+      for (const sf of filters) {
+        try {
+          const resp = await fetch('/api/edith/product/search_item_v2', {
+            method: 'POST',
+            credentials: 'include',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({
+              page_no: 1,
+              page_size: 20,
+              search_order: { sort_field: 'create_time', order: 'desc' },
+              search_filter: sf,
+            }),
+          });
+          if (!resp.ok) continue;
+          const j = await resp.json().catch(() => null);
+          const items = (j && j.data && Array.isArray(j.data.items)) ? j.data.items : [];
+          for (const it of items) {
+            const id = String(it.item_id || it.itemId || it.spu_id || it.spuId || '').trim();
+            if (!hexRe.test(id)) continue;
+            const name = norm(it.item_name || it.itemName || it.name || '');
+            if (!name) continue;
+            if (name === target || (key8 && name.includes(key8)) || (key6 && target.includes(name.slice(0, 8)))) {
+              return id;
+            }
+          }
+        } catch {}
+      }
+      return '';
+    }, matchTargetTitle).catch(() => '');
+
+    for (let attempt = 0; attempt < 3 && !productId; attempt += 1) {
+      if (attempt > 0) await sleep(2500);
+      productId = await lookupViaApi();
+    }
+
+    if (!productId) {
+      try {
+        await page.goto('https://ark.xiaohongshu.com/app-item/list/shelf', { timeout: 35000 });
+        await sleep(2500);
+        // 在商品列表页依次切「审核中 / 已下架 / 全部」Tab，拦截页面发出的列表响应并结合 DOM 反查
+        await page.evaluate(() => {
+          if (window.__eapAuditSniffed) return;
+          window.__eapAuditSniffed = true;
+          window.__eapAuditItems = [];
+          const pushBody = (txt) => {
+            try {
+              const j = JSON.parse(String(txt || ''));
+              const items = j && j.data && Array.isArray(j.data.items) ? j.data.items : [];
+              for (const it of items) window.__eapAuditItems.push(it);
+            } catch {}
+          };
+          const origF = window.fetch;
+          window.fetch = async function (...args) {
+            const res = await origF.apply(this, args);
+            try {
+              const u = typeof args[0] === 'string' ? args[0] : (args[0] && args[0].url) || '';
+              if (/search_item|item_list|goods_list|product/i.test(u)) res.clone().text().then(pushBody).catch(() => {});
+            } catch {}
+            return res;
+          };
+          const origO = XMLHttpRequest.prototype.open;
+          const origS = XMLHttpRequest.prototype.send;
+          XMLHttpRequest.prototype.open = function (m, u) { this.__eapU = String(u || ''); return origO.apply(this, arguments); };
+          XMLHttpRequest.prototype.send = function () {
+            const self = this;
+            this.addEventListener('load', function () {
+              if (/search_item|item_list|goods_list|product/i.test(self.__eapU || '')) pushBody(self.responseText);
+            });
+            return origS.apply(this, arguments);
+          };
+        });
+        for (const tabLabel of ['审核中', '已下架', '全部']) {
+          await page.evaluate((lbl) => {
+            const els = Array.from(document.querySelectorAll('[role="tab"], .d-tab-item, .d-tabs-header-item, button, span, div'));
+            const re = new RegExp(`^${lbl}(?:\\s*\\(\\d+\\)|\\s*\\d+)?$`);
+            const hitTab = els.find((el) => re.test(String(el.innerText || el.textContent || '').trim()) && el.offsetParent !== null);
+            if (hitTab) hitTab.click();
+          }, tabLabel);
+          await sleep(2500);
+          productId = await page.evaluate((rawTitle) => {
+            const norm = (s) => String(s || '').replace(/\s+/g, '').toLowerCase();
+            const target = norm(rawTitle);
+            const key8 = target.slice(0, 8);
+            const hexRe = /\b([0-9a-f]{24})\b/i;
+            for (const it of (window.__eapAuditItems || [])) {
+              const id = String(it.item_id || it.itemId || it.spu_id || it.spuId || '').trim();
+              const name = norm(it.item_name || it.itemName || it.name || '');
+              if (id && name && (name === target || (key8 && name.includes(key8)))) return id;
+            }
+            const rows = Array.from(document.querySelectorAll('tr, li, [class*="row"], [class*="item"], [class*="card"], a'));
+            for (const el of rows) {
+              const txt = norm(el.innerText || el.textContent || '');
+              if (!key8 || !txt.includes(key8)) continue;
+              const attr = [el.getAttribute('href'), el.getAttribute('data-id'), el.getAttribute('data-row-key'), el.getAttribute('data-key')].filter(Boolean).join(' ');
+              const rawTxt = String(el.innerText || el.textContent || '');
+              const m = attr.match(hexRe) || rawTxt.match(hexRe);
+              if (m) return m[1];
+              const link = el.querySelector && el.querySelector('a[href*="id="], a[href*="/good/"]');
+              if (link) {
+                const hm = String(link.getAttribute('href') || '').match(hexRe);
+                if (hm) return hm[1];
+              }
+            }
+            return '';
+          }, matchTargetTitle);
+          if (productId) break;
+        }
+      } catch {}
+    }
+    if (productId && !successReceipt) {
+      successReceipt = 'list_lookup_verified';
+    }
+  }
+
+  if (!successReceipt && !productId) {
     const snap = await safeSnapshot(page);
     emitResult({
       ok: false,
@@ -629,35 +1276,9 @@ async function main() {
       url: finalUrl || ARK_CREATE_URL,
       snapshot: snap,
       proofImage,
-      reason: '点击提交后未检测到千帆上架成功回执（成功页/成功提示/审核中），已拒绝误报上架成功',
+      reason: '点击提交后未检测到千帆上架成功回执，且列表反查未命中该商品，已拒绝误报上架成功',
     });
     return;
-  }
-
-  // 发布接口/URL 未带真实商品 ID 时，从「审核中」列表按商品标题反查真实 24 位十六进制 ID
-  if (!productId) {
-    try {
-      await page.goto('https://ark.xiaohongshu.com/app-item/list/auditing', { timeout: 35000 });
-      await sleep(4000);
-      productId = await page.evaluate((t) => {
-        const key = String(t || '').slice(0, 8);
-        const hexRe = /\b([0-9a-f]{24})\b/i;
-        const rows = Array.from(document.querySelectorAll('tr, li, [class*="row"], [class*="item"], [class*="card"], a'));
-        for (const el of rows) {
-          const txt = String(el.innerText || el.textContent || '');
-          if (!key || !txt.includes(key)) continue;
-          const attr = [el.getAttribute('href'), el.getAttribute('data-id'), el.getAttribute('data-row-key'), el.getAttribute('data-key')].filter(Boolean).join(' ');
-          const m = attr.match(hexRe) || txt.match(hexRe);
-          if (m) return m[1];
-          const link = el.querySelector && el.querySelector('a[href*="id="], a[href*="/good/"]');
-          if (link) {
-            const hm = String(link.getAttribute('href') || '').match(hexRe);
-            if (hm) return hm[1];
-          }
-        }
-        return '';
-      }, title);
-    } catch {}
   }
 
   if (!productId) {

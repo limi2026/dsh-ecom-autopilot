@@ -771,11 +771,21 @@ async function tryProtocolGenerate({ page, preflightCreditData = null, pagePrefs
       };
     } else {
       componentGenType = 'blend';
-      // 双参考图换背景时，主图(idx=0)给予更高保真权重(0.72)主导视角/光影/主体，
-      // 场景参考图(idx=1)降权至 0.35；多角度商品参考图(3+张)给予 0.62 权重完整还原商品各角度细节
-      const refStrength = (idx) => (uploadedRefs.length === 2
-        ? (idx === 0 ? 0.72 : 0.35)
-        : (uploadedRefs.length > 2 ? (idx === 0 ? 0.72 : 0.62) : 0.5));
+      // 权重分配：
+      // - 换产品（productSwapMode=true）：图1(idx=0)是含旧壳的案例场景底图，降权至 0.42（只保手势/构图/背景，不让旧壳颜色与磨砂质感带偏）；
+      //   图2(idx=1)是本品主参考图，提权至 0.85 强锁产品背板材质/颜色/镜头孔位；图3+(idx>=2)辅助角度图给 0.68
+      // - 换背景（默认）：图1(idx=0)商品原图 0.72，图2(idx=1)实拍场景图 0.35（多角度参考图 0.62）
+      const isProductSwap = Boolean(CONFIG.productSwapMode);
+      const refStrength = (idx) => {
+        if (isProductSwap && uploadedRefs.length >= 2) {
+          if (idx === 0) return 0.42;
+          if (idx === 1) return 0.85;
+          return 0.68;
+        }
+        return uploadedRefs.length === 2
+          ? (idx === 0 ? 0.72 : 0.35)
+          : (uploadedRefs.length > 2 ? (idx === 0 ? 0.72 : 0.62) : 0.5);
+      };
       const abilityList = uploadedRefs.map((ref, idx) => ({
         type: '',
         id: crypto.randomUUID(),
@@ -962,10 +972,14 @@ async function tryProtocolGenerate({ page, preflightCreditData = null, pagePrefs
   emitLog(2, `已提交任务 ${hid}，正在轮询获取高清原图…`);
 
   // 5. Poll /mweb/v1/get_history_by_ids until original full-res image item is ready
-  const timeoutMs = Math.max(Number(sel.waitTimeoutMs || 95000), 120000);
-  const deadline = Date.now() + timeoutMs;
+  // 0积分畅用队列在高峰期排队较久，默认给足 900s（15 分钟）轮询等待，避免提前超时
+  const minPollMs = enableUnlimited ? 900000 : 180000;
+  const timeoutMs = Math.max(Number(CONFIG.pollTimeoutMs || 0), Number(sel.waitTimeoutMs || 95000), minPollMs);
+  const pollStartAt = Date.now();
+  const deadline = pollStartAt + timeoutMs;
   let historyItems = [];
   let lastStatus = null;
+  let lastProgressLogAt = pollStartAt;
 
   let pollErrStreak = 0;
   while (Date.now() < deadline) {
@@ -992,6 +1006,11 @@ async function tryProtocolGenerate({ page, preflightCreditData = null, pagePrefs
     lastStatus = record?.task?.status ?? record?.status;
     historyItems = extractHistoryItems(record);
     if (historyItems.some((it) => it.urls.length > 0)) break;
+    if (Date.now() - lastProgressLogAt >= 30000) {
+      lastProgressLogAt = Date.now();
+      const waitedSec = Math.round((lastProgressLogAt - pollStartAt) / 1000);
+      emitLog(2, `即梦定妆图仍在生成中（已等待 ${waitedSec}s · status=${lastStatus ?? '排队中'}），继续等待成图…`);
+    }
     if (STATUS_FAILED.has(lastStatus)) {
       return {
         terminal: true,

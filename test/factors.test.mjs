@@ -1,0 +1,129 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {
+  computeCesScore,
+  recordFactorSignal,
+  selectPromptFactorsForInjection,
+  settleFactorsFromRaceMetrics,
+  toggleFactorLock,
+} from '../core/factors.mjs';
+
+test('prompt factors: n<3 stays observing (not injected), promotes to soft at n>=3 and hard at n>=8', () => {
+  let factors = [];
+  for (let i = 0; i < 2; i += 1) {
+    factors = recordFactorSignal(factors, {
+      scope: 'copy',
+      axis: 'title_hook',
+      label: '标题钩子·轻互动提问钩',
+      directive: '标题优先用轻互动提问钩',
+      outcome: 'win',
+      ctr: 12.5,
+    });
+  }
+  assert.equal(factors[0].status, 'observing');
+  assert.equal(selectPromptFactorsForInjection(factors, { scope: 'copy' }).positives.length, 0);
+
+  // 3rd win -> soft
+  factors = recordFactorSignal(factors, {
+    scope: 'copy',
+    axis: 'title_hook',
+    label: '标题钩子·轻互动提问钩',
+    outcome: 'win',
+    ctr: 13.1,
+  });
+  assert.equal(factors[0].status, 'soft');
+  assert.equal(selectPromptFactorsForInjection(factors, { scope: 'copy' }).positives.length, 1);
+
+  // Up to 8 wins -> hard
+  for (let i = 0; i < 5; i += 1) {
+    factors = recordFactorSignal(factors, {
+      scope: 'copy',
+      axis: 'title_hook',
+      label: '标题钩子·轻互动提问钩',
+      outcome: 'win',
+      ctr: 14.0,
+    });
+  }
+  assert.equal(factors[0].status, 'hard');
+  assert.equal(factors[0].polarity, 'positive');
+});
+
+test('prompt factors: 30-day half-life decay reduces stale signal weight', () => {
+  const t0 = Date.parse('2026-11-01T00:00:00Z');
+  const t30 = t0 + 30 * 86400000;
+  let factors = recordFactorSignal([], {
+    scope: 'copy',
+    axis: 'copy_style',
+    label: '短句口语',
+    outcome: 'win',
+    weight: 2,
+    nowMs: t0,
+  });
+  factors = recordFactorSignal(factors, {
+    scope: 'copy',
+    axis: 'copy_style',
+    label: '短句口语',
+    outcome: 'win',
+    weight: 1,
+    nowMs: t30,
+  });
+  // After 30 days, previous 2 decays to 1.0, plus new 1 = 2.0
+  assert.equal(factors[0].wins, 2);
+});
+
+test('prompt factors: market settlement is idempotent and attributes cover role + title hook from CTR/GPM', () => {
+  const profiles = [{
+    id: 'p1',
+    imageMeta: { 'back.jpg': { role: '上机背面' }, 'bare.jpg': { role: '裸壳图' } },
+  }];
+  const graphicNotes = [
+    { id: 'n1', baseProfileId: 'p1', images: ['back.jpg'], factorMeta: { titleHook: '原相机实拍反差钩', objection: '高清透背完全不泛白' } },
+    { id: 'n2', baseProfileId: 'p1', images: ['bare.jpg'], factorMeta: { titleHook: '质感显白种草钩', objection: '软边有弹性' } },
+  ];
+  const raceMetrics = [
+    { id: 'r1', contentType: 'note', noteId: 'n1', exposure: 500, browse: 75, ctr: 15.0, orders: 2, gmv: 79.6, daysOnline: 3, metricsSyncedAt: '2026-12-28T01:00:00Z' },
+    { id: 'r2', contentType: 'note', noteId: 'n2', exposure: 500, browse: 15, ctr: 3.0, orders: 0, gmv: 0, daysOnline: 3, metricsSyncedAt: '2026-12-28T01:00:00Z' },
+  ];
+
+  let factors = settleFactorsFromRaceMetrics([], { raceMetrics, graphicNotes, profiles });
+  const coverBack = factors.find((f) => f.label === '封面·上机背面');
+  const coverBare = factors.find((f) => f.label === '封面·裸壳图');
+  assert.ok(coverBack && coverBack.wins > 0);
+  assert.ok(coverBare && coverBare.losses > 0);
+
+  // Second settlement with same raceMetrics must NOT double count
+  const prevWins = coverBack.wins;
+  factors = settleFactorsFromRaceMetrics(factors, { raceMetrics, graphicNotes, profiles });
+  assert.equal(factors.find((f) => f.label === '封面·上机背面').wins, prevWins);
+});
+
+test('prompt factors: selectPromptFactorsForInjection caps at Top-3 positive + Top-3 negative and honors pin/ban locks', () => {
+  let factors = [];
+  for (let i = 1; i <= 5; i += 1) {
+    factors = recordFactorSignal(factors, { scope: 'copy', axis: 'copy_style', label: `正因子${i}`, directive: `正向做法${i}`, outcome: 'win', weight: 1 });
+    factors = toggleFactorLock(factors, factors[0].id, 'pin');
+  }
+  for (let i = 1; i <= 5; i += 1) {
+    factors = recordFactorSignal(factors, { scope: 'copy', axis: 'copy_style', label: `负因子${i}`, directive: `避坑雷区${i}`, outcome: 'loss', weight: 1 });
+    factors = toggleFactorLock(factors, factors[0].id, 'ban');
+  }
+  const slice = selectPromptFactorsForInjection(factors, { scope: 'copy', maxPositive: 3, maxNegative: 3, maxChars: 150 });
+  assert.equal(slice.positives.length, 3);
+  assert.equal(slice.negatives.length, 3);
+  assert.ok(slice.promptBlock.includes('正向因子'));
+  assert.ok(slice.promptBlock.includes('避坑因子'));
+  assert.ok(slice.appliedFactorIds.length <= 6);
+});
+
+test('prompt factors: CES score (likes*1 + saves*1 + comments*4 + shares*4) settles cold-start win without orders', () => {
+  assert.equal(computeCesScore({ likes: 3, saves: 2, comments: 2, shares: 1 }), 17);
+  const graphicNotes = [
+    { id: 'n_ces', baseProfileId: 'p1', images: ['back.jpg'], factorMeta: { titleHook: '数字反直觉买点钩', coverRole: '上机背面' } },
+  ];
+  const raceMetrics = [
+    { id: 'r_ces', contentType: 'note', noteId: 'n_ces', exposure: 100, browse: 12, ctr: 0, likes: 3, saves: 2, comments: 2, shares: 1, orders: 0, gmv: 0, daysOnline: 1, metricsSyncedAt: '2026-12-28T04:00:00Z' },
+  ];
+  const factors = settleFactorsFromRaceMetrics([], { raceMetrics, graphicNotes, profiles: [] });
+  const hookFac = factors.find((f) => f.label === '标题钩子·数字反直觉买点钩');
+  assert.ok(hookFac && hookFac.wins > 0 && hookFac.avgCes === 17);
+});

@@ -60,6 +60,16 @@ async function main() {
       return Number.isFinite(n) ? n : 0;
     };
 
+    const toRatePct = (v) => {
+      if (v === undefined || v === null || v === '') return 0;
+      const rawStr = String(v).trim();
+      const hasPct = rawStr.includes('%');
+      const n = Number(rawStr.replace(/[^0-9.-]/g, ''));
+      if (!Number.isFinite(n) || n <= 0) return 0;
+      const pct = (!hasPct && n <= 1) ? (n * 100) : n;
+      return Math.min(100, Math.round(pct * 100) / 100);
+    };
+
     const byId = new Map();
     const upsert = (raw) => {
       const id = String(raw.id || raw.note_id || raw.noteId || '').trim();
@@ -73,6 +83,7 @@ async function main() {
         title,
         exposure: 0,
         browse: 0,
+        ctr: 0,
         clicks: 0,
         likes: 0,
         saves: 0,
@@ -84,6 +95,7 @@ async function main() {
       };
       const imp = toNum(raw.imp_count ?? raw.impression ?? raw.exposure ?? raw.expose_count);
       const read = toNum(raw.read_count ?? raw.view_count ?? raw.views ?? raw.click_count);
+      const rawCtr = toRatePct(raw.coverClickRate ?? raw.cover_click_rate ?? raw.click_rate ?? raw.ctr ?? raw.imp_click_rate);
       const goodsClicks = toNum(raw.goods_click_cnt ?? raw.goods_click_count ?? raw.goodsClickCount ?? raw.product_click_cnt ?? raw.product_clicks);
       const likes = toNum(raw.like_count ?? raw.likes);
       const favs = toNum(raw.fav_count ?? raw.collect_count ?? raw.collected_count ?? raw.saves);
@@ -91,13 +103,18 @@ async function main() {
       const shares = toNum(raw.share_count ?? raw.shares);
       const orders = toNum(raw.order_count ?? raw.orders ?? raw.pay_order_cnt);
       const gmv = toNum(raw.gmv ?? raw.pay_gmv ?? raw.order_amount);
+      const nextExp = Math.max(Number(prev.exposure) || 0, imp);
+      const nextBrowse = Math.max(Number(prev.browse) || 0, read);
+      const derivedCtr = (nextExp > 0 && nextBrowse > 0) ? Math.min(100, Math.round((nextBrowse / nextExp) * 10000) / 100) : 0;
+      const nextCtr = rawCtr > 0 ? rawCtr : (Number(prev.ctr) > 0 ? Number(prev.ctr) : derivedCtr);
       byId.set(key, {
         ...prev,
         xhsNoteId: id || prev.xhsNoteId,
         title: title || prev.title,
         // 曝光只认 imp_count；read_count 是观看（browse 代理指标），绝不冒充曝光或商品点击
-        exposure: Math.max(Number(prev.exposure) || 0, imp),
-        browse: Math.max(Number(prev.browse) || 0, read),
+        exposure: nextExp,
+        browse: nextBrowse,
+        ctr: nextCtr,
         clicks: Math.max(Number(prev.clicks) || 0, goodsClicks),
         likes: Math.max(Number(prev.likes) || 0, likes),
         saves: Math.max(Number(prev.saves) || 0, favs),
@@ -174,22 +191,21 @@ async function main() {
     emitLog(3, `笔记数据接口全部未命中，无法判定账号是否有笔记：${errorText || '无可用接口返回'}`);
   }
 
-  // 2. 千帆（ark）页面内同源取数：goods-note/list 实测可给出观看/点赞/收藏/评论/分享/挂车成交
+  // 2. 千帆（ark）页面内同源取数：goods-note/list 实测可给出真实 note_id + 观看/点赞/收藏/评论/分享/挂车成交
   let arkEnriched = false;
   let arkNoteCount = 0;
   if (CONFIG && CONFIG.enableArkEnrich !== false) {
     try {
-      const pages = await task.pages();
-      let arkPage = null;
-      for (const info of pages || []) {
-        const p = task.page(info.label);
-        const u = await p.url().catch(() => '');
-        if (u && u.includes('ark.xiaohongshu.com') && !u.includes('/login')) {
-          arkPage = p;
-          break;
+      const arkPage = await getOrOpenDomainPage(task, 'ark.xiaohongshu.com', ARK_HOME);
+      try {
+        const curArkUrl = await arkPage.url().catch(() => '');
+        if (!curArkUrl || !curArkUrl.includes('ark.xiaohongshu.com')) {
+          await arkPage.goto(ARK_HOME, { timeout: 25000 });
+          await new Promise((r) => setTimeout(r, 1800));
         }
-      }
-      if (arkPage) {
+      } catch {}
+      const arkUrlNow = await arkPage.url().catch(() => '');
+      if (arkPage && arkUrlNow.includes('ark.xiaohongshu.com') && !arkUrlNow.includes('/login')) {
         const arkRes = await arkPage.evaluate(async () => {
           try {
             const r = await fetch('/api/edith/goods-note/list?page_num=1&page_size=50', { credentials: 'include' });
@@ -206,19 +222,28 @@ async function main() {
         arkNoteCount = arkItems.length;
         if (arkItems.length > 0) {
           arkEnriched = true;
-          const byId = new Map(creatorData.records.map((r) => [r.xhsNoteId, r]));
+          const normTitle = (t) => String(t || '').replace(/\s+/g, '').trim().slice(0, 24);
+          const byId = new Map(creatorData.records.filter((r) => r.xhsNoteId).map((r) => [r.xhsNoteId, r]));
+          const byTitle = new Map(creatorData.records.filter((r) => !r.xhsNoteId && r.title).map((r) => [normTitle(r.title), r]));
           for (const a of arkItems) {
             const nid = String(a.note_id || a.noteId || a.id || '').trim();
             if (!nid) continue;
-            let rec = byId.get(nid);
-            if (!rec) {
+            const aTitle = String(a.note_title || a.title || '').trim();
+            let rec = byId.get(nid) || (aTitle ? byTitle.get(normTitle(aTitle)) : null);
+            if (rec) {
+              if (!rec.xhsNoteId) {
+                rec.xhsNoteId = nid;
+                byId.set(nid, rec);
+              }
+            } else {
               rec = {
                 contentType: 'note',
                 platform: 'xhs',
                 xhsNoteId: nid,
-                title: String(a.note_title || a.title || '').trim(),
+                title: aTitle,
                 exposure: 0,
                 browse: 0,
+                ctr: 0,
                 clicks: 0,
                 likes: 0,
                 saves: 0,
@@ -233,6 +258,20 @@ async function main() {
             }
             // browse_num 只作为「观看」单独存放，绝不冒充曝光
             rec.browse = Math.max(Number(rec.browse) || 0, Number(a.browse_num ?? a.browse_count ?? 0) || 0);
+            const rawArkCtr = a.cover_click_rate ?? a.coverClickRate ?? a.click_rate ?? a.ctr ?? 0;
+            const parsedArkCtr = (() => {
+              const s = String(rawArkCtr ?? '').trim();
+              if (!s) return 0;
+              const n = Number(s.replace(/[^0-9.-]/g, ''));
+              if (!Number.isFinite(n) || n <= 0) return 0;
+              const pct = (!s.includes('%') && n <= 1) ? (n * 100) : n;
+              return Math.min(100, Math.round(pct * 100) / 100);
+            })();
+            if (parsedArkCtr > 0) {
+              rec.ctr = parsedArkCtr;
+            } else if (!(Number(rec.ctr) > 0) && Number(rec.exposure) > 0 && Number(rec.browse) > 0) {
+              rec.ctr = Math.min(100, Math.round((Number(rec.browse) / Number(rec.exposure)) * 10000) / 100);
+            }
             rec.clicks = Math.max(Number(rec.clicks) || 0, Number(a.goods_click_cnt ?? a.goods_click_count ?? a.product_click_cnt ?? a.product_clicks ?? 0) || 0);
             rec.likes = Math.max(Number(rec.likes) || 0, Number(a.like_num ?? a.like_count ?? 0) || 0);
             rec.saves = Math.max(Number(rec.saves) || 0, Number(a.collect_num ?? a.collect_count ?? 0) || 0);
@@ -244,7 +283,7 @@ async function main() {
               const ms = Number(a.publish_time);
               rec.publishedAt = Number.isFinite(ms) && ms > 1e12 ? new Date(ms).toISOString() : String(a.publish_time);
             }
-            if (!rec.title && a.note_title) rec.title = String(a.note_title);
+            if (!rec.title && aTitle) rec.title = aTitle;
           }
           creatorData.sources.push(`ark(goods-note/list:${arkItems.length})`);
           emitLog(2, `千帆后台已同步 ${arkItems.length} 条笔记指标（观看/点赞/收藏/评论/分享/挂车成交）`);

@@ -76,7 +76,12 @@ export function sanitizeBannedWords(text = '', extraRedlines = []) {
   placeholders.forEach((orig, idx) => {
     out = out.split(`__SAFE_ORD_${idx}__`).join(orig);
   });
-  return out.replace(/\s{2,}/g, ' ').trim();
+  return out
+    .replace(/\r\n/g, '\n')
+    .replace(/[ \t]{2,}/g, ' ')
+    .replace(/[ \t]*\n[ \t]*/g, '\n')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim();
 }
 
 export function assertNoBannedWords(text, fieldLabel = '文案', extraRedlines = []) {

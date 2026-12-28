@@ -555,9 +555,11 @@ function pickVideoModel(rawCatalog, wantedKey, wantedDuration = 5, wantedRatio =
   };
 }
 
-function extractVideoInfo(record) {
+function extractVideoInfo(record, expectedItemId = '') {
+  const wantId = String(expectedItemId || '').trim();
   for (const item of (record?.item_list || [])) {
     const itemId = String(item?.common_attr?.id || item?.id || '').trim();
+    if (wantId && itemId !== wantId) continue;
     const video = item?.video || {};
     const url = video?.transcoded_video?.origin?.video_url
       || video?.play_url
@@ -567,6 +569,24 @@ function extractVideoInfo(record) {
     if (typeof url === 'string' && url.length > 0) return { itemId, url };
   }
   return { itemId: '', url: '' };
+}
+
+function findHistoryRecordById(pollData, targetHistoryId) {
+  const tid = String(targetHistoryId || '').trim();
+  if (!tid || !pollData || typeof pollData !== 'object') return null;
+  const direct = pollData[tid];
+  if (direct && typeof direct === 'object') {
+    const did = String(direct?.history_record_id || direct?.id || direct?.history_id || direct?.task?.history_record_id || '').trim();
+    if (!did || did === tid) return direct;
+  }
+  if (Array.isArray(pollData.history_list)) {
+    const matched = pollData.history_list.find((r) => {
+      const rid = String(r?.history_record_id || r?.id || r?.history_id || r?.task?.history_record_id || '').trim();
+      return Boolean(rid) && rid === tid;
+    });
+    if (matched) return matched;
+  }
+  return null;
 }
 
 async function readJimengVideoPrefs(page) {
@@ -610,7 +630,8 @@ async function fetchWatermarkFreeVideoUrl(page, itemId) {
       },
       { da_version: DRAFT_VERSION, web_version: WEB_VERSION },
     );
-    const info = extractVideoInfo(data);
+    // 严格按 itemId 精确匹配，严禁盲取 item_list[0] 导致串存其他队列任务的成品视频
+    const info = extractVideoInfo(data, itemId);
     return info.url || '';
   } catch {
     return '';
@@ -895,20 +916,30 @@ async function run() {
       emitLog(2, `即梦进度查询瞬时异常（${String(pollErr?.message || pollErr).slice(0, 80)}），保留任务 ID ${historyId} 下轮继续轮询…`);
       break;
     }
-    const record = pollData?.[historyId] || pollData?.history_list?.[0];
+    // 严格按 historyId 匹配记录，严禁盲取 history_list[0] 导致拉回其他队列任务的成品视频
+    const record = findHistoryRecordById(pollData, historyId);
+    if (!record) {
+      if (resumeHistoryId && Date.now() >= deadline) break;
+      continue;
+    }
     const st = record?.task?.status ?? record?.status;
     lastStatus = st;
     videoInfo = extractVideoInfo(record);
     if (videoInfo.url) break;
     if (STATUS_FAILED.has(st)) {
+      const failCode = String(record?.fail_code ?? record?.task?.fail_code ?? '').trim();
       const failMsg = String(record?.fail_starling_message || record?.fail_msg || record?.errmsg || '').trim();
+      const isCancelled = failCode === '7000000' || /生成已取消|已取消|cancel/i.test(failMsg);
       emitResult({
         ok: false,
-        code: 'VIDEO_GEN_FAILED',
+        code: isCancelled ? 'VIDEO_GEN_CANCELLED' : 'VIDEO_GEN_FAILED',
         historyId,
         status: st,
+        failCode,
         stage: 'jimeng_video_poll',
-        reason: `即梦视频生成失败或被拦截（status=${st}${record?.fail_code ? ` fail_code=${record.fail_code}` : ''}${failMsg ? `：${failMsg}` : ''}）`,
+        reason: isCancelled
+          ? `即梦生成已取消（status=${st}${failCode ? ` fail_code=${failCode}` : ''}${failMsg ? `：${failMsg}` : ''}）`
+          : `即梦视频生成失败或被拦截（status=${st}${failCode ? ` fail_code=${failCode}` : ''}${failMsg ? `：${failMsg}` : ''}）`,
       });
       return;
     }
@@ -967,6 +998,7 @@ async function run() {
     ok: true,
     mode: 'jimeng_video_protocol',
     historyId,
+    itemId: videoInfo.itemId || '',
     sourceMode,
     model: picked.modelKey,
     modelName: picked.modelName,
