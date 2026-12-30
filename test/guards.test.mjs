@@ -216,3 +216,36 @@ test('防风控单日上架/下架熔断上限', () => {
     (err) => err instanceof GuardError && err.code === 'DAILY_QUOTA_EXCEEDED',
   );
 });
+
+test('商品标题生成严禁出现未选中的材质工艺标签', async () => {
+  const { polishProductCopy, stripUnselectedCraftFromTitle } = await import('../core/drafting.mjs');
+  const selectedTags = [
+    '透明软边', '高级感', '镜头加高', '透黑', '软壳', '简约干净',
+    '苹果18promax', '苹果18pm', 'iphone18promax',
+  ];
+
+  // 1) 无 LLM 走本地兜底：严禁自动回退成未选中的「软边硬背」
+  const fallbackRes = await polishProductCopy({
+    dshCtx: null,
+    field: 'title',
+    title: '透黑手机壳适用苹果18promax高级感软边硬背透明壳',
+    tags: selectedTags,
+    profile: {
+      specs: [{ model: 'iPhone 18 Pro Max', color: '透黑' }],
+      styles: ['高级感'],
+      attributes: [{ name: '材质', value: 'TPU软边+PC硬背' }],
+    },
+  });
+  assert.equal(fallbackRes.ok, true);
+  assert.equal(/软边硬背|硬背|硅胶|全包防摔|裸机感|肤感/.test(fallbackRes.title), false, `兜底标题不应含未选材质词: ${fallbackRes.title}`);
+  assert.equal(/透黑/.test(fallbackRes.title), true);
+
+  // 2) 后置硬锁：即使模型误输出未选中的「软边硬背」「硅胶」「全包防摔」，也必须剔除，同时保留已选「软壳」「镜头加高」
+  const stripped = stripUnselectedCraftFromTitle(
+    '透黑手机壳适用苹果18promax高级感软边硬背硅胶全包防摔软壳镜头加高透明壳',
+    selectedTags,
+  );
+  assert.equal(/软边硬背|硬背|硅胶|全包防摔|裸机感|肤感/.test(stripped), false, `后置过滤后不应含未选材质词: ${stripped}`);
+  assert.equal(/软壳/.test(stripped), true, `已选「软壳」应保留: ${stripped}`);
+  assert.equal(/镜头加高/.test(stripped), true, `已选「镜头加高」应保留: ${stripped}`);
+});

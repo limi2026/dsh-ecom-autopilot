@@ -6206,6 +6206,33 @@ function normalizeProductTags(raw = []) {
   return out;
 }
 
+const PRODUCT_CRAFT_PRESET_TAGS = ['软边硬背', '软壳', '硅胶', '全包防摔', '裸机感', '肤感', '镜头加高'];
+
+function getUnselectedCraftPresetTags(selectedTags = []) {
+  const clean = normalizeProductTags(selectedTags);
+  if (clean.length === 0) return [];
+  const joined = clean.join(' ').toLowerCase();
+  return PRODUCT_CRAFT_PRESET_TAGS.filter((preset) => !joined.includes(preset.toLowerCase()));
+}
+
+export function stripUnselectedCraftFromTitle(title = '', selectedTags = []) {
+  const unselected = getUnselectedCraftPresetTags(selectedTags);
+  if (unselected.length === 0) return String(title || '').trim();
+  const cleanTags = normalizeProductTags(selectedTags);
+  const tagJoined = cleanTags.join(' ');
+  let out = String(title || '');
+  const banned = [...unselected];
+  if (unselected.includes('软边硬背') && !/硬背/.test(tagJoined)) {
+    banned.push('硬背');
+  }
+  banned.sort((a, b) => b.length - a.length);
+  for (const term of banned) {
+    if (!term) continue;
+    out = out.split(term).join('');
+  }
+  return out.trim();
+}
+
 /**
  * Product card title & layered tag AI regeneration (0-modal, inline action).
  * - field === 'title': generates high-conversion compact title (≤60 display units) following
@@ -6235,15 +6262,26 @@ export async function polishProductCopy({
   const factBlob = `${origTitle} ${origTags.join(' ')} ${specColors.join(' ')} ${attrs.join(' ')}`;
   const hasMagnetic = /磁吸|magsafe/i.test(factBlob);
 
+  const unselectedCrafts = getUnselectedCraftPresetTags(origTags);
+  const safePromptTitle = safeField === 'title' && unselectedCrafts.length > 0
+    ? stripUnselectedCraftFromTitle(origTitle, origTags)
+    : origTitle;
+  const safePromptAttrs = safeField === 'title' && unselectedCrafts.length > 0
+    ? attrs.filter((a) => !unselectedCrafts.some((term) => a.includes(term)) && !(unselectedCrafts.includes('软边硬背') && /硬背/.test(a)))
+    : attrs;
+
   const fieldInstruction = safeField === 'title'
     ? [
       '【本次任务】只重新生成「商品卡标题」字段，返回 JSON：{"title":"..."}。',
       '【标题结构规范（严格遵守）】',
       '- 按「颜色 + 产品 + 适用机型 + 风格 + 人群/次机型 + 材质工艺 + 款式」紧凑拼装，无多余空格与标点。',
-      '- 参考范例：勃艮第红手机壳适用苹果18promax高级感17PM软边硬背透明壳',
+      '- 结构参考：颜色+手机壳+适用机型+风格+次机型+已选材质工艺+款式（所有词必须来自当前商品真实规格与【当前标签】）。',
+      unselectedCrafts.length > 0
+        ? `- 【材质工艺硬锁】标题中的材质工艺词只能使用【当前标签】里已选中的词，绝对禁止出现未选中的材质标签：${unselectedCrafts.join(' / ')}。`
+        : '',
       '- 长度严格控制在 24~30 个汉字（≤60 字符单位，汉字算 2 单位，英文数字算 1 单位），不要截断半个词。',
       '- 尽量与原标题拉开措辞差异，提升小红书/抖店搜索覆盖与点击转化，但绝不能编造商品不存在的属性。',
-    ].join('\n')
+    ].filter(Boolean).join('\n')
     : safeField === 'tags'
       ? [
         '【本次任务】只重新生成「商品精准分层标签」字段（6~10 个，不超过 12 个，不带 # 号），返回 JSON：{"tags":["标签1","标签2",...]}。',
@@ -6269,12 +6307,15 @@ export async function polishProductCopy({
 
   const userPrompt = [
     `【商品类目】${category}`,
-    `【当前标题】${origTitle || '（空）'}`,
+    `【当前标题】${safePromptTitle || '（空）'}`,
     `【当前标签】${origTags.length ? origTags.join(' / ') : '（空）'}`,
+    safeField === 'title' && unselectedCrafts.length > 0
+      ? `【严禁出现的未选材质词】${unselectedCrafts.join('、')}`
+      : '',
     specModels.length ? `【规格型号】${specModels.join('、')}` : '',
     specColors.length ? `【规格颜色】${specColors.join('、')}` : '',
     styles.length ? `【商品风格】${styles.join('、')}` : '',
-    attrs.length ? `【规格参数】${attrs.join('；')}` : '',
+    safePromptAttrs.length ? `【规格参数】${safePromptAttrs.join('；')}` : '',
     '请直接输出重新生成后的 JSON：',
   ].filter(Boolean).join('\n');
 
@@ -6301,7 +6342,7 @@ export async function polishProductCopy({
 
   if (parsed && typeof parsed === 'object') {
     const rawNextTitle = (safeField === 'title' || safeField === 'all') && parsed.title
-      ? sanitizeProductTitle(parsed.title)
+      ? sanitizeProductTitle(stripUnselectedCraftFromTitle(parsed.title, origTags))
       : origTitle;
     const nextTitle = rawNextTitle || origTitle;
     const rawNextTags = (safeField === 'tags' || safeField === 'all') && (Array.isArray(parsed.tags) || typeof parsed.tags === 'string')
@@ -6358,9 +6399,15 @@ export async function polishProductCopy({
       .replace(/\s+/g, '')
       .replace(/promax/i, 'PM')
       .replace(/pro/i, 'Pro');
-    const craft = origTags.filter((t) => /(软边硬背|软壳|硅胶|全包防摔|裸机感|肤感|镜头加高|超薄|高透)/.test(t)).slice(0, 2).join('') || '软边硬背';
+    const craft = origTags
+      .filter((t) => /(软边硬背|软壳|硅胶|全包防摔|裸机感|肤感|镜头加高|透明软边|软边|硬壳|磨砂|超薄|高透|不发黄)/.test(t))
+      .slice(0, 2)
+      .join('');
     const shell = origTags.some((t) => /高透|透明/.test(t)) ? '透明壳' : '保护套';
-    const candidate = sanitizeProductTitle(`${color}手机壳适用${primaryModel}${style}${altModel}${craft}${shell}`);
+    const candidate = sanitizeProductTitle(stripUnselectedCraftFromTitle(
+      `${color}手机壳适用${primaryModel}${style}${altModel}${craft}${shell}`,
+      origTags,
+    ));
     return candidate || origTitle;
   })();
 

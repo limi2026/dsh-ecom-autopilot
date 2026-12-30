@@ -1,10 +1,16 @@
 {
   "name": "dsh-ecom-autopilot",
-  "version": "1.2.3",
+  "version": "1.2.4",
   "private": false,
   "type": "module",
   "description": "电商 AI 自运营系统（Harness 版）：多载体闭环（商品卡 / 带货图文 / 带货视频：生成 → 发布 → 赛马 → 清理复刻），零重型依赖，含本地风控硬锁、纯读写 MCP 工具、原生 DSH 预设与 oil-ui 极简工作台。",
-  "keywords": ["dsh-plugin", "dsh", "deepseek-harness", "ecommerce", "mcp"],
+  "keywords": [
+    "dsh-plugin",
+    "dsh",
+    "deepseek-harness",
+    "ecommerce",
+    "mcp"
+  ],
   "repository": {
     "type": "git",
     "url": "https://github.com/limi2026/dsh-ecom-autopilot.git"
@@ -47,7 +53,9 @@
     },
     "client": {
       "platform": "web",
-      "inject": ["@deepseek-ai/dsh-client-ui-slots"]
+      "inject": [
+        "@deepseek-ai/dsh-client-ui-slots"
+      ]
     }
   },
   "peerDependencies": {
