@@ -636,7 +636,22 @@ export function createHttpHandler({ store, service, runner = null, selectorsStor
       }
       if (method === 'POST' && route === '/notes') {
         const body = await readJson(req);
-        sendJson(res, 200, { ok: true, data: service.upsertGraphicNote(body) });
+        let prevNote = null;
+        if (body && body.id && typeof service.getFullState === 'function') {
+          try {
+            const stBefore = service.getFullState();
+            prevNote = (stBefore.graphicNotes || []).find((n) => n && n.id === body.id) || null;
+          } catch {}
+        }
+        const saved = service.upsertGraphicNote(body);
+        if (prevNote && saved && typeof service.recordNoteImplicitFeedback === 'function') {
+          const titleChanged = typeof body.title === 'string' && body.title.trim() !== String(prevNote.title || '').trim();
+          const bodyChanged = typeof body.body === 'string' && body.body.trim() !== String(prevNote.body || '').trim();
+          if (titleChanged || bodyChanged) {
+            try { service.recordNoteImplicitFeedback(saved.id, 'loss', '详情页手动改文案', 0.45); } catch {}
+          }
+        }
+        sendJson(res, 200, { ok: true, data: saved });
         return;
       }
       if (method === 'POST' && route === '/notes/restore') {

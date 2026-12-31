@@ -9,6 +9,8 @@ import {
   assertNoSevenDayDuplicate,
   assertNoVideoFiles,
   assertQueueItemConsistency,
+  checkBannedWords,
+  sanitizeBannedWords,
 } from '../core/guards.mjs';
 import { todayDateString } from '../core/models.mjs';
 
@@ -287,4 +289,83 @@ test('小红书笔记文案守卫：自动剥离低效泛问并补齐高评论�
   });
   assert.equal(/透明|透黑|软边硬背/.test(res3.body), false, `磨砂软壳补齐的钩子严禁杜撰透明/透黑/软边硬背: ${res3.body}`);
   assert.equal(res3.hashtags.some((t) => /透明|不发黄|软边硬背|透黑/.test(t)), false, `磨砂软壳标签严禁含透明/软边硬背/透黑: ${res3.hashtags.join(',')}`);
+});
+
+test('系统全类别文案提示词配置：目录完整、持久化归一化与自定义注入', async () => {
+  const { COPY_PROMPT_CATALOG, normalizeCopyPrompts, buildUnifiedXhsCopyPromptGuide } = await import('../core/drafting.mjs');
+  const keys = COPY_PROMPT_CATALOG.map((x) => x.key);
+  assert.deepEqual(keys, [
+    'liveNoteCopy',
+    'videoNoteCopy',
+    'notePolishCopy',
+    'productTitleCopy',
+    'productTagsCopy',
+    'carrierCopy',
+  ]);
+  for (const item of COPY_PROMPT_CATALOG) {
+    assert.ok(item.label && item.desc && item.defaultPrompt.length > 20);
+  }
+  const liveDef = COPY_PROMPT_CATALOG.find((x) => x.key === 'liveNoteCopy').defaultPrompt;
+  const normalized = normalizeCopyPrompts({
+    liveNoteCopy: liveDef,
+    videoNoteCopy: '  每篇必须突出秋冬暖调氛围，不超过60字  ',
+    productTitleCopy: '自定义标题规则',
+  });
+  assert.equal(normalized.liveNoteCopy, '', '与内置默认一致时应归一化为空串');
+  assert.equal(normalized.videoNoteCopy, '每篇必须突出秋冬暖调氛围，不超过60字');
+  assert.equal(normalized.productTitleCopy, '自定义标题规则');
+  const guide = buildUnifiedXhsCopyPromptGuide({ isVideoNote: true, customPrompt: normalized.videoNoteCopy });
+  assert.ok(guide.includes('用户自定义文案生成提示词'));
+  assert.ok(guide.includes('每篇必须突出秋冬暖调氛围'));
+});
+
+test('标题字素安全截断防乱码与错别字/字面换行纠偏', async () => {
+  const { clampNoteTitleGraphemes, sanitizeOrderDrivenNoteCopy } = await import('../core/drafting.mjs');
+
+  // 1) 超长含 4 字节 emoji / 复合 emoji 标题截断绝不产生 \uFFFD 乱码
+  const t1 = clampNoteTitleGraphemes('别乱买太厚的！18pro勃艮第红好通透🥹❤️', 20);
+  assert.equal(t1.includes('\uFFFD'), false, `不应含乱码替换符: ${t1}`);
+  const t2 = clampNoteTitleGraphemes('刚提一万块的18PM勃艮第红！第一只壳别掉价✨', 20);
+  assert.equal(t2.includes('\uFFFD'), false);
+  assert.ok(t2.endsWith('！'), `超长应优先在标点处完整收口: ${t2}`);
+
+  // 2) 自动纠偏错别字「勃第红」→「勃艮第红」（含 title/body/hashtags）与字面 \n → 真实换行
+  const res = sanitizeOrderDrivenNoteCopy({
+    title: '18PM勃第红上机太显贵✨',
+    body: '第一句显贵显白。\\n第二句勃第红配灰大衣绝了。\\n刚拿到18PM勃第红的姐妹举手🙋，你们第一只壳配的啥色？',
+    hashtags: ['苹果18手机壳', '勃第红', 'iPhone18promax手机壳'],
+    profile: { title: '勃艮第红手机壳适用苹果18promax磨砂全包', sellingPoints: ['勃艮第红', '磨砂全包'] },
+  });
+  assert.equal(/勃第红/.test(res.title), false);
+  assert.equal(res.title.includes('勃艮第红'), true);
+  assert.equal(/勃第红/.test(res.body), false);
+  assert.equal(res.body.includes('\\n'), false);
+  assert.equal(res.body.includes('\n'), true);
+  assert.equal(res.hashtags.some((t) => /勃第红/.test(t)), false);
+  assert.equal(res.hashtags.includes('勃艮第红'), true);
+});
+
+test('日常序数「第一只壳」不被误删、叠词纠偏、低档次口头禅清理与跨代标签拦截', async () => {
+  const { sanitizeOrderDrivenNoteCopy } = await import('../core/drafting.mjs');
+  // 1) 「第一只壳」等日常序数保留，广告法极限词「全网第一」仍被拦截
+  assert.equal(sanitizeBannedWords('你们第一只壳配的啥色？'), '你们第一只壳配的啥色？');
+  assert.equal(checkBannedWords('全网第一手机壳').ok, false);
+
+  // 2) 叠词「勃艮第红酒红」纠偏、平价口头禅清理、跨代标签 iPhone17pro手机壳 拦截
+  const res = sanitizeOrderDrivenNoteCopy({
+    title: '刚提18PM酒红色，第一只壳得配得上✨',
+    body: '新机勃艮第红酒红好显白，套着不显厚，单手回消息顺手❤️\n刚拿到18PM勃艮第红的姐妹举手🙋，你们第一只壳配的啥色？',
+    hashtags: ['苹果18手机壳', 'iPhone17pro手机壳', '勃艮第红', '显白手机壳'],
+    profile: {
+      title: '勃艮第红按键独立包覆极简手机壳',
+      sellingPoints: ['iPhone18ProMax', 'iPhone18Pro', '勃艮第红', '极简风', '高级感'],
+      specs: [{ model: 'iPhone18ProMax', color: '勃艮第红' }],
+    },
+  });
+  assert.equal(res.title.includes('第一只壳'), true);
+  assert.equal(res.body.includes('第一只壳'), true);
+  assert.equal(res.body.includes('勃艮第红酒红'), false);
+  assert.equal(res.body.includes('勃艮第酒红'), true);
+  assert.equal(/单手回消息|套着不显厚/.test(res.body), false, `应清理平价口头禅: ${res.body}`);
+  assert.equal(res.hashtags.includes('iPhone17pro手机壳'), false, `跨代标签应被拦截: ${res.hashtags.join(',')}`);
 });

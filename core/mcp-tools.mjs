@@ -1,7 +1,7 @@
 import { computeFunnel, buildDailyPlan, deriveDaysOnline } from './funnel.mjs';
 import { getActiveWaitingAuthTask } from './autopilot.mjs';
 import { normalizePhotosWatchConfig } from './photos-watcher.mjs';
-import { buildLayeredNoteHashtags, buildUnifiedXhsCopyPromptGuide } from './drafting.mjs';
+import { buildLayeredNoteHashtags, buildUnifiedXhsCopyPromptGuide, COPY_PROMPT_CATALOG, normalizeCopyPrompts } from './drafting.mjs';
 import {
   normalizePromptFactors,
   recordFactorSignal,
@@ -546,14 +546,16 @@ export function createService(store, options = {}) {
     });
   }
 
-  function recordNoteImplicitFeedback(noteId = '', outcome = 'win', reason = '') {
+  function recordNoteImplicitFeedback(noteId = '', outcome = 'win', reason = '', weightOverride = 0) {
     const nid = String(noteId || '').trim();
     if (!nid) return [];
     return store.mutate((state) => {
       const note = (state.graphicNotes || []).find((n) => n && n.id === nid);
       if (!note) return ensurePromptFactors(state);
       let factors = ensurePromptFactors(state);
-      const weight = outcome === 'win' ? 0.7 : 0.6;
+      const weight = Number(weightOverride) > 0
+        ? Math.max(0.25, Math.min(2, Number(weightOverride)))
+        : (outcome === 'win' ? 0.7 : 0.6);
       const applied = Array.isArray(note.appliedFactorIds) ? note.appliedFactorIds : [];
       for (const fid of applied) {
         factors = recordFactorSignal(factors, { id: fid, outcome, weight, reason });
@@ -576,6 +578,28 @@ export function createService(store, options = {}) {
           axis: 'objection',
           label: `顾虑打消·${shortObj}`,
           directive: `正文自然打消顾虑：${String(note.factorMeta.objection).slice(0, 32)}`,
+          outcome,
+          weight,
+          reason,
+        });
+      }
+      if (note.factorMeta?.commentHook) {
+        factors = recordFactorSignal(factors, {
+          scope: 'copy',
+          axis: 'comment_hook',
+          label: `评论钩子·${note.factorMeta.commentHook}`,
+          directive: `结尾互动优先用「${note.factorMeta.commentHook}」`,
+          outcome,
+          weight,
+          reason,
+        });
+      }
+      if (note.factorMeta?.topicPillar) {
+        factors = recordFactorSignal(factors, {
+          scope: 'copy',
+          axis: 'topic_pillar',
+          label: `选题支柱·${note.factorMeta.topicPillar}`,
+          directive: `选题优先倾斜「${note.factorMeta.topicPillar}」方向`,
           outcome,
           weight,
           reason,
@@ -3796,6 +3820,9 @@ export function createService(store, options = {}) {
       if (patch.uiConfig && typeof patch.uiConfig === 'object') {
         state.uiConfig = normalizeUiConfig({ ...(state.uiConfig || {}), ...patch.uiConfig });
       }
+      if (patch.copyPrompts && typeof patch.copyPrompts === 'object') {
+        state.copyPrompts = normalizeCopyPrompts({ ...(state.copyPrompts || {}), ...patch.copyPrompts });
+      }
       // Recompute pending delist statuses with new cleanDays
       for (const r of state.raceMetrics) {
         if (r.status !== '已下架') {
@@ -3811,6 +3838,7 @@ export function createService(store, options = {}) {
         quota: state.quota,
         modelConfig: normalizeModelConfig(state.modelConfig),
         uiConfig: normalizeUiConfig(state.uiConfig),
+        copyPrompts: normalizeCopyPrompts(state.copyPrompts),
       };
     });
   }
@@ -5424,7 +5452,7 @@ export function createService(store, options = {}) {
       '基于你在第 1 步看到的商品真实颜色、材质、镜头框/按键结构与风格，填好以下 3 组字段：',
       '1. `productTags`（6~8 个精准分层商品标签：第1层适用机型如 `苹果18ProMax` + 第2层**实拍图真实色系**如 `透黑`/`勃艮第红`/`酒红色`（严禁照抄克隆模版的旧颜色） + 第3层材质结构如 `软边硬背`/`全包防摔`/`高透` + 第4层风格如 `高级感`/`简约干净`，**系统将自动基于这些标签生成商品标题与 SKU 颜色**）；',
       '2. `noteDrafts`（2 篇不同封面切角的实况图文：第 1 篇以「上机背面」为封面→聚焦上机配色/显白/贴合质感；第 2 篇以「裸壳图」为封面→聚焦裸壳材质/透度/镜头框做工，严禁封面与正文货不对板；默认 5 张配图且侧面仅保留相机键侧面）与 `videoDraft`（主图视频笔记），全部**严格遵守与自动驾驶完全一致的统一文案规范**（标题善用买点词/数字/反常识/轻互动，正文结尾可带半句低门槛提问拉评论，`videoDraft` 严禁写“往后翻/后面几张”等图文翻页词）：',
-      buildUnifiedXhsCopyPromptGuide({ isVideoNote: false }),
+      buildUnifiedXhsCopyPromptGuide({ isVideoNote: false, customPrompt: state.copyPrompts?.liveNoteCopy || '' }),
       '将第 1 步判定的真实 `imageRoles`、`productTags` 与 `noteDrafts` / `videoDraft` 填入下面命令并执行（直接落库，无需 HTTP 鉴权）：',
       '```bash',
       `node "${assembleCardCli}" --json '${JSON.stringify({
@@ -5934,6 +5962,8 @@ export function createService(store, options = {}) {
       quota: state.quota,
       modelConfig: normalizeModelConfig(state.modelConfig),
       uiConfig: normalizeUiConfig(state.uiConfig),
+      copyPrompts: normalizeCopyPrompts(state.copyPrompts),
+      copyPromptCatalog: COPY_PROMPT_CATALOG,
       autopilot: normalizeAutopilotState(state.autopilot),
       photosSharedWatch: normalizePhotosWatchConfig(state.photosSharedWatch),
       funnel: computeFunnel(scoped),

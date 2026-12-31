@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import {
   computeCesScore,
   recordFactorSignal,
+  selectCommentHookSlot,
   selectPromptFactorsForInjection,
   settleFactorsFromRaceMetrics,
   toggleFactorLock,
@@ -144,4 +145,54 @@ test('prompt factors: commentHook & topicPillar settle by comment rate (high com
   assert.ok(winHook && winHook.wins >= 1.4 && winHook.losses === 0);
   assert.ok(lossHook && lossHook.losses > 0 && lossHook.wins === 0);
   assert.ok(winPillar && winPillar.wins > 0);
+});
+
+test('prompt factors: high CTR with 0 comments never gives comment_hook fake win, winning closing line saved as bestSnippet, and 70/20/10 bandit routes slots', () => {
+  const graphicNotes = [
+    {
+      id: 'n_hi_ctr_0_cmt',
+      baseProfileId: 'p1',
+      body: '上机超显白。\n拿到18PM勃艮第红的姐妹举手🙋',
+      factorMeta: { titleHook: '情绪共鸣种草钩', commentHook: '真实边界筛客钩' },
+    },
+    {
+      id: 'n_hi_cmt',
+      baseProfileId: 'p1',
+      body: '秋冬配灰大衣绝了。\n拿到18PM勃艮第红的姐妹举手🙋，你们都配了啥颜色的壳？',
+      factorMeta: { commentHook: '同款机型举手钩' },
+    },
+  ];
+  const raceMetrics = [
+    { id: 'r0', contentType: 'note', noteId: 'n_base', exposure: 100, browse: 6, ctr: 6.0, likes: 0, saves: 0, comments: 0, shares: 0, orders: 0, gmv: 0, daysOnline: 1, metricsSyncedAt: '2026-12-31T08:00:00Z' },
+    { id: 'r1', contentType: 'note', noteId: 'n_hi_ctr_0_cmt', exposure: 120, browse: 15, ctr: 12.5, likes: 0, saves: 0, comments: 0, shares: 0, orders: 0, gmv: 0, daysOnline: 1, metricsSyncedAt: '2026-12-31T08:00:00Z' },
+    { id: 'r2', contentType: 'note', noteId: 'n_hi_cmt', exposure: 250, browse: 30, ctr: 6.5, likes: 2, saves: 1, comments: 3, shares: 0, orders: 0, gmv: 0, daysOnline: 1, metricsSyncedAt: '2026-12-31T08:00:00Z' },
+  ];
+  const factors = settleFactorsFromRaceMetrics([], { raceMetrics, graphicNotes, profiles: [] });
+
+  // 1) 高 CTR 0 评论笔记：标题钩子可以 win，但 comment_hook 绝不能沾 CTR 的光拿 win
+  const titleFac = factors.find((f) => f.axis === 'title_hook' && f.label === '标题钩子·情绪共鸣种草钩');
+  const fakeWinHook = factors.find((f) => f.axis === 'comment_hook' && f.label === '评论钩子·真实边界筛客钩');
+  assert.ok(titleFac && titleFac.wins > 0);
+  assert.equal(fakeWinHook, undefined, '高 CTR 但 0 评论不应给 comment_hook 记正向分');
+
+  // 2) 高评论笔记：comment_hook 记 win 并沉淀真实结尾互动原句 bestSnippet
+  const winHook = factors.find((f) => f.axis === 'comment_hook' && f.label === '评论钩子·同款机型举手钩');
+  assert.ok(winHook && winHook.wins >= 1.5);
+  assert.equal(winHook.bestSnippet, '拿到18PM勃艮第红的姐妹举手🙋，你们都配了啥颜色的壳？');
+
+  // 3) 70 / 20 / 10 赢家加权与变异探索
+  const candidates = [
+    { name: '同款机型举手钩', sample: 's1' },
+    { name: '穿搭配色帮选钩', sample: 's2' },
+    { name: '真实边界筛客钩', sample: 's3' },
+  ];
+  const s0 = selectCommentHookSlot(factors, { candidates, rotationIdx: 0 });
+  const s7 = selectCommentHookSlot(factors, { candidates, rotationIdx: 7 });
+  const s9 = selectCommentHookSlot(factors, { candidates, rotationIdx: 9 });
+  assert.equal(s0.mode, 'exploit');
+  assert.equal(s0.hook.name, '同款机型举手钩');
+  assert.equal(s0.bestSnippet, winHook.bestSnippet);
+  assert.equal(s7.mode, 'variant');
+  assert.equal(s7.hook.name, '同款机型举手钩');
+  assert.equal(s9.mode, 'explore');
 });

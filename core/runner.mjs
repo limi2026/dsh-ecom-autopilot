@@ -23,6 +23,7 @@ import {
   buildScrapbookSlidePack,
   buildVideoCoverPrompt,
   buildVideoEditPrompt,
+  clampNoteTitleGraphemes,
   composeOrderDrivenLiveNoteWithLlm,
   deconstructViralBlueprint,
   deriveAudienceFromSellingPoints,
@@ -207,6 +208,7 @@ function analyzeCaseCoverLocal(imagePath, sellingPoints = []) {
 }
 
 export function createTaskRunner({ store, service, selectorsStore, getDshCtx = () => null, egoExecutor = null, defaultTextRenderEngine = 'local' }) {
+  let copyRotationCounter = 0;
   const activeRuns = new Set();
   const activeChildren = new Map();
   const cancelledTasks = new Set();
@@ -7168,6 +7170,7 @@ export function createTaskRunner({ store, service, selectorsStore, getDshCtx = (
       recentTitleOpenings: collectRecent7dTitles(state),
       negativeKeywords: state.negativeKeywords || [],
       complianceRedlines: state.complianceRedlines || [],
+      customPrompt: String(state.copyPrompts?.carrierCopy || ''),
     });
     if (!out.ok || out.needsAgentFallback) {
       return {
@@ -7299,6 +7302,7 @@ export function createTaskRunner({ store, service, selectorsStore, getDshCtx = (
       recentTitleOpenings: collectRecent7dTitles(state),
       negativeKeywords: state.negativeKeywords || [],
       complianceRedlines: state.complianceRedlines || [],
+      customPrompt: String(state.copyPrompts?.carrierCopy || ''),
     });
     if (!out.ok || out.needsAgentFallback) {
       return {
@@ -8138,6 +8142,7 @@ export function createTaskRunner({ store, service, selectorsStore, getDshCtx = (
       profile,
       modelKey: effectiveModelKey,
       thinkingLevel: effectiveThinking,
+      customPrompt: String(st?.copyPrompts?.notePolishCopy || ''),
     });
   }
 
@@ -8170,6 +8175,7 @@ export function createTaskRunner({ store, service, selectorsStore, getDshCtx = (
       profile: mergedProfile,
       modelKey: effectiveModelKey,
       thinkingLevel: effectiveThinking,
+      customPrompt: String(field === 'tags' ? (st?.copyPrompts?.productTagsCopy || '') : (st?.copyPrompts?.productTitleCopy || '')),
     });
   }
 
@@ -9165,11 +9171,14 @@ export function createTaskRunner({ store, service, selectorsStore, getDshCtx = (
         negativeKeywords: state.negativeKeywords || [],
         complianceRedlines: state.complianceRedlines || [],
         factorSlice: copyFactorSlice,
+        promptFactors: state.promptFactors || [],
         coverRole: plannedCoverRole,
         noteType: resolvedNoteType,
         modelKey: mc.copyModelKey || '',
         thinkingLevel: mc.copyThinkingLevel || 'auto',
         maxPick: Math.min(5, ownCandidates.length),
+        rotationSeed: recentTitles.length + (copyRotationCounter++),
+        customPrompt: String(state.copyPrompts?.liveNoteCopy || ''),
       });
       if (composed && composed.ok) {
         copyEngine = composed.engine || 'dsh_llm';
@@ -9234,7 +9243,7 @@ export function createTaskRunner({ store, service, selectorsStore, getDshCtx = (
         const cur = st.graphicNotes[idx];
         const useImages = nextImages.length > 0 ? nextImages : (Array.isArray(cur.images) ? cur.images : []);
         const useLive = nextImages.length > 0 ? nextLiveMedia : (Array.isArray(cur.liveMedia) ? cur.liveMedia : []);
-        const nextTitleVal = String(finalTitle || cur.title || '').trim().slice(0, 20);
+        const nextTitleVal = clampNoteTitleGraphemes(finalTitle || cur.title || '', 20);
         const nextBodyVal = String(finalBody || cur.body || '').trim();
         const nextTagsVal = (Array.isArray(finalTags) && finalTags.length > 0) ? finalTags : (Array.isArray(cur.hashtags) ? cur.hashtags : []);
         const nextHasLive = useLive.some((m) => m && m.video);
@@ -9346,11 +9355,14 @@ export function createTaskRunner({ store, service, selectorsStore, getDshCtx = (
       negativeKeywords: st.negativeKeywords || [],
       complianceRedlines: st.complianceRedlines || [],
       factorSlice: videoFactorSlice,
+      promptFactors: st.promptFactors || [],
       noteType: resolvedNoteType,
       isVideoNote: true,
       modelKey: mc.copyModelKey || '',
       thinkingLevel: mc.copyThinkingLevel || 'auto',
       maxPick: 1,
+      rotationSeed: recentTitles.length + (copyRotationCounter++),
+      customPrompt: String(st.copyPrompts?.videoNoteCopy || ''),
     });
   }
 
@@ -9383,9 +9395,11 @@ export function createTaskRunner({ store, service, selectorsStore, getDshCtx = (
         const cur = raw.graphicNotes[idx];
         updatedNote = {
           ...cur,
-          title: String(composed?.title || cur.title || '').trim().slice(0, 20),
+          title: clampNoteTitleGraphemes(composed?.title || cur.title || '', 20),
           body: String(composed?.body || cur.body || '').trim(),
           hashtags: (Array.isArray(composed?.hashtags) && composed.hashtags.length > 0) ? composed.hashtags : (cur.hashtags || []),
+          appliedFactorIds: Array.isArray(composed?.appliedFactorIds) ? composed.appliedFactorIds : (cur.appliedFactorIds || []),
+          factorMeta: composed?.factorMeta ? { ...(cur.factorMeta || {}), ...composed.factorMeta } : (cur.factorMeta || null),
           updatedAt: nowIso,
         };
         raw.graphicNotes[idx] = updatedNote;

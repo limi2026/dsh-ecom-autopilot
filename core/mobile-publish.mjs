@@ -542,6 +542,9 @@ export async function ensureMobilePublishServer(store, { service = undefined, ru
             }
           });
         }
+        if (marked && boundService && typeof boundService.recordNoteImplicitFeedback === 'function') {
+          try { boundService.recordNoteImplicitFeedback(nid, 'win', '手机端确认发布', 0.7); } catch {}
+        }
         let triggeredSync = false;
         if (marked && platform === 'xhs' && boundService && boundRunner) {
           try {

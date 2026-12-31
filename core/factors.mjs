@@ -118,6 +118,7 @@ export function normalizePromptFactor(input = {}, existing = null) {
     cesCount,
     avgCes: cesCount > 0 ? round2(cesSum / cesCount) : 0,
     lastReason: String(input.lastReason ?? base.lastReason ?? '').trim().slice(0, 60),
+    bestSnippet: String(input.bestSnippet ?? base.bestSnippet ?? '').trim().slice(0, 60),
     settledRaceIds,
     updatedAt: String(input.updatedAt || base.updatedAt || nowIso()),
   };
@@ -152,6 +153,7 @@ export function recordFactorSignal(rawFactors = [], {
   ces = 0,
   raceId = '',
   reason = '',
+  bestSnippet = '',
   nowMs = Date.now(),
 } = {}) {
   const factors = normalizePromptFactors(rawFactors);
@@ -200,6 +202,7 @@ export function recordFactorSignal(rawFactors = [], {
     cesSum: nextCesSum,
     cesCount: nextCesCount,
     lastReason: reason || prev?.lastReason || '',
+    bestSnippet: (outcome === 'win' && bestSnippet) ? String(bestSnippet).trim().slice(0, 60) : (prev?.bestSnippet || ''),
     settledRaceIds: nextSettled,
     updatedAt: new Date(nowMs).toISOString(),
   }, prev);
@@ -385,23 +388,39 @@ export function settleFactorsFromRaceMetrics(rawFactors = [], {
       });
     }
     if (note?.factorMeta?.commentHook) {
-      const hookOutcome = comments >= 1 && (browse === 0 || commentRate >= 1.5)
-        ? 'win'
-        : (browse >= 25 && comments === 0 && daysOnline >= 2 ? 'loss' : outcome);
-      factors = recordFactorSignal(factors, {
-        scope: 'copy',
-        axis: 'comment_hook',
-        label: `评论钩子·${note.factorMeta.commentHook}`,
-        directive: `结尾互动优先用「${note.factorMeta.commentHook}」`,
-        outcome: hookOutcome,
-        weight: orders > 0 ? 1.6 : (comments >= 1 ? 1.4 : 1.0),
-        ctr,
-        gpm,
-        ces,
-        raceId: `${r.id}:${hookOutcome}:cmt`,
-        reason: comments >= 1 ? `评论 ${comments}（评论率 ${commentRate.toFixed(1)}%）` : reason,
-        nowMs,
-      });
+      // 彻底解耦裁判权：comment_hook 只认评论率/评论数与出单，绝不因高 CTR 给 0 评论钩子白加分
+      let hookOutcome = '';
+      let hookReason = '';
+      if (orders > 0) {
+        hookOutcome = 'win';
+        hookReason = `出单 ${orders}（评论 ${comments}）`;
+      } else if (comments >= 2 || (browse >= 20 && commentRate >= 2.0) || (comments >= 1 && browse > 0 && commentRate >= 1.5)) {
+        hookOutcome = 'win';
+        hookReason = `评论 ${comments}（评论率 ${commentRate.toFixed(1)}%）`;
+      } else if (orders === 0 && comments === 0 && (browse >= 20 || (daysOnline >= 2 && reach >= 40))) {
+        hookOutcome = 'loss';
+        hookReason = browse >= 20 ? `阅读 ${browse} 但 0 评论` : `T+${daysOnline} 触达 ${reach} 但 0 评论`;
+      }
+      if (hookOutcome) {
+        const closingLine = hookOutcome === 'win'
+          ? String(note.body || '').split(/\n+/).map((l) => l.trim()).filter(Boolean).pop() || ''
+          : '';
+        factors = recordFactorSignal(factors, {
+          scope: 'copy',
+          axis: 'comment_hook',
+          label: `评论钩子·${note.factorMeta.commentHook}`,
+          directive: `结尾互动优先用「${note.factorMeta.commentHook}」`,
+          outcome: hookOutcome,
+          weight: orders > 0 ? 1.8 : (comments >= 2 ? 1.5 : 1.2),
+          ctr,
+          gpm,
+          ces,
+          raceId: `${r.id}:${hookOutcome}:cmt`,
+          reason: hookReason,
+          bestSnippet: closingLine,
+          nowMs,
+        });
+      }
     }
     if (note?.factorMeta?.topicPillar) {
       factors = recordFactorSignal(factors, {
@@ -503,4 +522,64 @@ export function toggleFactorLock(rawFactors = [], factorId = '', mode = 'none') 
 
 export function removePromptFactor(rawFactors = [], factorId = '') {
   return normalizePromptFactors(rawFactors).filter((f) => f.id !== factorId);
+}
+
+/**
+ * 70 / 20 / 10 评论钩子赢家加权与变异探索选择器（0-Token）：
+ * - 过滤掉已拉黑或已确认低评论率的钩子；
+ * - 有已验证赢家时：70% 复用赢家（带真实跑赢原句 bestSnippet）、20% 赢家骨架单变量微调、10% 自由探索新精准人群问句；
+ * - 冷启动无赢家时：在未被禁用的精准人群候选中轮转，避免把流量浪费在泛闲聊上。
+ */
+export function selectCommentHookSlot(rawFactors = [], { candidates = [], rotationIdx = 0 } = {}) {
+  const safeCandidates = Array.isArray(candidates) ? candidates.filter((c) => c && c.name) : [];
+  if (safeCandidates.length === 0) {
+    return { mode: 'explore', hook: { name: '探索新精准钩', sample: '' }, bestSnippet: '' };
+  }
+  const hookFactors = normalizePromptFactors(rawFactors)
+    .filter((f) => f.scope === 'copy' && f.axis === 'comment_hook');
+  const byName = new Map();
+  for (const f of hookFactors) {
+    const nm = String(f.label || '').replace(/^评论钩子·/, '').trim();
+    if (nm) byName.set(nm, f);
+  }
+
+  const isBanned = (name) => {
+    const f = byName.get(name);
+    if (!f) return false;
+    return f.locked === 'ban' || (f.polarity === 'negative' && f.status === 'hard');
+  };
+
+  const eligible = safeCandidates.filter((c) => !isBanned(c.name));
+  const pool = eligible.length > 0 ? eligible : safeCandidates;
+
+  const winners = hookFactors
+    .filter((f) => f.locked !== 'ban' && (f.locked === 'pin' || (f.polarity === 'positive' && (f.status === 'hard' || f.status === 'soft' || f.wins >= 1.4))))
+    .sort((a, b) => {
+      const aPin = a.locked === 'pin' ? 1 : 0;
+      const bPin = b.locked === 'pin' ? 1 : 0;
+      if (bPin !== aPin) return bPin - aPin;
+      if (b.confidence !== a.confidence) return b.confidence - a.confidence;
+      return b.winRate - a.winRate;
+    });
+
+  const idx = Math.max(0, Number(rotationIdx) || 0);
+  if (winners.length > 0) {
+    const slot10 = idx % 10;
+    const topFac = winners[0];
+    const topName = String(topFac.label || '').replace(/^评论钩子·/, '').trim();
+    const matchedCand = pool.find((c) => c.name === topName) || { name: topName, sample: topFac.bestSnippet || pool[0].sample };
+    if (slot10 < 7) {
+      return { mode: 'exploit', hook: matchedCand, bestSnippet: topFac.bestSnippet || '' };
+    }
+    if (slot10 < 9) {
+      return { mode: 'variant', hook: matchedCand, bestSnippet: topFac.bestSnippet || '' };
+    }
+    return { mode: 'explore', hook: { name: '探索新精准钩', sample: '' }, bestSnippet: '' };
+  }
+
+  // 冷启动无赢家时：前 9 槽在精准候选中轮转测数据，第 10 槽允许 10% 自由探索
+  if (idx >= 5 && idx % 10 === 9) {
+    return { mode: 'explore', hook: { name: '探索新精准钩', sample: '' }, bestSnippet: '' };
+  }
+  return { mode: 'cold_rotate', hook: pool[idx % pool.length], bestSnippet: '' };
 }

@@ -997,6 +997,8 @@ export function normalizeGraphicNote(input = {}, existing = null) {
         titleHook: String(input.factorMeta.titleHook || '').trim().slice(0, 24),
         objection: String(input.factorMeta.objection || '').trim().slice(0, 48),
         coverRole: String(input.factorMeta.coverRole || '').trim().slice(0, 16),
+        commentHook: String(input.factorMeta.commentHook || '').trim().slice(0, 24),
+        topicPillar: String(input.factorMeta.topicPillar || '').trim().slice(0, 24),
       }
       : ((base.factorMeta && typeof base.factorMeta === 'object') ? { ...base.factorMeta } : null),
     lastGenConfig: (input.lastGenConfig && typeof input.lastGenConfig === 'object')
@@ -1078,6 +1080,8 @@ export function normalizeShortVideo(input = {}, existing = null) {
         titleHook: String(input.factorMeta.titleHook || '').trim().slice(0, 24),
         objection: String(input.factorMeta.objection || '').trim().slice(0, 48),
         coverRole: String(input.factorMeta.coverRole || '').trim().slice(0, 16),
+        commentHook: String(input.factorMeta.commentHook || '').trim().slice(0, 24),
+        topicPillar: String(input.factorMeta.topicPillar || '').trim().slice(0, 24),
       }
       : ((base.factorMeta && typeof base.factorMeta === 'object') ? { ...base.factorMeta } : null),
     coverRole: String(input.coverRole ?? base.coverRole ?? '').trim().slice(0, 16),
@@ -1191,6 +1195,8 @@ export function normalizeQueueItem(input = {}, existing = null) {
         titleHook: String(input.factorMeta.titleHook || '').trim().slice(0, 24),
         objection: String(input.factorMeta.objection || '').trim().slice(0, 48),
         coverRole: String(input.factorMeta.coverRole || '').trim().slice(0, 16),
+        commentHook: String(input.factorMeta.commentHook || '').trim().slice(0, 24),
+        topicPillar: String(input.factorMeta.topicPillar || '').trim().slice(0, 24),
       }
       : ((base.factorMeta && typeof base.factorMeta === 'object') ? { ...base.factorMeta } : null),
     coverRole: String(input.coverRole ?? base.coverRole ?? '').trim().slice(0, 16),
@@ -1319,6 +1325,8 @@ export function normalizeRaceMetric(input = {}, existing = null, cleanDays = 7) 
         titleHook: String(input.factorMeta.titleHook || '').trim().slice(0, 24),
         objection: String(input.factorMeta.objection || '').trim().slice(0, 48),
         coverRole: String(input.factorMeta.coverRole || '').trim().slice(0, 16),
+        commentHook: String(input.factorMeta.commentHook || '').trim().slice(0, 24),
+        topicPillar: String(input.factorMeta.topicPillar || '').trim().slice(0, 24),
       }
       : ((base.factorMeta && typeof base.factorMeta === 'object') ? { ...base.factorMeta } : null),
     coverRole: String(input.coverRole ?? base.coverRole ?? '').trim().slice(0, 16),

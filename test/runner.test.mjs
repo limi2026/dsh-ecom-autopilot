@@ -2384,7 +2384,7 @@ test('极简高转化文案守卫：动态注入机型/色系标题锚点、哑�
   assert.equal(capturedPrompt.includes('哑光不透明软边材质'), true, 'Prompt 应锁定哑光软边不透明事实防止杜撰透光红边');
   assert.equal(capturedPrompt.includes('40~85 字'), true, 'Prompt 应约束正文为 40~85 字简短口语、有温度、活人感强的短句');
   assert.equal(capturedPrompt.includes('颜值配色'), true, 'Prompt 应聚焦颜值配色主轴');
-  assert.equal(capturedPrompt.includes('有温度的短互动问句'), true, 'Prompt 应要求结尾带温暖高评论率短问句');
+  assert.equal(capturedPrompt.includes('有温度的精准人群短互动问句'), true, 'Prompt 应要求结尾带温暖精准人群高评论率短问句');
   assert.equal(res.body.includes('膈应'), false, '后置守卫应自动纠偏“膈应”等贬义语病');
   assert.equal(res.body.includes('惊艳'), true, '“被壳边膈应到了”应纠偏为“被壳边惊艳到了”');
   assert.equal(res.body.includes('往后面翻'), false, '单图时后置守卫应剥离“往后面翻”穿帮话术');

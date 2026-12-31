@@ -3,6 +3,7 @@
 import fs from 'node:fs';
 import { randomUUID } from 'node:crypto';
 import { checkBannedWords, sanitizeBannedWords } from './guards.mjs';
+import { selectCommentHookSlot } from './factors.mjs';
 import {
   FABE_SLIDE_SPECS,
   computeSellingPointsHash,
@@ -4898,6 +4899,7 @@ export async function generateViralTopicsWithLlm({
   recentTitleOpenings = [],
   negativeKeywords = [],
   complianceRedlines = [],
+  customPrompt = '',
 } = {}) {
   const started = Date.now();
   const safeCount = Math.max(1, Math.min(6, Math.round(Number(count) || 4)));
@@ -5126,6 +5128,7 @@ export async function generateCarrierCopyWithLlm({
   recentTitleOpenings = [],
   negativeKeywords = [],
   complianceRedlines = [],
+  customPrompt = '',
 } = {}) {
   const started = Date.now();
   const safeCarrier = carrier === 'video' ? 'video' : (carrier === 'card' ? 'card' : 'note');
@@ -5181,8 +5184,9 @@ export async function generateCarrierCopyWithLlm({
     `完成后请调用本地 HTTP 接口回写工作台（POST /ecom-autopilot/profiles/${encodeURIComponent(profile?.id || '')}/topics/save，body 包含 topic、funnelTier: "${resolvedTier}"、carrier: "${safeCarrier}" 及对应文案），完成后告知用户刷新。`,
   ].join('\n');
 
+  const customCarrierBlock = buildCustomPromptOverrideBlock(customPrompt);
   const res = await callFastDshModel(dshCtx, {
-    system: VIRAL_COPY_SYSTEM_PROMPT,
+    system: customCarrierBlock ? `${VIRAL_COPY_SYSTEM_PROMPT}\n\n${customCarrierBlock}` : VIRAL_COPY_SYSTEM_PROMPT,
     user: userMsg,
     maxTokens: 16384,
     timeoutMs: 110000,
@@ -6004,6 +6008,7 @@ export async function polishNoteCopy({
   profile = null,
   modelKey = '',
   thinkingLevel = 'auto',
+  customPrompt = '',
 } = {}) {
   const safeField = ['title', 'body', 'hashtags', 'all'].includes(field) ? field : 'all';
   const safeNoteType = normalizeNoteType(noteType);
@@ -6037,8 +6042,10 @@ export async function polishNoteCopy({
         ? '【本次任务】只优化「话题标签」字段（8~12个精准标签，覆盖机型/颜色/品类卖点/风格泛词，不带#号，严禁跨代串号与无中生有），返回 JSON：{"hashtags":["标签1","标签2",...]}。'
         : '【本次任务】同步优化「标题 + 正文 + 话题标签」全套文案（标题严格不超过 20 个字，三者主题一致、口语自然、转化更强），返回 JSON：{"title":"...","body":"...","hashtags":["标签1","标签2",...]}。';
 
+  const customNotePolishBlock = buildCustomPromptOverrideBlock(customPrompt);
   const systemPrompt = [
     '你是顶级抖音/小红书电商爆款文案润色专家。',
+    customNotePolishBlock,
     '【最高铁律】',
     '1. 严格基于原文案优化：**选题和中心思想完全不变**，绝不另起炉灶或跑偏主题，只做表达润色，让语言更口语化、更真实自然、更容易出单转化。',
     '2. 绝对禁止违禁词（如：第一、最、顶级、绝对、100%、根治、全网最低等极限词）。',
@@ -6247,6 +6254,7 @@ export async function polishProductCopy({
   profile = null,
   modelKey = '',
   thinkingLevel = 'auto',
+  customPrompt = '',
 } = {}) {
   const safeField = ['title', 'tags', 'all'].includes(field) ? field : 'title';
   const origTitle = String(title || profile?.title || '').trim();
@@ -6295,8 +6303,10 @@ export async function polishProductCopy({
       ].join('\n')
       : '【本次任务】同步重新生成商品卡「标题 + 分层标签」，返回 JSON：{"title":"...","tags":["标签1","标签2",...]}。';
 
+  const customProdCopyBlock = buildCustomPromptOverrideBlock(customPrompt);
   const systemPrompt = [
     '你是顶级小红书千帆/抖店电商商品卡 SEO 标题与分层标签专家。',
+    customProdCopyBlock,
     '【最高铁律】',
     '1. 严格基于商品真实规格、颜色、类目与现有信息生成，绝不无中生有。',
     '2. 绝对禁止违禁词与极限词（第一、最、顶级、绝对、100%、根治、全网最低、国家级等）。',
@@ -6807,19 +6817,140 @@ export function extractProductFactProfile(profile = null) {
   };
 }
 
-export function buildUnifiedXhsCopyPromptGuide({ isVideoNote = false } = {}) {
+/**
+ * 系统全类别文案生成提示词目录（Single Source of Truth）：
+ * 前端「配置 → 系统 → 提示词」与后端全链路文案生成统一引用。
+ */
+export const COPY_PROMPT_CATALOG = [
+  {
+    key: 'liveNoteCopy',
+    label: '图文笔记',
+    desc: '自动驾驶、相册导入及笔记详情「重组装」生成实况/图文笔记文案',
+    defaultPrompt: [
+      '你是刚提 iPhone 18 Pro Max / 18 Pro 新机的精致女生，随手拍了张实况分享给闺蜜（简短口语、有温度、强活人感，绝不是数码测评博主，也不是平价导购）。',
+      '1. 买点聚焦【高颜值 / 高级感 / 显贵 / 显气质 / 显白 / 显品味 / 显档次 / 显原机】：紧扣「刚买一万块新机、绝不能被普通壳掉档次」的真实情绪与秋冬穿搭氛围；严禁复读“单手回消息轻巧/不笨重/边缘擦灰/好拆不费指甲/手滑党/没磁吸”等平价通用痛点。',
+      '2. 标题 10~17 字（严格 ≤20 字，含 1 个 emoji），精准锚定 18PM / 18Pro + 真实色系，口语有高级感，不写半截词、不写散文比喻。',
+      '3. 正文 40~85 字（2~3 句极短自然段，用换行分隔）：第 1 句写刚提新机/颜值配色一眼显贵显白的心动；第 2 句写显原机/显档次/显品味的真实细节；第 3 句抛 1 句针对 18PM 新机主的闺蜜式高评论率短问句（严禁“好看吗/显白吗/选不选/用得上磁吸吗”）。',
+      '4. 严格基于商品档案与标签，严禁杜撰商品不存在的颜色、材质、款式或磁吸功能。',
+    ].join('\n'),
+  },
+  {
+    key: 'videoNoteCopy',
+    label: '视频笔记',
+    desc: '主图视频自动组装及视频笔记详情「重组装」文案',
+    defaultPrompt: [
+      '你是刚提 iPhone 18 Pro Max / 18 Pro 新机的精致女生，随手拍了一小段上手实拍视频发日常分享（简短口语、有温度、活人感强）。',
+      '1. 买点聚焦【高颜值 / 高级感 / 显贵 / 显气质 / 显白 / 显品味 / 显档次 / 显原机】，严禁写“往后翻/后面几张”等图文翻页词，严禁写“单手回消息轻巧/擦灰/手滑党/没磁吸”等平价通用痛点。',
+      '2. 标题 10~17 字（严格 ≤20 字，含 1 个 emoji），精准锚定 18PM / 18Pro + 真实色系，口语自然显档次。',
+      '3. 正文 40~85 字（2~3 句极短自然段）：新机颜值心动 + 显原机/显品味细节 + 结尾 1 句针对 18PM 新机主的高评论率短问句。',
+      '4. 严格基于商品真实事实，严禁杜撰颜色、材质、款式或磁吸功能。',
+    ].join('\n'),
+  },
+  {
+    key: 'notePolishCopy',
+    label: '笔记润色',
+    desc: '笔记详情页及生成弹窗点击标题 / 正文 / 话题 AI 润色',
+    defaultPrompt: [
+      '严格保留原文案的选题和中心思想，只做表达润色，让语言更简短口语化、有温度、强活人感。',
+      '1. 标题 ≤20 字，有颜值氛围与真实口语感，不标题党、不油腻。',
+      '2. 正文自然分段、顺口好读，结尾带 1 句低门槛高回复率短互动问句（非挂车禁止出现小黄车/链接等导购词）。',
+      '3. 严格基于关联商品真实事实，严禁违禁词、极限词或杜撰不存在的材质/颜色/磁吸功能。',
+    ].join('\n'),
+  },
+  {
+    key: 'productTitleCopy',
+    label: '商品标题',
+    desc: '产品详情页点击标题旁 AI 重生成',
+    defaultPrompt: [
+      '按「颜色 + 产品 + 适用机型 + 风格 + 次机型/人群 + 材质工艺 + 款式」紧凑拼装高转化电商搜索标题，无多余空格和标点。',
+      '1. 长度控制在 24~30 汉字（≤60 字符单位），整词边界不截断半个词。',
+      '2. 所有颜色、机型、材质工艺词必须 100% 来自当前商品真实规格与已选标签，严禁出现未选中的材质词或违禁极限词。',
+    ].join('\n'),
+  },
+  {
+    key: 'productTagsCopy',
+    label: '商品标签',
+    desc: '产品详情页标签 Tab 点击「自动标」生成精准分层标签',
+    defaultPrompt: [
+      '生成 6~10 个精准分层商品标签（不带 # 号，不超过 12 个），覆盖：',
+      '1. 机型层（1~2 个）：严格限定当前商品真实适用机型，严禁跨代串号。',
+      '2. 颜色层（1~2 个）：与当前商品真实配色一致。',
+      '3. 材质工艺层（2~3 个）：仅限商品真实工艺卖点，严禁杜撰未具备的材质。',
+      '4. 风格层（1~2 个）+ 其他长尾词（1~2 个）：精准可检索，禁输出“产品图/实拍图/好物分享”等废词。',
+    ].join('\n'),
+  },
+  {
+    key: 'carrierCopy',
+    label: '载体文案',
+    desc: '生成弹窗按选定选题定向生成图文 / 视频 / 商品卡文案',
+    defaultPrompt: [
+      '围绕已选定选题与漏斗层级创作高人感文案，图文一致，绝不看图说话或堆砌参数说明书。',
+      '1. 聚焦颜值配色氛围与真实生活情绪，正文简短口语、有温度，结尾带高回复率轻互动。',
+      '2. 严格遵守商品物理事实与合规红线，严禁杜撰磁吸/透明/未标颜色或极限词。',
+    ].join('\n'),
+  },
+];
+
+export function normalizeCopyPrompts(raw = {}) {
+  const src = (raw && typeof raw === 'object') ? raw : {};
+  const out = {};
+  for (const item of COPY_PROMPT_CATALOG) {
+    const val = typeof src[item.key] === 'string' ? src[item.key].trim().slice(0, 2000) : '';
+    // 若与内置默认完全一致则视作默认（存空串），方便后续默认升级自动生效
+    out[item.key] = (val && val !== item.defaultPrompt.trim()) ? val : '';
+  }
+  return out;
+}
+
+export function buildCustomPromptOverrideBlock(customPrompt = '') {
+  const text = String(customPrompt || '').trim().slice(0, 2000);
+  if (!text) return '';
+  return `【用户自定义文案生成提示词（最高优先级，风格/字数/结构严格以此为准；仍须遵守商品物理事实、JSON 输出格式与合规红线）】\n${text}`;
+}
+
+const GRAPHEME_SEGMENTER = (typeof Intl !== 'undefined' && typeof Intl.Segmenter === 'function')
+  ? new Intl.Segmenter('zh', { granularity: 'grapheme' })
+  : null;
+
+/**
+ * 按视觉字素安全截断小红书标题（≤20 字），绝不把 4 字节 emoji 劈成乱码 \uFFFD 或半颗心。
+ */
+export function clampNoteTitleGraphemes(raw = '', maxLen = 20) {
+  const clean = String(raw || '').replace(/[\r\n]+/g, ' ').trim();
+  if (!clean) return '';
+  const segs = GRAPHEME_SEGMENTER
+    ? Array.from(GRAPHEME_SEGMENTER.segment(clean), (s) => s.segment)
+    : Array.from(clean);
+  if (segs.length <= maxLen) return segs.join('').trim();
+  const sliced = segs.slice(0, maxLen).join('');
+  // 若超 20 字，优先在标点或空白处完整收口，避免截成「iPhone18ProMax酒」这类半截词
+  const cutIdx = Math.max(
+    sliced.lastIndexOf('！'),
+    sliced.lastIndexOf('？'),
+    sliced.lastIndexOf('，'),
+    sliced.lastIndexOf('!'),
+    sliced.lastIndexOf('?'),
+    sliced.lastIndexOf(' '),
+  );
+  if (cutIdx >= 10) return sliced.slice(0, cutIdx + 1).trim();
+  return sliced.trim();
+}
+
+export function buildUnifiedXhsCopyPromptGuide({ isVideoNote = false, customPrompt = '' } = {}) {
+  const customBlock = buildCustomPromptOverrideBlock(customPrompt);
   const carrierDesc = isVideoNote ? '随手拍了一小段上手实拍视频' : '随手拍了张实况';
   return [
-    `你是小红书真实买家/普通女生，刚给新手机换上新壳越看越喜欢，${carrierDesc}发一条简短有温度的日常分享（像发闺蜜群的碎碎念，强活人感，绝不是数码测评博主，更不是商家硬广）。`,
+    customBlock,
+    `你是刚提 iPhone 18 Pro Max / 18 Pro 新机的精致女生，刚挑到配得上新机的高颜值手机壳，${carrierDesc}发一条简短有温度的日常分享（强活人感，绝不是数码测评博主，也不是平价实用导购）。`,
     '- **【最高红线：严禁杜撰商品不存在的属性】**：颜色、材质、款式必须 100% 基于当前商品档案与标签，商品没有「透明/半透/高透」就绝不能写透明壳/不发黄/叠色；没有「透黑」就绝不能写透黑；没有「软边硬背」就绝不能写软边硬背；没有「磁吸」就不能宣称有磁吸！',
-    '- **选题核心**：专注**颜值配色与日常氛围**（秋冬穿搭 10% 法则、上手显白、同色系耐看、换新壳的好心情、自然光随手拍），**不要写硬核数码测评腔或参数说明书**；',
-    '- **标题**（12~19 字，严格 ≤ 20 字，含 1 个贴合氛围的 emoji）：口语化、有温度和画面感，自然带本品真实机型词 + 真实色系词，严禁“避坑指南/实测对比/闭眼冲/绝绝子/新品10”等营销或评测腔；',
+    '- **目标人群与核心买点**：直击**刚买一万块新机、最在意颜值的精致女生**——聚焦 **高颜值 / 高级感 / 显贵 / 显气质 / 显白 / 显品味 / 显档次 / 显原机**；**严禁**复读“套上不笨重/单手回消息轻巧/边缘擦擦就干净/好拆不费指甲/手滑党/没磁吸”等拉低档次的平价通用痛点！',
+    '- **标题**（10~17 字，严格 ≤ 20 字，含 1 个贴合氛围的 emoji）：口语化、有贵气和画面感，精准锚定 18PM / 18Pro + 真实色系词（优先写 18PM / 苹果18PM / 18Pro 防超字截断），严禁写“别嫌老气/手滑党/避坑指南/绝绝子”；',
     '- **正文**（严格 **40~85 字**，2~3 句极短自然段，用 \\n 分行，带 1~2 个自然 emoji）：',
-    '  1. **颜值配色心动感（1 句）**：自然聊配色氛围、显白或配衣服有多搭，像真人随口夸；',
-    '  2. **真实手感/小边界（1 句）**：大白话顺口带 1 句上手真实感受（如不沾指纹/好拆不伤边/没有磁吸但不影响日常），不端着、不背参数；',
-    '  3. **有温度的短互动问句（结尾 1 句）**：用闺蜜聊天口吻抛 1 句零门槛可回复的小问题（如配色怎么搭 / 同机型晒壳 / 材质偏好二选一），拉高评论率；严禁写“好看吗/显白吗/先收藏备用”等客套废话或机械喊“左下角同款”；',
-    '- **hashtags**（严格 8 个精准转化标签，不带 # 号）：按「2 个大流量机型词 + 2 个精准长尾机型壳词 + 2 个本品真实色系/材质词 + 2 个高转化搜货词」配比，严禁给非透明壳打透明壳标签、严禁活动词（双11/618）或无购买意图泛词（产品图/实拍图/好物分享/实况分享/随手拍）。',
-  ].join('\n');
+    '  1. **新机高颜值心动（1 句）**：自然聊刚提新机套上那一刻的显贵、显白、显气质或配秋冬大衣毛衣的品味感；',
+    '  2. **显原机/显档次细节（1 句）**：大白话夸一句让一万块新机不掉价的真实质感（透明款夸原机色干干净净露出来、磨砂款夸细腻哑光不显廉价）；',
+    '  3. **新机主高评论率短问句（结尾 1 句）**：围绕**刚提 18PM 新机晒壳 / 显贵显白穿搭帮选 / 显原机审美站队**抛 1 句闺蜜式短问句；严禁写“好看吗/显白吗/选不选/用得上磁吸吗/看重颜值还是手感”等问卷式废话！',
+    '- **hashtags**（严格 8 个精准转化标签，不带 # 号）：按「2 个大流量机型词 + 2 个精准长尾机型壳词 + 2 个本品真实色系/材质词 + 2 个高转化搜货词」配比，严禁错别字（如勃第红）、严禁给非透明壳打透明壳标签、严禁泛词（产品图/实拍图/好物分享/实况分享/随手拍）。',
+  ].filter(Boolean).join('\n');
 }
 
 const WEAK_ENDING_RE = /(?:^|\n)\s*(?:你们觉得[^?\n？]{0,16}(?:显白|好看|美)吗[？?]?|觉得[^?\n？]{0,12}(?:显白|好看)吗[？?]?|(?:纠结|喜欢)[^。\n！!]{0,18}(?:先收藏|收藏备用)[^。\n！!]*[。！!✨❤️🥹🫶]*)\s*$/g;
@@ -6838,13 +6969,16 @@ export function ensureHighReplyCommentHook(body = '', { fallbackHook = '', profi
     return lines.join('\n');
   }
   const facts = extractProductFactProfile(profile);
-  const isWine = /勃艮第|酒红|梅子红/.test(facts.colorAnchor || facts.factBlob);
+  const modelMatch = String(profile?.title || '').match(/(?:iPhone|苹果)\s*(1[4-9]|20)\s*(?:Pro\s*Max|Pro|Plus|Air)?/i);
+  const modelTag = modelMatch ? modelMatch[0].replace(/\s+/g, '').replace(/ProMax/i, 'PM').replace(/^iPhone/i, '苹果') : '18PM';
+  const colorLabel = facts.colorAnchor || '这个颜色';
+  const isWine = /勃艮第|酒红|梅子红/.test(colorLabel);
   const defaultHook = String(fallbackHook || '').trim()
     || (isWine
-      ? '这个酒红配灰大衣还是奶白毛衣更好看呀？帮选一个👇'
+      ? `刚拿到${modelTag}${colorLabel}的姐妹举手🙋，你们第一只壳配的啥色？`
       : (facts.isMatteFrosted
-        ? '姐妹们平时更爱磨砂肤感还是亮面壳呀？'
-        : '换上新壳感觉手机都变新了🥹 你们平时多久换一次壳呀？'));
+        ? `一万块的${modelTag}，你们更爱同色高级磨砂还是露原机透明款？👇`
+        : `${modelTag}${colorLabel}配灰大衣显贵还是配奶白毛衣显温柔？帮选👇`));
   return `${lines.join('\n')}\n${defaultHook}`;
 }
 
@@ -6875,10 +7009,21 @@ export function sanitizeOrderDrivenNoteCopy({
   const isHardTransparentBack = /硬背|透明背|高透|透明壳/.test(profFacts);
 
   const fixCopySlip = (raw) => String(raw || '')
+    .replace(/\\n/g, '\n')
+    .replace(/勃第(酒)?红/g, '勃艮第$1红')
+    .replace(/勃艮第红酒红/g, '勃艮第酒红')
     .replace(/被([^，。！？\n]{0,6})膈应到了/g, '被$1惊艳到了')
     .replace(/膈应/g, '惊艳');
-  const cleanTitle = Array.from(sanitizeBannedWords(fixCopySlip(title).replace(/[\r\n]+/g, ' ').trim())).slice(0, 20).join('');
+  const cleanTitle = clampNoteTitleGraphemes(sanitizeBannedWords(fixCopySlip(title)), 20);
   let cleanBody = sanitizeBannedWords(fixCopySlip(body).trim()).slice(0, 800);
+  cleanBody = cleanBody
+    .replace(/[，,、]?\s*套(?:上|着)?(?:一点)?不(?:显厚|笨重)[，,、\s]*单手回消息(?:也|还)?(?:挺|很)?(?:轻巧|顺手)[。！!]?/g, '')
+    .replace(/[，,、]?\s*单手回消息(?:也|还)?(?:挺|很)?(?:轻巧|顺手)/g, '')
+    .replace(/[，,、]?\s*套上也不笨重/g, '')
+    .replace(/[，,、]+\s*([。！!？?\n])/g, '$1')
+    .replace(/([。！!？?])[，,、]+/g, '$1')
+    .replace(/[，,、]\s*$/gm, '')
+    .trim();
   if (isSingleVisual) {
     cleanBody = cleanBody
       .replace(/[，,、\s]*(?:想看细节[^，。！？\n]*往后[^，。！？\n]*|往后面?翻[^，。！？\n]*|已经拍了[^，。！？\n]*放后面[^，。！？\n]*)[。！!]?/g, '')
@@ -6888,12 +7033,20 @@ export function sanitizeOrderDrivenNoteCopy({
 
   const rawPolishedTags = normalizePolishedTags(hashtags || []);
   const prodFacts = extractProductFactProfile(profile);
+  const specModelBlob = `${profFacts} ${specModels.join(' ')}`;
   const noiseTagRe = /(?:购物狂欢|双11|双十一|双12|双十二|618|年货节|友好商家|实况分享|实况图|苹果\d+pm实况|日常换壳|日常分享|随手拍|好物分享|手机壳分享|产品图|实拍图|实拍|素材)/i;
   const cleanedTags = [];
   const seenLower = new Set();
   for (const tag of rawPolishedTags) {
-    const t = String(tag || '').replace(/^#/, '').trim();
+    const t = fixCopySlip(String(tag || '').replace(/^#/, '').trim());
     if (!t || noiseTagRe.test(t)) continue;
+    // 跨代机型标签拦截：避免 18 专款被打上规格中不存在的 iPhone17pro手机壳
+    if (genNum) {
+      const tagModelMatch = t.match(/(?:iphone|苹果)\s*(1[4-9]|20)/i);
+      if (tagModelMatch && tagModelMatch[1] !== genNum && !new RegExp(`(?:iphone|苹果)?\\s*${tagModelMatch[1]}`, 'i').test(specModelBlob)) {
+        continue;
+      }
+    }
     // 严格商品事实过滤：严禁给非透明/非透黑/非软边硬背/非硅胶商品打错材质或错颜色标签
     if (!prodFacts.isTransparent && /(?:透明|高透|半透|不发黄)/.test(t)) continue;
     if (!prodFacts.isTranslucentBlack && /透黑/.test(t)) continue;
@@ -6944,12 +7097,15 @@ export async function composeOrderDrivenLiveNoteWithLlm({
   negativeKeywords = [],
   complianceRedlines = [],
   factorSlice = null,
+  promptFactors = [],
   coverRole = '',
   noteType = 'cart',
   isVideoNote = false,
   modelKey = '',
   thinkingLevel = 'auto',
   maxPick = 4,
+  rotationSeed = -1,
+  customPrompt = '',
 } = {}) {
   const safeAssets = (Array.isArray(candidateAssets) ? candidateAssets : [])
     .filter((a) => a && a.id && a.sourceKind !== 'case' && a.sourceKind !== 'viral');
@@ -6979,103 +7135,105 @@ export async function composeOrderDrivenLiveNoteWithLlm({
     const pool = [];
     const blob = `${profFullTitle} ${specModels.join(' ')}`;
     if (genNum) {
-      if (/Pro\s*Max|pm\b/i.test(blob)) pool.push(`苹果${genNum}pm`, `iPhone${genNum}ProMax`);
-      if (new RegExp(`${genNum}\\s*Pro(?!\\s*Max)`, 'i').test(blob)) pool.push(`${genNum}pro`, `苹果${genNum}pro`);
-      pool.push(`苹果${genNum}`);
+      if (/Pro\s*Max|pm\b/i.test(blob)) pool.push(`苹果${genNum}pm`, `${genNum}PM`);
+      if (new RegExp(`${genNum}\\s*Pro(?!\\s*Max)`, 'i').test(blob)) pool.push(`${genNum}Pro`, `苹果${genNum}Pro`);
+      // 若已精准命中 Pro / ProMax（如 18PM 勃艮第红新机），不再混入宽泛的「苹果18」稀释高客单精准人群
+      if (pool.length === 0) pool.push(`苹果${genNum}`);
     }
-    const otherGen = specModels.map((m) => (m.match(/1[4-9]|20/) || [])[0]).find((g) => g && g !== genNum);
-    if (otherGen) pool.push(`苹果${otherGen}pm`);
     return [...new Set(pool)];
   })();
-  const rotationIdx = Math.max(0, Array.isArray(recentTitles) ? recentTitles.length : 0);
+  const rotationIdx = Number.isInteger(rotationSeed) && rotationSeed >= 0
+    ? rotationSeed
+    : Math.max(0, Array.isArray(recentTitles) ? recentTitles.length : 0);
   const pickedModelAnchor = modelAnchorPool.length > 0 ? modelAnchorPool[rotationIdx % modelAnchorPool.length] : '';
 
   const colorMatch = profFacts.match(/(勃艮第酒红|勃艮第红|酒红|樱桃红|冰川蓝|沙漠金|原色钛|透黑|暗夜紫|深空灰|星光白|远峰蓝)/);
   const colorAnchor = colorMatch ? colorMatch[1] : '';
   const colorAliasPool = (() => {
-    if (/勃艮第|酒红|樱桃红/.test(colorAnchor)) return ['勃艮第酒红', '勃艮第红', '酒红色', '梅子红'];
+    if (/勃艮第|酒红|樱桃红/.test(colorAnchor)) return ['勃艮第红', '勃艮第酒红', '酒红色', '梅子红'];
     return colorAnchor ? [colorAnchor] : [];
   })();
   const pickedColorAnchor = colorAliasPool.length > 0 ? colorAliasPool[rotationIdx % colorAliasPool.length] : colorAnchor;
 
-  // 6 类小红书高点击买点词标题钩子轮转（融合数字反直觉 / 反常识避坑 / 身份痛点 / 轻互动 / 实拍反差 / 情绪共鸣）
+  // 6 类面向「刚提新机 × 显贵/显原机/显气质」人群的高点击标题钩子（彻底淘汰手滑党/别嫌老气/别买太厚）
   const hookAngles = [
-    { name: '数字反直觉买点钩', sample: '换了3个壳才留这一个✨ / 戴了30天亲测真不发黄🥹' },
-    { name: '反常识避坑钩', sample: '别乱买太厚的透明壳！… / 千万别瞎买！看清镜头框再入' },
-    { name: '身份痛点结果钩', sample: '怕摔党狂喜！这壳轻到像裸机✨ / 手汗党终于找到本命壳' },
-    { name: '轻互动提问钩', sample: '要买…的举手🙋‍♀️ / 姐妹们帮选！这个色好看吗？' },
-    { name: '原相机实拍反差钩', sample: '原相机实况直出！不偏色 / 没加滤镜居然长这样🥹' },
-    { name: '情绪共鸣种草钩', sample: '谁懂！…随手拍都巨美✨ / 美得有点犯规❤️' },
+    { name: '刚提新机共鸣钩', sample: '刚提18PM勃艮第红，第一只壳别掉价✨' },
+    { name: '显原机显贵钩', sample: '一万块的18PM勃艮第红，露出来才显贵❤️' },
+    { name: '穿搭显品味钩', sample: '18PM勃艮第红配灰大衣，太显气质了🫶' },
+    { name: '显白高级氛围钩', sample: '原相机直出！18PM酒红壳巨显手白🥹' },
+    { name: '同款新机互动钩', sample: '刚提18PM勃艮第红的举手🙋配啥壳？' },
+    { name: '挑壳颜值共鸣钩', sample: '挑了半天，只有这只配得上18PM酒红✨' },
   ];
   const activeHook = hookAngles[rotationIdx % hookAngles.length];
 
-  // 专注「颜值配色与日常氛围」主轴（简短口语、有温度、强活人感），严格绑定本品真实材质/色系
+  // 专注「刚提新机 × 高颜值 / 高级感 / 显贵 / 显气质 / 显白 / 显品味 / 显档次 / 显原机」主轴
   const prodFacts = extractProductFactProfile(profile);
   const isWineColor = /勃艮第|酒红|梅子红/.test(prodFacts.colorAnchor || profFacts);
   const colorLabel = prodFacts.colorAnchor || '这个颜色';
 
   const pillarSlots = [
-    { name: '秋冬配色穿搭', guide: `围绕「${colorLabel}」聊日常穿搭配色（配灰大衣/奶白毛衣/藏青外套的 10% 点睛感），像随手晒今天穿搭小配饰，轻松有温度` },
-    { name: '上手显白氛围', guide: `自然光下拿在手里的第一眼心动感，聊「${colorLabel}」耐看显白、不俗气的氛围，纯口语碎碎念` },
-    { name: '同色系高级感', guide: `聊聊为什么挑了半天还是留了这款「${colorLabel}」${prodFacts.isMatteFrosted ? '磨砂哑光' : (prodFacts.isTransparent ? '通透' : '')}壳，顺口夸一句日常拿在手里的质感` },
-    { name: '换壳好心情', guide: `刚换上新壳那种像换了新手机的小开心，分享日常通勤/咖啡馆/工位随手拍的温柔生活感` },
-    { name: '冬日新年红运', guide: `贴合岁末/新年换新壳的小仪式感，把「${colorLabel}」当冬日里悄悄提气色的一抹小心机，温柔不老土` },
+    { name: '刚提新机第一只壳', guide: `围绕「刚提一万块 ${colorLabel} 新机，绝不能被普通壳拉低档次」的心理，突出这只壳配得上新机的显贵与高级感` },
+    { name: '显原机显贵氛围', guide: prodFacts.isTransparent ? `主打「把一万块的原机${colorLabel}完美露出来、不遮原机高级感」，一眼显贵显品味` : `主打「同色低饱和${colorLabel}高级哑光质感，拿在手里像随身精品配饰，一眼显贵不俗气」` },
+    { name: '秋冬穿搭显品味', guide: `围绕「${colorLabel}」聊秋冬穿搭 10% 点睛法则（配灰大衣显贵/配奶白毛衣显温柔显气质），展现好品味` },
+    { name: '显手白提气色', guide: `自然光/对镜拍/咖啡馆随手拿在手里的第一眼心动，突出衬得手白一个度、显气质高级感` },
+    { name: '精致细节显档次', guide: `聚焦镜头框精致收口与利落轮廓，细看完全没有廉价塑料感，拿出手配得上高端新机档次` },
   ];
   const activePillar = pillarSlots[rotationIdx % pillarSlots.length];
 
-  // 顺口带过 1 句真实手感/安心细节（纯口语大白话，不背参数）
-  const objectionAngles = [
-    prodFacts.isTransparent
-      ? '背板清透不发雾，原机颜色露出来干干净净'
-      : (prodFacts.isMatteFrosted
-        ? '磨砂哑光摸着滑滑的还不沾指纹，手汗星人很安心'
-        : '握着顺手不打滑，日常拿着很舒服'),
-    '软边好拆好装不费指甲，贴膜也不顶边',
-    '镜头边微微高出一点，随手放桌上也不用提心吊胆',
-    '套上不笨重，单手回消息也挺轻巧',
-  ];
+  // 高定情绪买点（彻底取代「单手回消息轻巧 / 擦灰 / 好拆不费指甲 / 没磁吸」等低档次平价痛点）
+  const objectionAngles = prodFacts.isTransparent
+    ? [
+      '高透背板把一万块的原机色干干净净露出来，完全不遮原机高级感',
+      '同色系哑光收边配清透背板，一眼显贵不掉档次，完全没廉价感',
+      '镜头框精致收口很利落，拿在手里像原机自带的随身小配饰',
+      '自然光下衬得手白又显气质，搭大衣毛衣一眼看出好品味',
+    ]
+    : [
+      '细腻磨砂哑光自带老钱氛围，完全不沾指纹不显油腻廉价',
+      '低饱和色调上机巨显手白、显气质，随手拿在手里很显品味',
+      '全包镜头框精致收口很利落，稳稳配得上一万块新机的档次',
+      '秋冬配灰大衣奶白毛衣自带贵气感，对镜拍随手就很出片',
+    ];
   const activeObjection = objectionAngles[rotationIdx % objectionAngles.length];
 
-  // 极轻的真实小边界（活人感小坦白，不写生硬参数）
-  const honestFlawPool = [
-    !hasMagnetic ? '唯一就是没磁吸，平时不用磁吸支架的话完全不影响' : '',
-    '边缘用久了偶尔擦一下就跟新的一样',
-    '极致裸机党可能会觉得多了一点点存在感，但我还是图个安心',
-  ].filter(Boolean);
-  const activeHonestFlaw = honestFlawPool[rotationIdx % honestFlawPool.length];
-
-  // 5 类高评论率、有温度的颜值配色向短问句（100% 遵守本品事实，绝不杜撰透明/透黑）
+  // 5 类聚焦「刚提新机晒壳欲 + 显贵/显白/显原机审美站队」的高评论率精准人群钩子（彻底淘汰问卷/磁吸/是或否问句）
+  const modelTag = pickedModelAnchor || (genNum ? `${genNum}PM` : '18PM');
   const commentHookAngles = [
     {
-      name: '穿搭配色帮选钩',
+      name: '刚提新机晒壳钩',
+      sample: `刚拿到${modelTag}${colorLabel}的姐妹举手🙋，你们第一只壳配的啥色？`,
+    },
+    {
+      name: '穿搭配色显贵钩',
       sample: isWineColor
-        ? '这个酒红配灰大衣还是奶白毛衣更好看呀？帮选一个👇'
-        : `你们觉得${colorLabel}配浅色衣服还是深色衣服更显白呀？👇`,
+        ? `${modelTag}${colorLabel}配灰大衣显贵，还是配奶白毛衣显温柔？帮选👇`
+        : `${modelTag}${colorLabel}配浅色外套显白，还是配深色大衣更显贵呀？👇`,
     },
     {
-      name: '同款晒壳举手钩',
-      sample: `拿到${pickedModelAnchor || '新机'}的姐妹举手🙋，你们都配了啥颜色的壳？`,
+      name: '显原机审美站队钩',
+      sample: prodFacts.isTransparent
+        ? `一万块的${modelTag}${colorLabel}，你们爱露原机的透明款还是同色磨砂款？👇`
+        : `一万块的${modelTag}${colorLabel}，你们爱同色高级磨砂还是露原机的透明款？👇`,
     },
     {
-      name: '换壳频率闲聊钩',
-      sample: '换上新壳突然觉得手机变新了🥹 你们平时多久换一次壳呀？',
+      name: '新机挑壳抄作业钩',
+      sample: `刚提${modelTag}${colorLabel}的姐妹，挑到配得上这颜色的壳了吗？评论区抄作业👇`,
     },
     {
-      name: '质感偏好二选一钩',
-      sample: prodFacts.isMatteFrosted
-        ? '姐妹们平时更爱磨砂肤感还是亮面壳呀？我用完磨砂真的回不去了👇'
-        : (prodFacts.isTransparent && prodFacts.isTranslucentBlack
-          ? '你们更偏爱全透还是透黑呀？纠结死了帮选一个👇'
-          : '你们换壳更看重颜值配色还是手感轻薄呀？👇'),
-    },
-    {
-      name: '真实边界轻问钩',
-      sample: !hasMagnetic
-        ? '唯一就是这款没磁吸，你们平时用得上磁吸功能吗？'
-        : '你们买壳会为了好看妥协一点点厚度吗？',
+      name: '显白气质二选一钩',
+      sample: `拿${modelTag}${colorLabel}对镜拍，配深色衣服更显贵还是浅色更显手白呀？👇`,
     },
   ];
-  const activeCommentHook = commentHookAngles[rotationIdx % commentHookAngles.length];
+  const hookPick = selectCommentHookSlot(promptFactors, {
+    candidates: commentHookAngles,
+    rotationIdx,
+  });
+  const activeCommentHook = hookPick.hook;
+  const commentHookPromptLine = hookPick.mode === 'explore'
+    ? `   - ③ 有温度的精准人群短互动问句（10% 新钩探索）：最后一行自由原创 1 句 ≤28 字的闺蜜口语提问，**必须同时锚定「${modelTag}」与「${colorLabel}/选壳偏好」作为人群筛子**（只吸引潜在买壳客评论，严禁泛闲聊如“多久换一次壳”或“好看吗/显白吗”）！`
+    : (hookPick.mode === 'variant'
+      ? `   - ③ 有温度的精准人群短互动问句（赢家微调变体 · 【${activeCommentHook.name}】）：保留「${hookPick.bestSnippet || activeCommentHook.sample}」的高评论人群筛选结构，微调具体穿搭/场景词避免复读，**严禁**写成“好看吗/显白吗”！`
+      : `   - ③ 有温度的精准人群短互动问句（${hookPick.mode === 'exploit' ? '70% 赢家直用' : '精准轮转'} · 【${activeCommentHook.name}】）：最后一行放 1 句自带「${modelTag}+${colorLabel}」人群筛子的闺蜜口语短问句（优先参考已验证高回复写法：「${hookPick.bestSnippet || activeCommentHook.sample}」），**严禁**写“好看吗/显白吗/先收藏备用”等客套废话！`);
 
   // 封面-标题-正文一致性硬锁（小红书五问自检：封面承诺的，内容第一句必须对上）
   const safeCoverRole = String(coverRole || '').trim();
@@ -7132,36 +7290,39 @@ export async function composeOrderDrivenLiveNoteWithLlm({
     ].filter(Boolean).join('\n')
     : '';
 
+  const customLiveBlock = buildCustomPromptOverrideBlock(customPrompt);
   const systemPrompt = [
+    customLiveBlock,
     isVideoNote
-      ? '你是小红书真实买家/普通女生，刚给新手机换上新壳越看越喜欢，随手拍了一小段上手实拍视频发日常分享（像发闺蜜群的碎碎念，有温度、活人感强，绝不是数码测评博主，也不是商家硬广）。'
-      : '你是小红书真实买家/普通女生，刚给新手机换上新壳越看越喜欢，随手拍实况发日常分享（像发闺蜜群的碎碎念，有温度、活人感强，绝不是数码测评博主，也不是商家硬广）。',
-    '【小红书颜值配色 + 活人感高评论率铁律（必须严格遵守）】',
-    `1. 聚焦颜值配色【${activePillar.name}】：${activePillar.guide}。正文严格控制在 **40~85 字**（2~3 句极短自然段，用 \\n 分行），简短口语化、有温度、强活人感；严禁写长篇小作文、数码评测参数腔（如“专版对着镜头拍了一遍/开孔实测”）或廉价导购腔（“闭眼冲/绝绝子/强烈安利”）。`,
-    `2. 自然点缀 emoji：标题带 1 个贴合氛围的 emoji（本篇优先选 ${freshEmojiCandidates.slice(0, 4).join('/')}），正文穿插 1~2 个自然 emoji；${overusedEmojis.length ? `近几篇已高频用过 ${overusedEmojis.join(' ')}，本篇标题严禁再以它们结尾！` : ''}`,
-    '3. 严禁反话/贬义语病与绝对化词：禁止出现“膈应、恶心、丑、廉价、糊弄、翻车、永久不发黄、100%防摔”等词！',
-    `4. 简短三句节奏（总字数严控 40~85 字）：\n   - ① 颜值配色心动（1 句）：自然聊配色显白、耐看或配衣服有多搭；\n   - ② 顺口真实手感（1 句）：用大白话带过「${activeObjection}」（可顺口极轻带半句「${activeHonestFlaw}」，不端着）；\n   - ③ 有温度的短互动问句（结尾 1 句，【${activeCommentHook.name}】）：最后一行放 1 句闺蜜聊天式、零门槛可回复的短问句（参考：「${activeCommentHook.sample}」），**严禁**写“好看吗/显白吗/喜欢点收藏”等客套废话！`,
+      ? '你是刚提 iPhone 18 Pro Max / 18 Pro 新机的精致女生，刚挑到一只配得上新机的高颜值手机壳，随手拍了一小段上手实拍视频发日常分享（简短口语、有温度、活人感强，绝不是数码测评博主，也不是平价实用导购）。'
+      : '你是刚提 iPhone 18 Pro Max / 18 Pro 新机的精致女生，刚挑到一只配得上新机的高颜值手机壳，随手拍实况发日常分享（简短口语、有温度、活人感强，绝不是数码测评博主，也不是平价实用导购）。',
+    '【刚提新机人群 · 颜值配色 + 高定情绪买点 + 高评论率铁律（必须严格遵守）】',
+    `1. 聚焦颜值配色与新机高定情绪【${activePillar.name}】：${activePillar.guide}。正文严格控制在 **40~85 字**（2~3 句极短自然段，用 \\n 分行），简短口语化、有温度、强活人感。`,
+    '2. **严禁平价通用痛点与拉低档次话术**：禁止复读「套上不笨重、单手回消息轻巧」「边缘擦擦就干净」「好拆不费指甲」「手滑党别慌」「没磁吸」「别嫌老气」，禁止写散文比喻腔（如“像把热红酒穿手机上”）、数码评测参数腔或廉价导购腔（“闭眼冲/绝绝子/强烈安利”）。',
+    `3. 自然点缀 emoji 与字数安全：标题严格控制在 **10~17 字**（绝不超过 20 字，防截断和乱码），带 1 个贴合氛围的 emoji（本篇优先选 ${freshEmojiCandidates.slice(0, 4).join('/')}），正文穿插 1~2 个自然 emoji；${overusedEmojis.length ? `近几篇已高频用过 ${overusedEmojis.join(' ')}，本篇标题严禁再以它们结尾！` : ''}`,
+    '4. 严禁错别字（绝不能把「勃艮第红」写成「勃第红」）、反话/贬义语病与绝对化词（膈应、恶心、丑、廉价、糊弄、翻车、永久不发黄、100%防摔）！',
+    `5. 简短三句节奏（总字数严控 40~85 字）：\n   - ① 新机颜值配色心动（1 句）：围绕「高颜值 / 高级感 / 显贵 / 显气质 / 显白 / 显品味 / 显档次 / 显原机」自然表达；\n   - ② 显原机/显档次细节（1 句）：用大白话带过「${activeObjection}」（让一万块新机不掉价，绝不背参数）；\n${commentHookPromptLine}`,
     coverConsistencyRule,
-    overusedPhrases.length ? `5. 去复读硬约束：近期已高频出现「${overusedPhrases.join('、')}」，本篇标题和正文一律禁止复用这些词！` : '5. 严禁照抄参考案例原句，绝不机械每篇结尾喊“左下角同款自取”。',
+    overusedPhrases.length ? `6. 去复读硬约束：近期已高频出现「${overusedPhrases.join('、')}」，本篇标题和正文一律禁止复用这些词！` : '6. 严禁照抄参考案例原句，绝不机械每篇结尾喊“左下角同款自取”。',
     '【工作顺序铁律（Copy-First）】',
-    `第一步：原创 1 篇简短有温度的颜值配色小红书${isVideoNote ? '主图视频笔记' : '实况图文'}（简短口语标题 + 40~85 字活人感正文 + 精准 8 格转化话题）：`,
-    '  - 标题严格 ≤ 20 字（建议 10~18 字，含 1 个 emoji），简短口语化、有颜值画面感，必须避开「近 7 天已用标题」的开头和套路；',
+    `第一步：原创 1 篇面向刚提新机精致女生的颜值配色小红书${isVideoNote ? '主图视频笔记' : '实况图文'}（10~17 字口语标题 + 40~85 字活人感正文 + 精准 8 格转化话题）：`,
+    '  - 标题建议 10~17 字（严格 ≤ 20 字，含 1 个 emoji），简短口语、有显贵/显白/显原机画面感，必须避开「近 7 天已用标题」的开头和套路；',
     titleAnchorRule,
-    '  - 正文 40~85 字，用 \\n 分 2~3 极短句，有温度、活人感强，末尾带 1 句高回复率短问句；' + (isCart ? '保持真实自用分享感，靠颜值氛围、评论互动与左下角商品卡自然承接转化。' : '保持纯净自用分享感，不写导购词。'),
-    `  - 话题标签严格输出 8 个精准转化标签（不带 # 号），按「2 个大流量机型词（如 苹果18手机壳 / iPhone18pro手机壳）+ 2 个精准长尾机型壳词（如 iPhone18promax手机壳）+ 2 个本品真实色系/材质词（${prodFacts.isTransparent ? '如 勃艮第红 / 透明手机壳' : '如 勃艮第红 / 磨砂手机壳 / 全包防摔'}）+ 2 个高转化搜货词（如 手机壳推荐高级小众 / 显白手机壳 / 防摔手机壳）」配比；严禁给非透明/非软边硬背/非透黑商品打错标签，严禁输出过时活动词（购物狂欢/双11）或零购买意图词（实况分享/日常换壳/随手拍/好物分享）。`,
+    '  - 正文 40~85 字，用 \\n 分 2~3 极短句，有温度、活人感强，末尾带 1 句高回复率新机主互动短问句；' + (isCart ? '保持真实自用分享感，靠高颜值显贵氛围、评论互动与左下角商品卡自然承接转化。' : '保持纯净自用分享感，不写导购词。'),
+    `  - 话题标签严格输出 8 个精准转化标签（不带 # 号），按「2 个大流量机型词（如 苹果18手机壳 / iPhone18pro手机壳）+ 2 个精准长尾机型壳词（如 iPhone18promax手机壳）+ 2 个本品真实色系/材质词（${prodFacts.isTransparent ? '如 勃艮第红 / 透明手机壳' : '如 勃艮第红 / 磨砂手机壳 / 全包防摔'}）+ 2 个高转化搜货词（如 手机壳推荐高级小众 / 显白手机壳 / 高级感手机壳）」配比；严禁给非透明/非软边硬背/非透黑商品打错标签，严禁错别字，严禁过时活动词或泛词。`,
     isVideoNote
       ? ''
       : ('第二步：根据你刚写好的文案，从「本品可用原创素材清单」中挑选最匹配的 1~' + pickCap + ' 张，并按顺序排布（第 1 张做封面定点击，后续做细节/氛围承接）。\n  - 只能从清单里提供的 id 中挑选，必须优先选「本品实况图」做 P1 封面；若本品实况图不足 3 张，可搭配「本品实拍细节图」做 P2~P4 细节承接补齐 3~4 张，严禁编造不存在的 id。'),
     '【硬红线】',
     '1. 严禁违禁词（第一、最、顶级、绝对、100%、根治、全网最低、永久不发黄等）。',
-    hasMagnetic ? '' : '2. 商品无磁吸功能，除顺口坦诚说明“没磁吸”外，严禁暗示具备磁吸/MagSafe 功能。',
+    hasMagnetic ? '' : '2. 商品无磁吸功能，严禁提及或暗示磁吸/MagSafe 功能。',
     negativeKeywords.length ? `3. 避开零曝光避坑词：${negativeKeywords.slice(0, 10).join('、')}` : '',
     complianceRedlines.length ? `4. 遵守合规红线：${complianceRedlines.slice(0, 6).join('；')}` : '',
     (factorSlice && factorSlice.promptBlock) ? factorSlice.promptBlock : '',
     '只输出严格合法的 JSON 对象，不要 markdown 代码块，不要任何多余解释：',
     isVideoNote
-      ? '{"title":"...","body":"颜值配色心动短句...\\n真实手感短句...\\n温暖互动短问句？","hashtags":["标签1","标签2","标签3","标签4","标签5","标签6","标签7","标签8"]}'
-      : '{"title":"...","body":"颜值配色心动短句...\\n真实手感短句...\\n温暖互动短问句？","hashtags":["标签1","标签2","标签3","标签4","标签5","标签6","标签7","标签8"],"selectedAssetIds":["med_..."],"selectionReason":"简述为何这样配图"}',
+      ? '{"title":"...","body":"新机颜值配色心动短句...\\n显原机显档次细节短句...\\n新机主高评论率短问句？","hashtags":["标签1","标签2","标签3","标签4","标签5","标签6","标签7","标签8"]}'
+      : '{"title":"...","body":"新机颜值配色心动短句...\\n显原机显档次细节短句...\\n新机主高评论率短问句？","hashtags":["标签1","标签2","标签3","标签4","标签5","标签6","标签7","标签8"],"selectedAssetIds":["med_..."],"selectionReason":"简述为何这样配图"}',
   ].filter(Boolean).join('\n');
 
   const userPrompt = [
@@ -7219,7 +7380,7 @@ export async function composeOrderDrivenLiveNoteWithLlm({
     hashtags: parsed.hashtags || [],
     profile,
     isSingleVisual: isVideoNote || effectivePickIds.length <= 1,
-    commentHook: activeCommentHook.sample,
+    commentHook: hookPick.bestSnippet || activeCommentHook.sample,
   });
   const { title, body, hashtags } = sanitized;
   if (!title || !body) {

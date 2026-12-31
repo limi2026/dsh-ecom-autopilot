@@ -3039,6 +3039,7 @@
       ui.cfgDraft = {
         tab: 'model',
         modelTab: 'copy',
+        promptTab: 'liveNoteCopy',
         quota: {
           dailyCardLimit: Number(q.dailyCardLimit || 3),
           cleanDays: Number(q.cleanDays || 7),
@@ -3058,6 +3059,7 @@
           videoModel: mc.videoModel || 'dreamina_seedance_40_vision',
           videoResolution: mc.videoResolution || '720p',
         },
+        copyPrompts: Object.assign({}, (d.copyPrompts && typeof d.copyPrompts === 'object') ? d.copyPrompts : {}),
         uiConfig: uc,
       };
       return ui.cfgDraft;
@@ -3760,7 +3762,7 @@
           + '<div class="ea-zen-hero-title">上传首款产品实拍图，启动全自动运营</div>'
           + '<button type="button" class="ea-btn primary" data-goto-assets-sub="products">传产品图</button>'
           + '</div></div>';
-      } else if (stripItems.length > 0 || bnKey === 'data') {
+      } else if (stripItems.length > 0 || pendingNotes.length > 0 || bnKey === 'data') {
         var liveStripIds = stripItems.filter(function (it) { return Boolean(it.hasLivePhoto || it.isVideoNote); }).map(function (it) { return it.noteId; }).filter(Boolean);
         var leftArrowSvg = '<svg width="14" height="44" viewBox="0 0 14 44" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="11 4 3 22 11 40"/></svg>';
         var rightArrowSvg = '<svg width="14" height="44" viewBox="0 0 14 44" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="3 4 11 22 3 40"/></svg>';
@@ -3768,17 +3770,22 @@
           + '<div class="ea-zen-hero-top">'
           + '<div class="ea-zen-hero-head">'
           + '<button type="button" class="ea-zen-hero-link" data-goto-launch-stage="pending">'
-          + '<div class="ea-zen-hero-title">待发布笔记 <span class="ea-mono" style="color:#059669">' + stripItems.length + '</span> 篇' + (stripQueueList.length > stripItems.length ? ' <span style="font-size:11px;font-weight:400;color:#71717a">/ 共 ' + stripQueueList.length + '</span>' : '') + ' ›</div>'
+          + '<div class="ea-zen-hero-title">待发布笔记 <span class="ea-mono" style="color:#059669">' + stripItems.length + '</span> 篇' + (pendingNotes.length > stripItems.length ? ' <span style="font-size:11px;font-weight:400;color:#71717a">/ 共 ' + pendingNotes.length + '</span>' : '') + ' ›</div>'
           + '</button>'
           + '</div>'
           + '<div style="display:flex;align-items:center;gap:8px">'
+          + (stripItems.length === 0 && pendingNotes.length > 0
+            ? '<button type="button" id="eaDashRestoreStripBtn" class="ea-btn primary" title="将全部待发布笔记恢复到首页清单">恢复</button>'
+            : '')
           + (bnKey === 'data'
             ? '<button type="button" id="eaDashSyncBtn" class="ea-btn" title="拉取全渠道最新曝光与出单数据">同步</button>'
             : '')
           + (liveStripIds.length > 0
             ? '<button type="button" id="eaDashBatchPhotosBtn" class="ea-btn" ' + (ui.dashBatchPhotosImporting ? 'disabled' : '') + ' title="将当前待发笔记同步至 iPhone 相簿">' + (ui.dashBatchPhotosImporting ? '入库中…' : '入相册') + '</button>'
             : '')
-          + '<button type="button" id="eaDashDailyPackQrBtn" class="ea-btn primary" title="手机扫码连续发布当前笔记清单">扫码发</button>'
+          + (stripItems.length > 0
+            ? '<button type="button" id="eaDashDailyPackQrBtn" class="ea-btn primary" title="手机扫码连续发布当前笔记清单">扫码发</button>'
+            : '')
           + '</div></div>'
           + (stripItems.length > 0
             ? '<div class="ea-zen-thumbs-wrap">'
@@ -4468,6 +4475,13 @@
           : '')
         + '</div>'
         + '<div class="ea-toolbar-r">'
+        + (pendingAll.length > 0
+          ? '<button type="button" id="eaBatchReassembleBtn" class="ea-btn" ' + (ui.batchReassembleState ? 'disabled' : '') + ' title="' + esc(checkedCount > 0 ? ('按最新提示词批量重组装已勾选的 ' + checkedCount + ' 篇待发笔记') : ('按最新提示词批量重组装全部 ' + pendingAll.length + ' 篇待发笔记')) + '">'
+            + (ui.batchReassembleState
+              ? (ICONS.loader + '<span>重组装 ' + ui.batchReassembleState.done + '/' + ui.batchReassembleState.total + '</span>')
+              : '重组装')
+            + '</button>'
+          : '')
         + (checkedLiveCount > 0 && !isStaticFilterView
           ? '<button type="button" id="eaBatchImportPhotosBtn" class="ea-btn" ' + (ui.nePhotosImporting ? 'disabled' : '') + ' title="导入照片 App">'
             + (ui.nePhotosImporting ? (ICONS.loader + '<span>入库中</span>') : ('入相册 ' + checkedLiveCount))
@@ -7784,7 +7798,96 @@
         + '</div>'
         + '</div>';
 
-      var bodyHtml = modelCardHtml + photosWatchCardHtml + platformCardHtml;
+      var promptCatalog = Array.isArray(d && d.copyPromptCatalog) && d.copyPromptCatalog.length > 0
+        ? d.copyPromptCatalog
+        : [];
+      var cpDraft = (cfg && cfg.copyPrompts && typeof cfg.copyPrompts === 'object') ? cfg.copyPrompts : {};
+      var activePromptKey = (cfg && cfg.promptTab && promptCatalog.some(function (it) { return it.key === cfg.promptTab; }))
+        ? cfg.promptTab
+        : (promptCatalog[0] ? promptCatalog[0].key : 'liveNoteCopy');
+      var activePromptItem = promptCatalog.find(function (it) { return it.key === activePromptKey; }) || promptCatalog[0] || null;
+      var activeCustomText = activePromptItem ? String(cpDraft[activePromptItem.key] || '') : '';
+      var activeDefaultText = activePromptItem ? String(activePromptItem.defaultPrompt || '') : '';
+      var activePromptValue = activeCustomText || activeDefaultText;
+      var activeIsCustom = Boolean(activeCustomText && activeCustomText.trim() && activeCustomText.trim() !== activeDefaultText.trim());
+      var copyPromptsCardHtml = promptCatalog.length > 0
+        ? '<div class="ea-card" style="padding:18px;display:flex;flex-direction:column;gap:12px">'
+          + '<div class="ea-cfg-sec-hd" style="margin-bottom:0">'
+          + '<div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap">'
+          + '<span class="ea-cfg-sec-title">文案提示词</span>'
+          + '<span style="font-size:11.5px;color:#71717a">' + esc(activeIsCustom ? '当前已自定义' : '当前使用默认') + '</span>'
+          + '</div>'
+          + '<div style="display:flex;align-items:center;gap:8px">'
+          + '<button type="button" id="eaResetCopyPromptBtn" class="ea-btn sm" ' + (activeIsCustom ? '' : 'disabled') + '>恢复</button>'
+          + '<button type="button" id="eaSaveCopyPromptsBtn" class="ea-btn primary sm">保存</button>'
+          + '</div>'
+          + '</div>'
+          + '<div style="display:flex;flex-wrap:wrap;gap:6px">'
+          + promptCatalog.map(function (it) {
+            var isAct = it.key === activePromptKey;
+            var hasCus = Boolean(cpDraft[it.key] && String(cpDraft[it.key]).trim() && String(cpDraft[it.key]).trim() !== String(it.defaultPrompt || '').trim());
+            return '<button type="button" class="ea-btn sm' + (isAct ? ' primary' : '') + '" data-cfg-prompt-tab="' + esc(it.key) + '" style="height:28px;padding:0 11px;font-size:12px">'
+              + esc(it.label)
+              + (hasCus ? '<span style="display:inline-block;width:5px;height:5px;border-radius:50%;background:' + (isAct ? '#fde047' : '#2563eb') + ';margin-left:5px;vertical-align:middle"></span>' : '')
+              + '</button>';
+          }).join('')
+          + '</div>'
+          + (activePromptItem
+            ? '<div style="display:flex;align-items:center;justify-content:space-between;gap:8px;font-size:11.5px;color:#71717a">'
+              + '<span>' + esc(activePromptItem.desc || '') + '</span>'
+              + '<span id="eaCfgCopyPromptCount" class="ea-mono" style="color:#a1a1aa">' + activePromptValue.length + ' / 2000</span>'
+              + '</div>'
+              + '<textarea id="eaCfgCopyPromptInput" class="ea-input" rows="7" maxlength="2000" style="width:100%;min-height:142px;padding:10px 12px;font-size:12.5px;line-height:1.6;resize:vertical;font-family:inherit" placeholder="留空将使用内置默认提示词">' + esc(activePromptValue) + '</textarea>'
+              + '<div style="font-size:11px;color:#a1a1aa">直接修改即生效（点保存落库）；商品物理事实反杜撰锁与违禁词红线始终自动保护。</div>'
+            : '')
+          + (function () {
+            var copyFactors = (Array.isArray(d && d.promptFactors) ? d.promptFactors : [])
+              .filter(function (f) { return f && f.scope === 'copy'; })
+              .sort(function (a, b) {
+                var aLock = a.locked && a.locked !== 'none' ? 1 : 0;
+                var bLock = b.locked && b.locked !== 'none' ? 1 : 0;
+                if (bLock !== aLock) return bLock - aLock;
+                var aRank = a.status === 'hard' ? 2 : (a.status === 'soft' ? 1 : 0);
+                var bRank = b.status === 'hard' ? 2 : (b.status === 'soft' ? 1 : 0);
+                if (bRank !== aRank) return bRank - aRank;
+                return (Number(b.trials) || 0) - (Number(a.trials) || 0);
+              })
+              .slice(0, 6);
+            if (!copyFactors.length) {
+              return '<div style="padding-top:10px;border-top:1px solid #f4f4f5;font-size:11.5px;color:#a1a1aa">自动进化因子：同步笔记数据或发布/重组装后自动沉淀 Top-3 正/负向规律（样本 ≥ 3 自动生效）。</div>';
+            }
+            return '<div style="padding-top:10px;border-top:1px solid #f4f4f5;display:flex;flex-direction:column;gap:8px">'
+              + '<div style="display:flex;align-items:center;justify-content:space-between;gap:8px">'
+              + '<span style="font-size:12px;font-weight:600;color:#27272a">自动进化因子（L3 动态注入）</span>'
+              + '<span style="font-size:11px;color:#a1a1aa">按 CTR / 评论率 / 出单自动升降权，支持置顶或拉黑</span>'
+              + '</div>'
+              + '<div style="display:flex;flex-direction:column;gap:6px">'
+              + copyFactors.map(function (f) {
+                var isNeg = f.locked === 'ban' || f.polarity === 'negative';
+                var dotColor = isNeg ? '#e11d48' : '#16a34a';
+                var statusTxt = f.locked === 'pin' ? '已置顶' : (f.locked === 'ban' ? '已拉黑' : (f.status === 'hard' ? '生效中' : (f.status === 'soft' ? '软推荐' : '观察中')));
+                var metaTxt = Math.round((Number(f.winRate) || 0) * 100) + '% · ' + (Number(f.trials) || 0).toFixed(1) + '次'
+                  + (Number(f.avgCtr) > 0 ? (' · CTR ' + Number(f.avgCtr).toFixed(1) + '%') : '')
+                  + (Number(f.avgCes) > 0 ? (' · CES ' + Math.round(Number(f.avgCes))) : '');
+                return '<div style="display:flex;align-items:center;justify-content:space-between;gap:8px;padding:6px 10px;border-radius:8px;background:#fafafa;border:1px solid #f4f4f5">'
+                  + '<div style="display:flex;align-items:center;gap:8px;min-width:0;flex:1">'
+                  + '<span style="width:7px;height:7px;border-radius:50%;background:' + dotColor + ';flex-shrink:0"></span>'
+                  + '<span style="font-size:12px;color:#18181b;font-weight:500;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">' + esc(f.label) + '</span>'
+                  + '<span style="font-size:11px;color:#71717a;flex-shrink:0">' + esc(statusTxt + ' · ' + metaTxt) + '</span>'
+                  + '</div>'
+                  + '<div style="display:flex;align-items:center;gap:4px;flex-shrink:0">'
+                  + '<button type="button" class="ea-btn xs' + (f.locked === 'pin' ? ' primary' : '') + '" data-lock-factor="' + esc(f.id) + '" data-lock-mode="' + (f.locked === 'pin' ? 'none' : 'pin') + '">置顶</button>'
+                  + '<button type="button" class="ea-btn xs' + (f.locked === 'ban' ? ' danger' : '') + '" data-lock-factor="' + esc(f.id) + '" data-lock-mode="' + (f.locked === 'ban' ? 'none' : 'ban') + '">拉黑</button>'
+                  + '</div>'
+                  + '</div>';
+              }).join('')
+              + '</div>'
+              + '</div>';
+          })()
+          + '</div>'
+        : '';
+
+      var bodyHtml = modelCardHtml + copyPromptsCardHtml + photosWatchCardHtml + platformCardHtml;
       return '<section class="ea-panel" style="display:flex;flex-direction:column;gap:14px">'
         + '<div class="ea-head-row" style="align-items:center;justify-content:space-between;flex-wrap:wrap;gap:10px">'
         + subSegHtml
@@ -9032,6 +9135,35 @@
         render();
         return;
       }
+      var cfgPromptTabBtn = t.closest('[data-cfg-prompt-tab]');
+      if (cfgPromptTabBtn) {
+        ensureCfgDraft().promptTab = cfgPromptTabBtn.dataset.cfgPromptTab || 'liveNoteCopy';
+        render();
+        return;
+      }
+      if (t.closest('#eaResetCopyPromptBtn')) {
+        var draftP = ensureCfgDraft();
+        var activePKey = draftP.promptTab || 'liveNoteCopy';
+        if (!draftP.copyPrompts) draftP.copyPrompts = {};
+        draftP.copyPrompts[activePKey] = '';
+        showToast('已恢复默认提示词，点「保存」生效');
+        render();
+        return;
+      }
+      if (t.closest('#eaSaveCopyPromptsBtn')) {
+        var draftPSave = ensureCfgDraft();
+        api('/quota', {
+          method: 'PATCH',
+          body: {
+            copyPrompts: draftPSave.copyPrompts || {},
+          },
+        }).then(function () {
+          ui.cfgDraft = null;
+          showToast('文案提示词已保存');
+          loadState();
+        }).catch(function (err) { showToast(err.message); });
+        return;
+      }
       if (t.closest('#eaSaveQuotaBtn')) {
         var draftCfg = ensureCfgDraft();
         var qOut = draftCfg.quota || (ui.data && ui.data.quota) || {};
@@ -9064,6 +9196,70 @@
           profileId: firstMain ? firstMain.id : undefined,
           prompt: '按已出单爆款生成 1 张新主图并组装商品卡，避开零曝光词',
         });
+        return;
+      }
+
+      if (t.closest('#eaDashRestoreStripBtn')) {
+        var restoreItems = (ui.data && Array.isArray(ui.data.queue) ? ui.data.queue : []).filter(function (q) {
+          return q && q.publishStatus !== 'published' && q.publishStatus !== 'pending_claim' && q.checked === false && (q.contentType === 'note' || Boolean(q.noteId));
+        });
+        if (!restoreItems.length) { loadState(); return; }
+        Promise.all(restoreItems.map(function (q) {
+          return api('/queue/' + encodeURIComponent(q.id), { method: 'PATCH', body: { checked: true } });
+        })).then(function () {
+          showToast('已恢复 ' + restoreItems.length + ' 篇待发布笔记到首页清单');
+          loadState();
+        }).catch(function (err) { showToast(err.message); });
+        return;
+      }
+
+      if (t.closest('#eaBatchReassembleBtn') && !ui.batchReassembleState) {
+        var allPendingNotesQ = (ui.data && Array.isArray(ui.data.queue) ? ui.data.queue : []).filter(function (q) {
+          return q && q.publishStatus !== 'published' && q.publishStatus !== 'pending_claim' && q.contentType !== 'video' && !q.videoId && (q.contentType === 'note' || Boolean(q.noteId));
+        });
+        var checkedPendingQ = allPendingNotesQ.filter(function (q) { return q.checked !== false; });
+        var targetQ = checkedPendingQ.length > 0 ? checkedPendingQ : allPendingNotesQ;
+        var seenNids = {};
+        var targetNoteIds = [];
+        targetQ.forEach(function (q) {
+          var nid = String(q.noteId || q.refId || '').trim();
+          if (nid && !seenNids[nid]) {
+            seenNids[nid] = true;
+            targetNoteIds.push(nid);
+          }
+        });
+        if (!targetNoteIds.length) {
+          showToast('暂无可重组装的待发笔记');
+          return;
+        }
+        ui.batchReassembleState = { done: 0, total: targetNoteIds.length, ok: 0, fail: 0 };
+        render();
+        (function runNextReassemble(idx) {
+          if (idx >= targetNoteIds.length) {
+            var stFin = ui.batchReassembleState || { ok: 0, fail: 0, total: targetNoteIds.length };
+            ui.batchReassembleState = null;
+            showToast('批量重组装完成：成功 ' + stFin.ok + ' / 共 ' + stFin.total + ' 篇' + (stFin.fail ? ('（失败 ' + stFin.fail + ' 篇）') : ''), stFin.fail > 0 && stFin.ok === 0);
+            loadState();
+            return;
+          }
+          api('/notes/' + encodeURIComponent(targetNoteIds[idx]) + '/reassemble', { method: 'POST', body: {} })
+            .then(function () {
+              if (ui.batchReassembleState) {
+                ui.batchReassembleState.done += 1;
+                ui.batchReassembleState.ok += 1;
+              }
+              render();
+              runNextReassemble(idx + 1);
+            })
+            .catch(function () {
+              if (ui.batchReassembleState) {
+                ui.batchReassembleState.done += 1;
+                ui.batchReassembleState.fail += 1;
+              }
+              render();
+              runNextReassemble(idx + 1);
+            });
+        })(0);
         return;
       }
 
@@ -13497,6 +13693,14 @@
     function onInput(e) {
       var t = e.target;
       if (ui.cfgDraft) {
+        if (t.id === 'eaCfgCopyPromptInput') {
+          var pKey = ui.cfgDraft.promptTab || 'liveNoteCopy';
+          if (!ui.cfgDraft.copyPrompts) ui.cfgDraft.copyPrompts = {};
+          ui.cfgDraft.copyPrompts[pKey] = String(t.value || '');
+          var cntEl = container.querySelector('#eaCfgCopyPromptCount');
+          if (cntEl) cntEl.textContent = String(t.value || '').length + ' / 2000';
+          return;
+        }
         if (t.id === 'eaCfgBrandTitle') { ui.cfgDraft.uiConfig.brandTitle = t.value; return; }
         if (t.id === 'eaQCards') { ui.cfgDraft.quota.dailyCardLimit = Number(t.value) || 3; return; }
         if (t.id === 'eaQCleanDays') { ui.cfgDraft.quota.cleanDays = Number(t.value) || 7; return; }

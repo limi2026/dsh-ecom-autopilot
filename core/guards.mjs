@@ -38,7 +38,7 @@ export const BANNED_WORDS = [
 ];
 
 // 日常序数/摄影视角表达（如「第一天」「第一时间」「第一人称」「第一视角」）不属于广告法极限词「第一」
-const SAFE_ORDINAL_FIRST_RE = /第一(?:天|时间|次|眼|步|张|个|件|行|反应|印象|感觉|批|波|秒|下|回|人称|视角)/g;
+const SAFE_ORDINAL_FIRST_RE = /第一(?:天|时间|次|眼|步|张|个|件|只|款|套|抹|层|代|版|句|幕|位|名|排|轮|组|行|反应|印象|感觉|批|波|秒|下|回|人称|视角)/g;
 
 function normalizeRedlinePhrases(extraRedlines = []) {
   if (!Array.isArray(extraRedlines) || extraRedlines.length === 0) return [];
