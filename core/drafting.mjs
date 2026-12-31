@@ -6760,16 +6760,64 @@ export async function evaluateCaseCoverWithLlm({
  * 统一小红书极简高转化文案规范（Single Source of Truth）：
  * 自动驾驶组装实况图文、相册导入自动组装实况图文/主图视频笔记、笔记详情页重组装（图文 & 视频）全部共用此规范。
  */
+/**
+ * 0-Token 商品物理事实档案提取（严格基于商品标题/标签/规格，绝不凭空假设透明/透黑/软边硬背/硅胶等属性）。
+ */
+export function extractProductFactProfile(profile = null) {
+  const title = String(profile?.title || profile?.shortTitle || '').trim();
+  const points = Array.isArray(profile?.sellingPoints) ? profile.sellingPoints.filter(Boolean) : [];
+  const specColors = Array.isArray(profile?.specs)
+    ? [...new Set(profile.specs.map((sp) => String(sp?.color || '').trim()).filter(Boolean))]
+    : [];
+  const attrs = Array.isArray(profile?.attributes)
+    ? profile.attributes.filter((a) => a && a.value).map((a) => `${a.name || ''}:${a.value}`)
+    : [];
+  const factBlob = `${title} ${points.join(' ')} ${specColors.join(' ')} ${attrs.join(' ')}`;
+
+  const isTranslucentBlack = /透黑/.test(factBlob);
+  const isTransparent = /透明|高透|清透|冰透|半透|透壳/.test(factBlob) || isTranslucentBlack;
+  const isSoftEdgeHardBack = /软边硬背|硬背/.test(factBlob);
+  const isMatteFrosted = /磨砂|哑光|肤感/.test(factBlob);
+  const isSilicone = /硅胶|液态/.test(factBlob);
+  const isSoftShell = /软壳|软边|全软|tpu/i.test(factBlob);
+  const isFullCoverage = /全包|镜头全包|按键全包/.test(factBlob);
+  const hasMagnetic = /磁吸|magsafe/i.test(factBlob);
+  const colorMatch = factBlob.match(/(勃艮第酒红|勃艮第红|酒红色|酒红|樱桃红|梅子红|透黑|冰川蓝|沙漠金|原色钛|暗夜紫|深空灰|星光白|远峰蓝)/);
+  const colorAnchor = colorMatch ? colorMatch[1] : '';
+
+  const forbiddenTerms = [];
+  if (!isTransparent) forbiddenTerms.push('透明壳', '全透', '半透', '透明背板', '透明手机壳', '不发黄', '叠色');
+  if (!isTranslucentBlack) forbiddenTerms.push('透黑', '透黑壳', '半透黑');
+  if (!isSoftEdgeHardBack) forbiddenTerms.push('软边硬背', '硬背', 'PC硬背');
+  if (!isSilicone) forbiddenTerms.push('硅胶', '硅胶壳', '液态硅胶');
+  if (!isMatteFrosted) forbiddenTerms.push('磨砂壳', '肤感壳');
+
+  return {
+    factBlob,
+    colorAnchor,
+    isTransparent,
+    isTranslucentBlack,
+    isSoftEdgeHardBack,
+    isMatteFrosted,
+    isSilicone,
+    isSoftShell,
+    isFullCoverage,
+    hasMagnetic,
+    forbiddenTerms,
+  };
+}
+
 export function buildUnifiedXhsCopyPromptGuide({ isVideoNote = false } = {}) {
   const carrierDesc = isVideoNote ? '随手拍了一小段上手实拍视频' : '随手拍实况';
   return [
-    `你是小红书真实买家/普通女生，刚给新手机换上壳用了一阵子，${carrierDesc}发一条真实自用分享（像闺蜜唠嗑，不是商家硬广，也不是 300 字说明书）。`,
-    '- **标题**（12~19 字，严格 ≤ 20 字，含 1 个贴合氛围的 emoji）：前 10 字自然带具体机型词 + 色系/痛点词（如 18ProMax / 勃艮第红 / 透明壳不发黄 / 叠色避坑），有口语情绪或互动站队感，严禁“实拍太绝了/闭眼冲/绝绝子/新品10”等廉价广告味；',
+    `你是小红书真实买家/普通女生，刚给新手机换上壳用了一阵子，${carrierDesc}发一条真实自用分享（像闺蜜唠嗑，绝不是商家硬广，也不是 300 字说明书）。`,
+    '- **【最高红线：严禁杜撰商品不存在的属性】**：颜色、材质、款式必须 100% 基于当前商品档案与标签，商品没有「透明/半透/高透」就绝不能写透明壳/不发黄/叠色；没有「透黑」就绝不能写透黑；没有「软边硬背」就绝不能写软边硬背；没有「磁吸」就不能宣称有磁吸！',
+    '- **标题**（12~19 字，严格 ≤ 20 字，含 1 个贴合氛围的 emoji）：前 10 字自然带本品真实机型词 + 真实色系/材质/痛点词，有口语情绪或互动站队感，严禁“实拍太绝了/闭眼冲/绝绝子/新品10”等廉价广告味；',
     '- **正文**（70~180 字，2~3 个短自然段，用 \\n 分行，带 1~2 个自然 emoji），必须包含 3 个高转化元件：',
-    '  1. **痛点/场景切入**：直击真实痛点（怕遮原机色 / 怕酒红透壳叠色发紫 / 怕 17PM 通用壳开孔错位 / 怕发黄留指纹 / 秋冬穿搭 10% 法则）；',
-    '  2. **1 个实拍证据 + 主动说 1 个无伤大雅的真实缺点/边界**（如“硬背会比裸机厚 1mm，纯裸机党慎入”或“这款没有磁吸”或“手汗多顺手擦一下”），用真实缺点打破硬广感、引出买家追问；',
-    '  3. **结尾 1 句高评论率互动钩**：必须是零门槛「二选一站队 / 缺点筛客 / 避坑吐槽 / 贴膜机型互助 / 同款晒机」具体问题，**严禁**写「好看吗？」「显白吗？」「喜欢先收藏备用」等低回复率废话，也严禁机械喊“左下角同款自取”；',
-    '- **hashtags**（严格 8 个精准转化标签，不带 # 号）：按「2 个大流量机型词 + 2 个精准长尾机型壳词 + 2 个色系/痛点搜索词 + 2 个高转化搜货词」配比，严禁活动词（双11/618）或无购买意图泛词（产品图/实拍图/好物分享/实况分享/随手拍）。',
+    '  1. **痛点/场景切入**：紧扣本品真实材质与颜色的买前痛点（如专版开孔不顶膜 / 真实配色穿搭 10% 法则 / 对应材质的真实痛点）；',
+    '  2. **1 个实拍证据 + 主动说 1 个符合本品真实材质的无伤大雅小缺点/边界**（如无磁吸 / 比裸机厚约 1mm / 边缘偶尔需擦灰），用真实缺点打破硬广感、引出买家追问；',
+    '  3. **结尾 1 句基于本品真实属性的高评论率互动钩**：必须是零门槛「二选一站队 / 缺点筛客 / 避坑吐槽 / 贴膜机型互助 / 同款晒机」具体问题，**严禁**写「好看吗？」「显白吗？」「先收藏备用」等低回复率废话，也严禁机械喊“左下角同款自取”；',
+    '- **hashtags**（严格 8 个精准转化标签，不带 # 号）：按「2 个大流量机型词 + 2 个精准长尾机型壳词 + 2 个本品真实色系/材质词 + 2 个高转化搜货词」配比，严禁给非透明壳打透明壳标签、严禁活动词（双11/618）或无购买意图泛词（产品图/实拍图/好物分享/实况分享/随手拍）。',
   ].join('\n');
 }
 
@@ -6777,27 +6825,26 @@ const WEAK_ENDING_RE = /(?:^|\n)\s*(?:你们觉得[^?\n？]{0,16}(?:显白|好�
 const STRONG_COMMENT_HOOK_RE = /(?:[？?]|举手|评论区|帮选|抄作业|晒晒|踩过.{0,4}坑|顶不顶|用得上|选哪个|哪种)/;
 
 /**
- * 0-Token 评论钩子守卫：剥离低回复率泛问（「显白吗」「先收藏备用」），确保正文末尾自带 1 句高评论率具体互动问句。
+ * 0-Token 评论钩子守卫：剥离低回复率泛问（「显白吗」「先收藏备用」），严格基于本品物理事实补齐 1 句高评论率互动问句（绝不杜撰透明/透黑/软边硬背）。
  */
 export function ensureHighReplyCommentHook(body = '', { fallbackHook = '', profile = null } = {}) {
   let text = String(body || '').trim();
   if (!text) return text;
-  // 剥离末尾低效泛问/干瘪收藏句
   text = text.replace(WEAK_ENDING_RE, '').trim();
   const lines = text.split(/\n+/).map((l) => l.trim()).filter(Boolean);
   const lastLine = lines[lines.length - 1] || '';
   if (STRONG_COMMENT_HOOK_RE.test(lastLine)) {
     return lines.join('\n');
   }
-  const profFacts = `${profile?.title || ''} ${(Array.isArray(profile?.sellingPoints) ? profile.sellingPoints.join(' ') : '')}`;
-  const isWine = /勃艮第|酒红|梅子红/.test(profFacts);
-  const hasMagnetic = /磁吸|magsafe/i.test(profFacts);
+  const facts = extractProductFactProfile(profile);
   const defaultHook = String(fallbackHook || '').trim()
-    || (isWine
-      ? '勃艮第红配全透壳还是透黑壳？纠结死了帮选一个👇'
-      : (!hasMagnetic
-        ? '实话实说这款没磁吸，你们平时用得上磁吸吗？'
-        : '你们买透明壳会选软边硬背还是全软壳？'));
+    || (facts.isMatteFrosted
+      ? '你们买手机壳更偏爱磨砂肤感还是亮面壳？帮选一个👇'
+      : (facts.isTransparent && facts.isSoftEdgeHardBack
+        ? '你们买透明壳会选软边硬背还是全软壳？评论区聊聊👇'
+        : (!facts.hasMagnetic
+          ? '实话实说这款没磁吸，你们平时用得上磁吸吗？'
+          : '怕顶全包钢化膜的姐妹把膜型号打评论区，我帮看顶不顶👇')));
   return `${lines.join('\n')}\n${defaultHook}`;
 }
 
@@ -6840,12 +6887,19 @@ export function sanitizeOrderDrivenNoteCopy({
   cleanBody = ensureHighReplyCommentHook(cleanBody, { fallbackHook: commentHook, profile });
 
   const rawPolishedTags = normalizePolishedTags(hashtags || []);
+  const prodFacts = extractProductFactProfile(profile);
   const noiseTagRe = /(?:购物狂欢|双11|双十一|双12|双十二|618|年货节|友好商家|实况分享|实况图|苹果\d+pm实况|日常换壳|日常分享|随手拍|好物分享|手机壳分享|产品图|实拍图|实拍|素材)/i;
   const cleanedTags = [];
   const seenLower = new Set();
   for (const tag of rawPolishedTags) {
     const t = String(tag || '').replace(/^#/, '').trim();
     if (!t || noiseTagRe.test(t)) continue;
+    // 严格商品事实过滤：严禁给非透明/非透黑/非软边硬背/非硅胶商品打错材质或错颜色标签
+    if (!prodFacts.isTransparent && /(?:透明|高透|半透|不发黄)/.test(t)) continue;
+    if (!prodFacts.isTranslucentBlack && /透黑/.test(t)) continue;
+    if (!prodFacts.isSoftEdgeHardBack && /(?:软边硬背|硬背)/.test(t)) continue;
+    if (!prodFacts.isSilicone && /硅胶/.test(t)) continue;
+    if (!prodFacts.isMatteFrosted && /(?:磨砂|哑光|肤感)/.test(t)) continue;
     if (isHardTransparentBack && /^硅胶手机壳$/i.test(t)) continue;
     const key = t.toLowerCase();
     if (seenLower.has(key)) continue;
@@ -6856,8 +6910,11 @@ export function sanitizeOrderDrivenNoteCopy({
     genNum ? `苹果${genNum}手机壳` : '',
     genNum ? `iPhone${genNum}pro手机壳` : '',
     genNum ? `iPhone${genNum}promax手机壳` : '',
-    genNum && isHardTransparentBack ? `iphone${genNum}透明手机壳` : '',
-    /勃艮第|酒红/.test(colorAnchor) ? '勃艮第酒红' : colorAnchor,
+    genNum && prodFacts.isTransparent ? `iphone${genNum}透明手机壳` : '',
+    prodFacts.isMatteFrosted ? '磨砂手机壳' : '',
+    prodFacts.isSoftEdgeHardBack ? '软边硬背' : '',
+    prodFacts.isFullCoverage ? '全包防摔手机壳' : '',
+    /勃艮第|酒红/.test(colorAnchor) ? '勃艮第红' : colorAnchor,
     '高级感手机壳',
     '手机壳推荐高级小众',
     '新机换新壳',
@@ -6952,56 +7009,78 @@ export async function composeOrderDrivenLiveNoteWithLlm({
   ];
   const activeHook = hookAngles[rotationIdx % hookAngles.length];
 
-  // 4 大选题支柱加权轮转（35% 测评避坑 / 30% 颜值穿搭 / 20% 缺点实话与场景情绪 / 15% 节点热点）
-  const pillarSlots = [
-    { name: '测评避坑', guide: '聚焦京东/小红书真实买前痛点（酒红透壳叠色发紫对比 / 18PM专版开孔vs17PM通用壳错位 / 硬背抗黄变 / 全包钢化膜顶不顶膜），给清晰判断结论拉收藏与评论' },
-    { name: '测评避坑', guide: '拆解透明壳常见 2~3 个踩坑点（发黄、留指纹、叠色发闷），点出软边防摔+硬背高透的实际差异' },
-    { name: '颜值穿搭', guide: '用「10% 法则」把手机壳当秋冬配饰（红×灰清冷通勤 / 红×藏青老钱风 / 红×奶白显白），强调让原机颜色透出来才高级' },
-    { name: '缺点实话', guide: '以真实用了一阵子的买家口吻，先夸 1 个最爽体验再主动坦白 1 个无伤大雅小缺点，用反差真实感炸出评论区讨论' },
-    { name: '测评避坑', guide: '针对新机刚到手怕摔又怕遮原色的矛盾，对比实拍透光质感、镜头加高与拆装手感' },
-    { name: '颜值穿搭', guide: '自然光/通勤随手拍氛围，突出不偏色、不发灰、拿在手里显白百搭的随身质感' },
-    { name: '节点热点', guide: '结合跨年/新年/年货节换新壳或送礼场景，自然切入新年第一只红壳/体面随身物' },
-  ];
+  // 严格按当前商品物理事实动态构建 4 大选题支柱 / 顾虑打消 / 真实小缺点 / 5 类高评论率钩子（绝不把透明壳/透黑/软边硬背套到磨砂软壳等不符商品上）
+  const prodFacts = extractProductFactProfile(profile);
+  const isWineColor = /勃艮第|酒红|梅子红/.test(prodFacts.colorAnchor || profFacts);
+
+  const pillarSlots = prodFacts.isTransparent
+    ? [
+      { name: '测评避坑', guide: '聚焦本品真实买前痛点（18PM专版开孔vs17PM通用壳错位 / 透明壳防发黄留指纹 / 贴全包钢化膜顶不顶膜），给清晰判断结论拉收藏与评论' },
+      { name: '测评避坑', guide: `拆解透明壳常见 2~3 个踩坑点（发黄、留指纹、不贴合），点出本品真实材质（${prodFacts.isSoftEdgeHardBack ? '软边硬背' : '透明软边'}）的实际手感差异` },
+      { name: '颜值穿搭', guide: '用「10% 法则」把手机壳当秋冬配饰（灰大衣/藏青/奶白毛衣搭配），强调本品真实色系与透光高级感' },
+      { name: '缺点实话', guide: '以真实用了一阵子的买家口吻，先夸 1 个最爽体验再主动坦白 1 个符合本品实物的无伤大雅小缺点，用反差真实感炸出评论区讨论' },
+      { name: '测评避坑', guide: '针对新机刚到手怕摔又怕遮原色的矛盾，对比实拍透光质感、镜头加高与拆装手感' },
+      { name: '颜值穿搭', guide: '自然光/通勤随手拍氛围，突出不偏色、不发灰、拿在手里显白百搭的随身质感' },
+      { name: '节点热点', guide: '结合跨年/新年/年货节换新壳或送礼场景，自然切入新年换新壳/体面随身物' },
+    ]
+    : [
+      { name: '测评避坑', guide: `聚焦本品真实材质（${prodFacts.isMatteFrosted ? '磨砂哑光肤感' : '全包防摔软壳'}）的买前痛点（18PM专版精准开孔不兼容17PM / 贴全包钢化膜顶不顶膜 / 防滑不沾指纹油腻），严禁胡编透明壳卖点` },
+      { name: '测评避坑', guide: '拆解手机壳常见踩坑点（廉价塑料味、按键生硬难按、镜头没加高磨花），用本品真实上手细节给判断结论' },
+      { name: '颜值穿搭', guide: `用「10% 法则」把本品真实配色（${prodFacts.colorAnchor || '本品色系'}）当秋冬配饰（配灰大衣/藏青/奶白毛衣），突出哑光高级质感与显白氛围` },
+      { name: '缺点实话', guide: '以真实用了一阵子的买家口吻，先夸 1 个最爽体验再主动坦白 1 个符合本品实物的无伤大雅小缺点，用反差真实感炸出评论区讨论' },
+      { name: '测评避坑', guide: '针对新机怕摔又怕壳太厚重的矛盾，实拍展示本品全包防摔、镜头加高与拆装不伤边框的真实手感' },
+      { name: '颜值穿搭', guide: '自然光/通勤随手拍氛围，突出本品真实色泽不俗气、耐看百搭的随身质感' },
+      { name: '节点热点', guide: '结合跨年/新年/年货节换新壳或送礼场景，自然切入新年第一只新壳/体面随身物' },
+    ];
   const activePillar = pillarSlots[rotationIdx % pillarSlots.length];
 
-  // 评论区高频下单顾虑轮转（每篇重点用大白话实拍证据打消 1 个真痛点）
+  // 评论区高频下单顾虑轮转（100% 绑定本品真实材质，不杜撰透明/硬背）
   const objectionAngles = [
-    '背板全透不叠色、不偏紫也不发雾，原机颜色清清楚楚透出来',
+    prodFacts.isTransparent
+      ? '背板清透不发雾、不遮挡原机质感'
+      : (prodFacts.isMatteFrosted
+        ? '磨砂哑光肤感不沾指纹不油腻，手汗党握着也清爽防滑'
+        : '质感细腻耐看、久拿不打滑不油腻'),
     '软边有弹性好拆装不伤边框，贴全包钢化膜也不顶膜',
-    '18 Pro Max 专版精准开孔，镜头框加高全包、相机按键不顶手',
-    '硬质高透背板抗黄变，指纹油腻顺手一擦就干净',
+    '18 Pro Max 专版精准开孔，镜头框加高全包、侧边按键好按不顶手',
+    prodFacts.isSoftEdgeHardBack
+      ? '软边防摔配硬背抗黄变，指纹印顺手一擦就干净'
+      : '全包防摔边角缓冲踏实，日常随手放包放桌不慌刮花',
   ];
   const activeObjection = objectionAngles[rotationIdx % objectionAngles.length];
 
-  // 真实无伤大雅小缺点信任锚（破除硬广味、激发准买家在评论区追问）
+  // 真实无伤大雅小缺点信任锚（100% 绑定本品真实属性）
   const honestFlawPool = [
     !hasMagnetic ? '实话实说这款没有磁吸，更适合平时不用磁吸支架/充电宝的人' : '',
-    /硬背|透明|高透/.test(profFacts) ? '实话实说硬背会比裸机厚约 1mm，极致裸机党可能会介意' : '',
-    /透明|高透/.test(profFacts) ? '透明背板手汗多的时候还是会沾点印子，好在一擦就掉' : '',
+    prodFacts.isSoftEdgeHardBack ? '实话实说硬背会比裸机厚约 1mm，极致裸机党可能会介意' : '实话实说全包防护会比裸机厚约 1mm，极致裸机党可能会介意',
+    prodFacts.isTransparent ? '透明背板手汗多的时候还是会沾点印子，好在一擦就掉' : '',
     '边缘戴久了缝隙还是会进点小灰，我一般一周拆下来擦一次',
   ].filter(Boolean);
   const activeHonestFlaw = honestFlawPool[rotationIdx % honestFlawPool.length];
 
-  // 5 类高评论率 → 高出单率互动钩子矩阵（替换低效的「显白吗/好看吗」）
-  const isWineColor = /勃艮第|酒红|梅子红/.test(profFacts);
+  // 5 类高评论率 → 高出单率互动钩子矩阵（100% 严守本品事实，非透明/非透黑商品绝不提全透/透黑！）
   const commentHookAngles = [
     {
       name: '二选一站队钩',
-      sample: isWineColor
-        ? '勃艮第红配全透壳还是透黑壳？纠结死了帮选一个👇'
-        : '你们买透明壳更爱全透款还是透黑款？帮选一个👇',
+      sample: prodFacts.isTransparent && prodFacts.isTranslucentBlack
+        ? '你们更偏爱全透还是透黑款？纠结死了帮选一个👇'
+        : (prodFacts.isMatteFrosted
+          ? '你们买手机壳更偏爱磨砂肤感还是亮面壳？帮选一个👇'
+          : (prodFacts.isTransparent && prodFacts.isSoftEdgeHardBack
+            ? '你们买透明壳会选软边硬背还是全软壳？帮选一个👇'
+            : '你们换新机壳更看重全包防摔还是极致轻薄？帮选一个👇')),
     },
     {
       name: '缺点筛客钩',
       sample: !hasMagnetic
         ? '实话实说这款没磁吸、比裸机厚1mm，你们平时用得上磁吸吗？'
-        : '实话实说硬背会比裸机厚1mm，你们更在意轻薄还是防摔？',
+        : '实话实说全包防护会比裸机厚1mm，你们更在意轻薄还是防摔？',
     },
     {
       name: '避坑吐槽钩',
-      sample: isWineColor
-        ? '买过酒红透壳结果叠色发紫的举手🙋，你们买透明壳踩过啥坑？'
-        : '买过用俩月就发黄透明壳的举手🙋，你们挑壳最怕踩啥坑？',
+      sample: prodFacts.isTransparent
+        ? '买过用俩月就发黄或沾指纹透明壳的举手🙋，你们挑壳最怕踩啥坑？'
+        : '买过按键生硬、沾满指纹或顶钢化膜手机壳的举手🙋，你们挑壳最怕踩啥坑？',
     },
     {
       name: '贴膜机型互助钩',
@@ -7037,7 +7116,10 @@ export async function composeOrderDrivenLiveNoteWithLlm({
   const physicalFactLines = [
     caseSpec?.summary ? `实物外观规格：${caseSpec.summary}` : '',
     isOpaqueSoftFrame ? '边框与镜头外框是哑光不透明软边材质，严禁写成“边框透光 / 酒红边透出来 / 边边是透的”等违背实物的描述。' : '',
-    colorAnchor ? `主打同色系搭配（${colorAnchor}），严禁凭空杜撰“浅色机身/白色原机”等与实物图不符的机身颜色。` : '',
+    colorAnchor ? `主打真实色系（${colorAnchor}），严禁凭空杜撰商品标签里没有的颜色（如浅色机身/白色原机/未标透黑时的透黑）。` : '',
+    prodFacts.forbiddenTerms.length > 0
+      ? `【反杜撰硬锁】本商品档案与标签中**不包含**以下材质/款式/颜色，标题、正文、话题标签均**严禁出现**：${prodFacts.forbiddenTerms.join('、')}！`
+      : '',
     (isVideoNote || pickCap <= 1)
       ? (isVideoNote
         ? '本篇是 15 秒竖版实拍主图视频笔记（多角度镜头展示），严禁写“往后翻 / 后面几张 / 拍了几张实况放后面”等图文翻页词！'
@@ -7082,7 +7164,7 @@ export async function composeOrderDrivenLiveNoteWithLlm({
     '  - 标题严格 ≤ 20 字（建议 12~19 字，含 1 个 emoji），前 10 字尽量含核心搜推词，必须避开「近 7 天已用标题」的开头和套路；',
     titleAnchorRule,
     '  - 正文 70~180 字，用 \\n 分 2~3 短段，含 1 个证据 + 1 个真实小缺点 + 末尾 1 句高回复率互动提问；' + (isCart ? '保持真实自用分享感，靠评论区讨论与左下角商品卡自然承接转化。' : '保持纯净自用分享感，不写导购词。'),
-    '  - 话题标签严格输出 8 个精准转化标签（不带 # 号），按「2 个大流量机型词（如 苹果18手机壳 / iPhone18pro手机壳）+ 2 个精准长尾机型壳词（如 iPhone18promax手机壳 / iphone18透明手机壳）+ 2 个色系/痛点词（如 勃艮第红 / 透明壳不发黄 / 软边硬背）+ 2 个高转化搜货词（如 手机壳推荐高级小众 / 手机壳避坑 / 防摔手机壳）」配比；严禁输出过时活动词（购物狂欢/双11）或零购买意图词（实况分享/日常换壳/随手拍/好物分享），严禁同义机型词堆砌重复。',
+    `  - 话题标签严格输出 8 个精准转化标签（不带 # 号），按「2 个大流量机型词（如 苹果18手机壳 / iPhone18pro手机壳）+ 2 个精准长尾机型壳词（如 iPhone18promax手机壳）+ 2 个本品真实色系/材质词（${prodFacts.isTransparent ? '如 勃艮第红 / 透明手机壳' : '如 勃艮第红 / 磨砂手机壳 / 全包防摔'}）+ 2 个高转化搜货词（如 手机壳推荐高级小众 / 手机壳避坑 / 防摔手机壳）」配比；严禁给非透明/非软边硬背/非透黑商品打错标签，严禁输出过时活动词（购物狂欢/双11）或零购买意图词（实况分享/日常换壳/随手拍/好物分享）。`,
     isVideoNote
       ? ''
       : ('第二步：根据你刚写好的文案，从「本品可用原创素材清单」中挑选最匹配的 1~' + pickCap + ' 张，并按顺序排布（第 1 张做封面定点击，后续做细节/氛围承接）。\n  - 只能从清单里提供的 id 中挑选，必须优先选「本品实况图」做 P1 封面；若本品实况图不足 3 张，可搭配「本品实拍细节图」做 P2~P4 细节承接补齐 3~4 张，严禁编造不存在的 id。'),

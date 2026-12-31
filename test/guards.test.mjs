@@ -273,4 +273,18 @@ test('小红书笔记文案守卫：自动剥离低效泛问并补齐高评论�
   });
   assert.equal(res2.body.includes('显白吗'), false, `低效泛问应被剥离: ${res2.body}`);
   assert.equal(res2.body.includes('没磁吸'), true, `应替换为指定高评论率钩子: ${res2.body}`);
+
+  // 3) 商品事实反杜撰锁：磨砂全包软壳（无透明、无透黑、无软边硬背）绝不输出透明/透黑/软边硬背钩子与标签
+  const matteProfile = {
+    title: '勃艮第红手机壳适用苹果18promax高级感女款磨砂全包',
+    sellingPoints: ['苹果18ProMax', '勃艮第红', '磨砂全包', '软壳', '硅胶', '肤感'],
+  };
+  const res3 = sanitizeOrderDrivenNoteCopy({
+    title: '18pm勃艮第红磨砂壳实拍✨',
+    body: '磨砂哑光肤感不沾指纹，全包防摔很安心。',
+    hashtags: ['苹果18手机壳', 'iphone18透明手机壳', '透明壳不发黄', '软边硬背', '透黑', '勃艮第红'],
+    profile: matteProfile,
+  });
+  assert.equal(/透明|透黑|软边硬背/.test(res3.body), false, `磨砂软壳补齐的钩子严禁杜撰透明/透黑/软边硬背: ${res3.body}`);
+  assert.equal(res3.hashtags.some((t) => /透明|不发黄|软边硬背|透黑/.test(t)), false, `磨砂软壳标签严禁含透明/软边硬背/透黑: ${res3.hashtags.join(',')}`);
 });
