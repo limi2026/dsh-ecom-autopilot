@@ -8,7 +8,7 @@
 const HALF_LIFE_DAYS = 30;
 const HALF_LIFE_MS = HALF_LIFE_DAYS * 86400000;
 const VALID_SCOPES = new Set(['copy', 'live_gen', 'assemble']);
-const VALID_AXES = new Set(['cover', 'title_hook', 'objection', 'visual_lock', 'copy_style']);
+const VALID_AXES = new Set(['cover', 'title_hook', 'objection', 'comment_hook', 'topic_pillar', 'visual_lock', 'copy_style']);
 const VALID_LOCKS = new Set(['none', 'pin', 'ban']);
 
 function nowIso() {
@@ -266,6 +266,10 @@ export function settleFactorsFromRaceMetrics(rawFactors = [], {
 
   for (const r of noteMetrics) {
     const reach = Number(r.exposure || 0) > 0 ? Number(r.exposure) : Number(r.browse || 0);
+    const browse = Number(r.browse || 0);
+    const comments = Number(r.comments || 0);
+    const saves = Number(r.saves || 0);
+    const commentRate = browse > 0 ? round2((comments / browse) * 100) : 0;
     const ctr = Number(r.ctr || 0);
     const orders = Number(r.orders || 0);
     const gmv = Number(r.gmv || 0);
@@ -281,15 +285,21 @@ export function settleFactorsFromRaceMetrics(rawFactors = [], {
     if (orders > 0 && (baseGpm <= 0 || gpm >= baseGpm)) {
       outcome = 'win';
       reason = `出单 ${orders} · GPM ¥${gpm.toFixed(1)}`;
+    } else if (comments >= 2 || (browse >= 20 && commentRate >= 2.0)) {
+      outcome = 'win';
+      reason = `评论 ${comments}（评论率 ${commentRate.toFixed(1)}% · CES ${ces}）`;
     } else if (ctr > 0 && ctr >= baseCtr * 1.15) {
       outcome = 'win';
       reason = `CTR ${ctr.toFixed(1)}% 高于基准 ${baseCtr.toFixed(1)}%` + (ces > 0 ? ` · CES ${ces}` : '');
-    } else if (ces >= 8 && (cesRate >= baseCesRate * 1.2 || Number(r.comments || 0) >= 2)) {
+    } else if (ces >= 8 && cesRate >= baseCesRate * 1.2) {
       outcome = 'win';
       reason = `CES ${ces}（互动率 ${cesRate.toFixed(1)}% 高于基准）`;
     } else if (ctr > 0 && ctr <= baseCtr * 0.7 && (reach >= 30 || daysOnline >= 2)) {
       outcome = 'loss';
       reason = `CTR ${ctr.toFixed(1)}% 低于基准 ${baseCtr.toFixed(1)}%`;
+    } else if (orders === 0 && browse >= 30 && comments === 0 && saves === 0 && daysOnline >= 2) {
+      outcome = 'loss';
+      reason = `阅读 ${browse} 但 0 评论 0 收藏`;
     } else if (orders === 0 && daysOnline >= 3 && reach >= 50 && ces <= 1) {
       outcome = 'loss';
       reason = `T+${daysOnline} 触达 ${reach} 但 CES 仅 ${ces}`;
@@ -370,6 +380,41 @@ export function settleFactorsFromRaceMetrics(rawFactors = [], {
         gpm,
         ces,
         raceId: `${raceKey}:obj`,
+        reason,
+        nowMs,
+      });
+    }
+    if (note?.factorMeta?.commentHook) {
+      const hookOutcome = comments >= 1 && (browse === 0 || commentRate >= 1.5)
+        ? 'win'
+        : (browse >= 25 && comments === 0 && daysOnline >= 2 ? 'loss' : outcome);
+      factors = recordFactorSignal(factors, {
+        scope: 'copy',
+        axis: 'comment_hook',
+        label: `评论钩子·${note.factorMeta.commentHook}`,
+        directive: `结尾互动优先用「${note.factorMeta.commentHook}」`,
+        outcome: hookOutcome,
+        weight: orders > 0 ? 1.6 : (comments >= 1 ? 1.4 : 1.0),
+        ctr,
+        gpm,
+        ces,
+        raceId: `${r.id}:${hookOutcome}:cmt`,
+        reason: comments >= 1 ? `评论 ${comments}（评论率 ${commentRate.toFixed(1)}%）` : reason,
+        nowMs,
+      });
+    }
+    if (note?.factorMeta?.topicPillar) {
+      factors = recordFactorSignal(factors, {
+        scope: 'copy',
+        axis: 'topic_pillar',
+        label: `选题支柱·${note.factorMeta.topicPillar}`,
+        directive: `选题优先倾斜「${note.factorMeta.topicPillar}」方向`,
+        outcome,
+        weight: orders > 0 ? 1.5 : (comments >= 1 ? 1.2 : 0.9),
+        ctr,
+        gpm,
+        ces,
+        raceId: `${raceKey}:pillar`,
         reason,
         nowMs,
       });

@@ -249,3 +249,28 @@ test('商品标题生成严禁出现未选中的材质工艺标签', async () =>
   assert.equal(/软壳/.test(stripped), true, `已选「软壳」应保留: ${stripped}`);
   assert.equal(/镜头加高/.test(stripped), true, `已选「镜头加高」应保留: ${stripped}`);
 });
+
+test('小红书笔记文案守卫：自动剥离低效泛问并补齐高评论率互动钩子', async () => {
+  const { sanitizeOrderDrivenNoteCopy } = await import('../core/drafting.mjs');
+  const profile = { title: '勃艮第红手机壳适用苹果18promax软边硬背透明壳', sellingPoints: ['勃艮第红', '软边硬背'] };
+
+  // 1) 纯陈述句无互动结尾 -> 自动补高评论率钩子
+  const res1 = sanitizeOrderDrivenNoteCopy({
+    title: '18pm勃艮第红壳实拍✨',
+    body: '透亮背板配哑光酒红边，简约不单调。\n套上轻薄好握，不顶钢化膜。',
+    hashtags: ['苹果18手机壳'],
+    profile,
+  });
+  assert.equal(/勃艮第红配全透壳还是透黑壳|帮选|举手|评论区|？/.test(res1.body.split('\n').pop()), true, `应自动补高评论率钩子: ${res1.body}`);
+
+  // 2) 低效泛问「你们觉得这个配色显白吗？」 -> 剥离并替换为具体二选一钩子
+  const res2 = sanitizeOrderDrivenNoteCopy({
+    title: '18pm酒红透壳质感绝了❤️',
+    body: '原机勃艮第红清清楚楚透出来。\n你们觉得这个配色显白吗？',
+    hashtags: ['苹果18手机壳'],
+    profile,
+    commentHook: '实话实说这款没磁吸，你们平时用得上磁吸吗？',
+  });
+  assert.equal(res2.body.includes('显白吗'), false, `低效泛问应被剥离: ${res2.body}`);
+  assert.equal(res2.body.includes('没磁吸'), true, `应替换为指定高评论率钩子: ${res2.body}`);
+});

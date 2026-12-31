@@ -127,3 +127,21 @@ test('prompt factors: CES score (likes*1 + saves*1 + comments*4 + shares*4) sett
   const hookFac = factors.find((f) => f.label === '标题钩子·数字反直觉买点钩');
   assert.ok(hookFac && hookFac.wins > 0 && hookFac.avgCes === 17);
 });
+
+test('prompt factors: commentHook & topicPillar settle by comment rate (high comment wins, high browse 0 comment loses)', () => {
+  const graphicNotes = [
+    { id: 'n_cmt_win', baseProfileId: 'p1', factorMeta: { commentHook: '二选一站队钩', topicPillar: '测评避坑' } },
+    { id: 'n_cmt_loss', baseProfileId: 'p1', factorMeta: { commentHook: '同款晒机钩', topicPillar: '颜值穿搭' } },
+  ];
+  const raceMetrics = [
+    { id: 'r_cmt_win', contentType: 'note', noteId: 'n_cmt_win', exposure: 260, browse: 30, ctr: 11.5, likes: 1, saves: 0, comments: 2, shares: 0, orders: 0, gmv: 0, daysOnline: 1, metricsSyncedAt: '2026-12-31T04:00:00Z' },
+    { id: 'r_cmt_loss', contentType: 'note', noteId: 'n_cmt_loss', exposure: 400, browse: 40, ctr: 10.0, likes: 0, saves: 0, comments: 0, shares: 0, orders: 0, gmv: 0, daysOnline: 2, metricsSyncedAt: '2026-12-31T04:00:00Z' },
+  ];
+  const factors = settleFactorsFromRaceMetrics([], { raceMetrics, graphicNotes, profiles: [] });
+  const winHook = factors.find((f) => f.axis === 'comment_hook' && f.label === '评论钩子·二选一站队钩');
+  const lossHook = factors.find((f) => f.axis === 'comment_hook' && f.label === '评论钩子·同款晒机钩');
+  const winPillar = factors.find((f) => f.axis === 'topic_pillar' && f.label === '选题支柱·测评避坑');
+  assert.ok(winHook && winHook.wins >= 1.4 && winHook.losses === 0);
+  assert.ok(lossHook && lossHook.losses > 0 && lossHook.wins === 0);
+  assert.ok(winPillar && winPillar.wins > 0);
+});

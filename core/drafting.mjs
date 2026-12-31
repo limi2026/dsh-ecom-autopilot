@@ -6763,16 +6763,47 @@ export async function evaluateCaseCoverWithLlm({
 export function buildUnifiedXhsCopyPromptGuide({ isVideoNote = false } = {}) {
   const carrierDesc = isVideoNote ? '随手拍了一小段上手实拍视频' : '随手拍实况';
   return [
-    `你是小红书真实买家/普通女生，刚给新手机换上壳觉得好看，${carrierDesc}发一条简短真实分享（不是写 150 字小作文，更不是商家导购）。`,
-    '- **标题**（12~19 字，严格 ≤ 20 字，含 1 个贴合氛围的 emoji）：自然带具体机型词 + 色系词，有口语情绪和画面感，严禁“实拍太绝了/闭眼冲/绝绝子/新品10”等廉价广告味；',
-    '- **正文**（严格 25~65 字，1~2 个短自然段，用 \\n 分行，带 1~2 个自然 emoji）：1 句心动颜值 + 1 句顺口打消下单顾虑（不发雾/好拆装不伤边框/镜头加高防刮/轻薄不硌手 四选一），像发闺蜜群的一两句大实话；严禁写 100+ 字长篇小作文、散文比喻、说明书腔、贬义语病（膈应/恶心/廉价/翻车）或机械喊“左下角同款自取”；',
-    '- **hashtags**（严格 8 个精准转化标签，不带 # 号）：按「2 个大流量机型词 + 2 个精准长尾机型壳词 + 2 个色系风格词 + 2 个高转化搜货词」配比，严禁活动词（双11/618）或无购买意图泛词（产品图/实拍图/好物分享/实况分享/随手拍）。',
+    `你是小红书真实买家/普通女生，刚给新手机换上壳用了一阵子，${carrierDesc}发一条真实自用分享（像闺蜜唠嗑，不是商家硬广，也不是 300 字说明书）。`,
+    '- **标题**（12~19 字，严格 ≤ 20 字，含 1 个贴合氛围的 emoji）：前 10 字自然带具体机型词 + 色系/痛点词（如 18ProMax / 勃艮第红 / 透明壳不发黄 / 叠色避坑），有口语情绪或互动站队感，严禁“实拍太绝了/闭眼冲/绝绝子/新品10”等廉价广告味；',
+    '- **正文**（70~180 字，2~3 个短自然段，用 \\n 分行，带 1~2 个自然 emoji），必须包含 3 个高转化元件：',
+    '  1. **痛点/场景切入**：直击真实痛点（怕遮原机色 / 怕酒红透壳叠色发紫 / 怕 17PM 通用壳开孔错位 / 怕发黄留指纹 / 秋冬穿搭 10% 法则）；',
+    '  2. **1 个实拍证据 + 主动说 1 个无伤大雅的真实缺点/边界**（如“硬背会比裸机厚 1mm，纯裸机党慎入”或“这款没有磁吸”或“手汗多顺手擦一下”），用真实缺点打破硬广感、引出买家追问；',
+    '  3. **结尾 1 句高评论率互动钩**：必须是零门槛「二选一站队 / 缺点筛客 / 避坑吐槽 / 贴膜机型互助 / 同款晒机」具体问题，**严禁**写「好看吗？」「显白吗？」「喜欢先收藏备用」等低回复率废话，也严禁机械喊“左下角同款自取”；',
+    '- **hashtags**（严格 8 个精准转化标签，不带 # 号）：按「2 个大流量机型词 + 2 个精准长尾机型壳词 + 2 个色系/痛点搜索词 + 2 个高转化搜货词」配比，严禁活动词（双11/618）或无购买意图泛词（产品图/实拍图/好物分享/实况分享/随手拍）。',
   ].join('\n');
+}
+
+const WEAK_ENDING_RE = /(?:^|\n)\s*(?:你们觉得[^?\n？]{0,16}(?:显白|好看|美)吗[？?]?|觉得[^?\n？]{0,12}(?:显白|好看)吗[？?]?|(?:纠结|喜欢)[^。\n！!]{0,18}(?:先收藏|收藏备用)[^。\n！!]*[。！!✨❤️🥹🫶]*)\s*$/g;
+const STRONG_COMMENT_HOOK_RE = /(?:[？?]|举手|评论区|帮选|抄作业|晒晒|踩过.{0,4}坑|顶不顶|用得上|选哪个|哪种)/;
+
+/**
+ * 0-Token 评论钩子守卫：剥离低回复率泛问（「显白吗」「先收藏备用」），确保正文末尾自带 1 句高评论率具体互动问句。
+ */
+export function ensureHighReplyCommentHook(body = '', { fallbackHook = '', profile = null } = {}) {
+  let text = String(body || '').trim();
+  if (!text) return text;
+  // 剥离末尾低效泛问/干瘪收藏句
+  text = text.replace(WEAK_ENDING_RE, '').trim();
+  const lines = text.split(/\n+/).map((l) => l.trim()).filter(Boolean);
+  const lastLine = lines[lines.length - 1] || '';
+  if (STRONG_COMMENT_HOOK_RE.test(lastLine)) {
+    return lines.join('\n');
+  }
+  const profFacts = `${profile?.title || ''} ${(Array.isArray(profile?.sellingPoints) ? profile.sellingPoints.join(' ') : '')}`;
+  const isWine = /勃艮第|酒红|梅子红/.test(profFacts);
+  const hasMagnetic = /磁吸|magsafe/i.test(profFacts);
+  const defaultHook = String(fallbackHook || '').trim()
+    || (isWine
+      ? '勃艮第红配全透壳还是透黑壳？纠结死了帮选一个👇'
+      : (!hasMagnetic
+        ? '实话实说这款没磁吸，你们平时用得上磁吸吗？'
+        : '你们买透明壳会选软边硬背还是全软壳？'));
+  return `${lines.join('\n')}\n${defaultHook}`;
 }
 
 /**
  * 统一小红书笔记文案后置守卫（0-Token）：
- * 纠偏语病与违禁词、截断标题 ≤20 字、过滤垃圾/错材质标签并补齐 8 格高转化标签、单视觉载体剥离“往后翻”。
+ * 纠偏语病与违禁词、截断标题 ≤20 字、过滤垃圾/错材质标签并补齐 8 格高转化标签、单视觉载体剥离“往后翻”、强制保留高评论率互动钩。
  */
 export function sanitizeOrderDrivenNoteCopy({
   title = '',
@@ -6780,6 +6811,7 @@ export function sanitizeOrderDrivenNoteCopy({
   hashtags = [],
   profile = null,
   isSingleVisual = false,
+  commentHook = '',
 } = {}) {
   const profFullTitle = String(profile?.title || profile?.shortTitle || '').trim();
   const profPoints = Array.isArray(profile?.sellingPoints) ? profile.sellingPoints.filter(Boolean).slice(0, 6) : [];
@@ -6805,6 +6837,7 @@ export function sanitizeOrderDrivenNoteCopy({
       .replace(/[，,、\s]*(?:想看细节[^，。！？\n]*往后[^，。！？\n]*|往后面?翻[^，。！？\n]*|已经拍了[^，。！？\n]*放后面[^，。！？\n]*)[。！!]?/g, '')
       .trim();
   }
+  cleanBody = ensureHighReplyCommentHook(cleanBody, { fallbackHook: commentHook, profile });
 
   const rawPolishedTags = normalizePolishedTags(hashtags || []);
   const noiseTagRe = /(?:购物狂欢|双11|双十一|双12|双十二|618|年货节|友好商家|实况分享|实况图|苹果\d+pm实况|日常换壳|日常分享|随手拍|好物分享|手机壳分享|产品图|实拍图|实拍|素材)/i;
@@ -6919,23 +6952,67 @@ export async function composeOrderDrivenLiveNoteWithLlm({
   ];
   const activeHook = hookAngles[rotationIdx % hookAngles.length];
 
-  // 评论区高频下单顾虑轮转（每篇只自然顺口打消 1 个顾虑，提高商卡点击与下单转化）
+  // 4 大选题支柱加权轮转（35% 测评避坑 / 30% 颜值穿搭 / 20% 缺点实话与场景情绪 / 15% 节点热点）
+  const pillarSlots = [
+    { name: '测评避坑', guide: '聚焦京东/小红书真实买前痛点（酒红透壳叠色发紫对比 / 18PM专版开孔vs17PM通用壳错位 / 硬背抗黄变 / 全包钢化膜顶不顶膜），给清晰判断结论拉收藏与评论' },
+    { name: '测评避坑', guide: '拆解透明壳常见 2~3 个踩坑点（发黄、留指纹、叠色发闷），点出软边防摔+硬背高透的实际差异' },
+    { name: '颜值穿搭', guide: '用「10% 法则」把手机壳当秋冬配饰（红×灰清冷通勤 / 红×藏青老钱风 / 红×奶白显白），强调让原机颜色透出来才高级' },
+    { name: '缺点实话', guide: '以真实用了一阵子的买家口吻，先夸 1 个最爽体验再主动坦白 1 个无伤大雅小缺点，用反差真实感炸出评论区讨论' },
+    { name: '测评避坑', guide: '针对新机刚到手怕摔又怕遮原色的矛盾，对比实拍透光质感、镜头加高与拆装手感' },
+    { name: '颜值穿搭', guide: '自然光/通勤随手拍氛围，突出不偏色、不发灰、拿在手里显白百搭的随身质感' },
+    { name: '节点热点', guide: '结合跨年/新年/年货节换新壳或送礼场景，自然切入新年第一只红壳/体面随身物' },
+  ];
+  const activePillar = pillarSlots[rotationIdx % pillarSlots.length];
+
+  // 评论区高频下单顾虑轮转（每篇重点用大白话实拍证据打消 1 个真痛点）
   const objectionAngles = [
-    '高清透背完全不泛白、不发雾，原机颜色清清楚楚还原',
-    '软边有弹性，好拆装不顶膜、完全不伤手机边框',
-    '镜头框专门加高全包，随手放桌面不怕刮花镜头',
-    '上手轻薄贴手不厚重、不硌手，久拿也不累',
+    '背板全透不叠色、不偏紫也不发雾，原机颜色清清楚楚透出来',
+    '软边有弹性好拆装不伤边框，贴全包钢化膜也不顶膜',
+    '18 Pro Max 专版精准开孔，镜头框加高全包、相机按键不顶手',
+    '硬质高透背板抗黄变，指纹油腻顺手一擦就干净',
   ];
   const activeObjection = objectionAngles[rotationIdx % objectionAngles.length];
 
-  // 零门槛轻互动收尾（小红书 CES 评论权重 = 4×点赞，结尾顺口抛半句低门槛提问拉高二轮推流）
-  const lightCtaAngles = [
-    '你们更偏爱这个色还是透黑款呀？',
-    '同机型姐妹平时都爱用透明壳还是全包壳？',
-    '纠结换壳的姐妹可以先收藏备用✨',
-    '你们觉得这个配色显白吗？',
+  // 真实无伤大雅小缺点信任锚（破除硬广味、激发准买家在评论区追问）
+  const honestFlawPool = [
+    !hasMagnetic ? '实话实说这款没有磁吸，更适合平时不用磁吸支架/充电宝的人' : '',
+    /硬背|透明|高透/.test(profFacts) ? '实话实说硬背会比裸机厚约 1mm，极致裸机党可能会介意' : '',
+    /透明|高透/.test(profFacts) ? '透明背板手汗多的时候还是会沾点印子，好在一擦就掉' : '',
+    '边缘戴久了缝隙还是会进点小灰，我一般一周拆下来擦一次',
+  ].filter(Boolean);
+  const activeHonestFlaw = honestFlawPool[rotationIdx % honestFlawPool.length];
+
+  // 5 类高评论率 → 高出单率互动钩子矩阵（替换低效的「显白吗/好看吗」）
+  const isWineColor = /勃艮第|酒红|梅子红/.test(profFacts);
+  const commentHookAngles = [
+    {
+      name: '二选一站队钩',
+      sample: isWineColor
+        ? '勃艮第红配全透壳还是透黑壳？纠结死了帮选一个👇'
+        : '你们买透明壳更爱全透款还是透黑款？帮选一个👇',
+    },
+    {
+      name: '缺点筛客钩',
+      sample: !hasMagnetic
+        ? '实话实说这款没磁吸、比裸机厚1mm，你们平时用得上磁吸吗？'
+        : '实话实说硬背会比裸机厚1mm，你们更在意轻薄还是防摔？',
+    },
+    {
+      name: '避坑吐槽钩',
+      sample: isWineColor
+        ? '买过酒红透壳结果叠色发紫的举手🙋，你们买透明壳踩过啥坑？'
+        : '买过用俩月就发黄透明壳的举手🙋，你们挑壳最怕踩啥坑？',
+    },
+    {
+      name: '贴膜机型互助钩',
+      sample: '怕顶全包钢化膜的姐妹把膜型号打评论区，我帮看顶不顶👇',
+    },
+    {
+      name: '同款晒机钩',
+      sample: `已经拿到${pickedModelAnchor || '新机'}的姐妹，评论区晒晒你们都在用啥壳！`,
+    },
   ];
-  const activeLightCta = lightCtaAngles[rotationIdx % lightCtaAngles.length];
+  const activeCommentHook = commentHookAngles[rotationIdx % commentHookAngles.length];
 
   // 封面-标题-正文一致性硬锁（小红书五问自检：封面承诺的，内容第一句必须对上）
   const safeCoverRole = String(coverRole || '').trim();
@@ -6991,34 +7068,34 @@ export async function composeOrderDrivenLiveNoteWithLlm({
 
   const systemPrompt = [
     isVideoNote
-      ? '你是小红书真实买家/普通女生，刚给新手机换上壳觉得好看，随手拍了一小段上手实拍视频发一条简短真实分享（不是写 150 字小作文，更不是商家导购）。'
-      : '你是小红书真实买家/普通女生，刚给新手机换上壳觉得好看，随手拍实况发一条简短真实分享（不是写 150 字小作文，更不是商家导购）。',
-    '【小红书高转化真实调性铁律（必须严格遵守）】',
-    '1. 极简短句、真情流露、纯口语化：正文严格控制在 25~65 字（1~2 个短自然段，用 \\n 分行），像随手发朋友圈/闺蜜群的一两句大实话；严禁写 100+ 字长篇小作文、散文比喻、说明书腔或生硬导购腔（严禁写“像把红酒倒进玻璃杯”“边缘泛着暗光”“超出预期”“强烈安利”）。',
+      ? '你是小红书真实买家/普通女生，刚给新手机换上壳用了一阵子，随手拍了一小段上手实拍视频发真实分享（像闺蜜唠嗑，绝不是商家硬广）。'
+      : '你是小红书真实买家/普通女生，刚给新手机换上壳用了一阵子，随手拍实况发真实分享（像闺蜜唠嗑，绝不是商家硬广）。',
+    '【小红书高评论率→高出单率真实调性铁律（必须严格遵守）】',
+    `1. 本篇选题支柱【${activePillar.name}】：${activePillar.guide}。正文控制在 70~180 字（2~3 个短自然段，用 \\n 分行），纯口语大白话；严禁说明书腔、散文比喻或廉价导购腔（严禁写“像把红酒倒进玻璃杯”“超出预期”“强烈安利”“闭眼冲”）。`,
     `2. 自然点缀 emoji：标题带 1 个贴合氛围的 emoji（本篇优先选 ${freshEmojiCandidates.slice(0, 4).join('/')}），正文穿插 1~2 个自然 emoji；${overusedEmojis.length ? `近几篇已高频用过 ${overusedEmojis.join(' ')}，本篇标题严禁再以它们结尾！` : ''}`,
-    '3. 严禁反话/贬义语病：绝对禁止出现“膈应、恶心、丑、廉价、糊弄、翻车”等贬义词或错用词！',
-    `4. 1 句心动颜值 + 1 句打消下单顾虑 + 半句零门槛轻互动：正文用大白话顺口带过本篇重点安心点——「${activeObjection}」，结尾可自然顺口带半句低门槛互动（参考：「${activeLightCta}」拉高评论 CES 权重），总字数仍严控 25~65 字。`,
+    '3. 严禁反话/贬义语病与绝对化词：禁止出现“膈应、恶心、丑、廉价、糊弄、翻车、永久不发黄、100%防摔”等词！',
+    `4. 正文三件套（缺一不可）：\n   - ① 痛点/证据：用大白话顺口讲清本篇核心实拍证据——「${activeObjection}」；\n   - ② 真实小缺点（信任锚）：主动说 1 句无伤大雅的真实缺点或边界（参考：「${activeHonestFlaw}」），让用户觉得你是真买家而非广告号；\n   - ③ 结尾高评论率互动钩（【${activeCommentHook.name}】）：最后一行必须放 1 句具体、零门槛可回复的问题（参考：「${activeCommentHook.sample}」），**严禁**写“好看吗/显白吗/喜欢点收藏”这类没人回复的废话！`,
     coverConsistencyRule,
     overusedPhrases.length ? `5. 去复读硬约束：近期已高频出现「${overusedPhrases.join('、')}」，本篇标题和正文一律禁止复用这些词！` : '5. 严禁照抄参考案例原句，绝不机械每篇结尾喊“左下角同款自取”。',
     '【工作顺序铁律（Copy-First）】',
-    `第一步：原创 1 篇高转化小红书${isVideoNote ? '主图视频笔记' : '实况图文'}（精准高点击标题 + 25~65 字极简正文 + 精准 8 格转化话题）：`,
-    '  - 标题严格 ≤ 20 字（建议 12~19 字，含 1 个 emoji），有口语情绪和画面感，必须避开「近 7 天已用标题」的开头和套路；',
+    `第一步：原创 1 篇高评论转化小红书${isVideoNote ? '主图视频笔记' : '实况图文'}（精准高点击标题 + 70~180 字真实互动正文 + 精准 8 格转化话题）：`,
+    '  - 标题严格 ≤ 20 字（建议 12~19 字，含 1 个 emoji），前 10 字尽量含核心搜推词，必须避开「近 7 天已用标题」的开头和套路；',
     titleAnchorRule,
-    '  - 正文 25~65 字，用 \\n 分 1~2 短段，带 1~2 个自然 emoji；' + (isCart ? '保持真实自用分享感，顺口打消一个真实下单顾虑，靠左下角商品卡自然承接转化。' : '保持纯净自用分享感，不写导购词。'),
-    '  - 话题标签严格输出 8 个精准转化标签（不带 # 号），按「2 个大流量机型词（如 苹果18手机壳 / iPhone18pro手机壳）+ 2 个精准长尾机型壳词（如 iPhone18promax手机壳 / iphone18透明手机壳）+ 2 个色系风格词（如 勃艮第酒红 / 高级感手机壳）+ 2 个高转化搜货词（如 手机壳推荐高级小众 / 新机换新壳 / 防摔手机壳）」配比；严禁输出过时活动词（购物狂欢/双11）或零购买意图词（实况分享/日常换壳/随手拍），严禁同义机型词堆砌重复。',
+    '  - 正文 70~180 字，用 \\n 分 2~3 短段，含 1 个证据 + 1 个真实小缺点 + 末尾 1 句高回复率互动提问；' + (isCart ? '保持真实自用分享感，靠评论区讨论与左下角商品卡自然承接转化。' : '保持纯净自用分享感，不写导购词。'),
+    '  - 话题标签严格输出 8 个精准转化标签（不带 # 号），按「2 个大流量机型词（如 苹果18手机壳 / iPhone18pro手机壳）+ 2 个精准长尾机型壳词（如 iPhone18promax手机壳 / iphone18透明手机壳）+ 2 个色系/痛点词（如 勃艮第红 / 透明壳不发黄 / 软边硬背）+ 2 个高转化搜货词（如 手机壳推荐高级小众 / 手机壳避坑 / 防摔手机壳）」配比；严禁输出过时活动词（购物狂欢/双11）或零购买意图词（实况分享/日常换壳/随手拍/好物分享），严禁同义机型词堆砌重复。',
     isVideoNote
       ? ''
       : ('第二步：根据你刚写好的文案，从「本品可用原创素材清单」中挑选最匹配的 1~' + pickCap + ' 张，并按顺序排布（第 1 张做封面定点击，后续做细节/氛围承接）。\n  - 只能从清单里提供的 id 中挑选，必须优先选「本品实况图」做 P1 封面；若本品实况图不足 3 张，可搭配「本品实拍细节图」做 P2~P4 细节承接补齐 3~4 张，严禁编造不存在的 id。'),
     '【硬红线】',
-    '1. 严禁违禁词（第一、最、顶级、绝对、100%、根治、全网最低等）。',
-    hasMagnetic ? '' : '2. 商品无磁吸功能，严禁提及磁吸/MagSafe。',
+    '1. 严禁违禁词（第一、最、顶级、绝对、100%、根治、全网最低、永久不发黄等）。',
+    hasMagnetic ? '' : '2. 商品无磁吸功能，除在真实缺点里坦诚说明“无磁吸”外，严禁暗示具备磁吸/MagSafe 功能。',
     negativeKeywords.length ? `3. 避开零曝光避坑词：${negativeKeywords.slice(0, 10).join('、')}` : '',
     complianceRedlines.length ? `4. 遵守合规红线：${complianceRedlines.slice(0, 6).join('；')}` : '',
     (factorSlice && factorSlice.promptBlock) ? factorSlice.promptBlock : '',
     '只输出严格合法的 JSON 对象，不要 markdown 代码块，不要任何多余解释：',
     isVideoNote
-      ? '{"title":"...","body":"第一句...\\n第二句...","hashtags":["标签1","标签2","标签3","标签4","标签5","标签6","标签7","标签8"]}'
-      : '{"title":"...","body":"第一句...\\n第二句...","hashtags":["标签1","标签2","标签3","标签4","标签5","标签6","标签7","标签8"],"selectedAssetIds":["med_..."],"selectionReason":"简述为何这样配图"}',
+      ? '{"title":"...","body":"第一段痛点与证据...\\n第二段真实小缺点...\\n结尾具体互动提问？","hashtags":["标签1","标签2","标签3","标签4","标签5","标签6","标签7","标签8"]}'
+      : '{"title":"...","body":"第一段痛点与证据...\\n第二段真实小缺点...\\n结尾具体互动提问？","hashtags":["标签1","标签2","标签3","标签4","标签5","标签6","标签7","标签8"],"selectedAssetIds":["med_..."],"selectionReason":"简述为何这样配图"}',
   ].filter(Boolean).join('\n');
 
   const userPrompt = [
@@ -7032,8 +7109,8 @@ export async function composeOrderDrivenLiveNoteWithLlm({
     recentTitles.length ? `【近 7 天已用标题（务必避重、换新角度）】\n- ${recentTitles.slice(0, 10).join('\n- ')}` : '',
     (!isVideoNote && assetLines.length > 0) ? `【本品可用原创素材清单（按文案意图从中精选 1~${pickCap} 张，第 1 张作封面）】\n${assetLines.join('\n')}` : '',
     isVideoNote
-      ? '请创作极简高转化主图视频笔记文案（正文 25~65 字，含 1 句下单顾虑解答 + 8 个精准转化标签），直接输出 JSON：'
-      : '请先创作极简高转化爆款文案（正文 25~65 字，含 1 句下单顾虑解答 + 8 个精准转化标签），再按文案挑选最匹配的素材 id 顺序，直接输出 JSON：',
+      ? `请按【${activePillar.name}】方向创作高评论转化主图视频笔记（正文 70~180 字，含 1 个实拍证据 + 1 个真实小缺点 + 末尾【${activeCommentHook.name}】具体互动提问 + 8 个精准标签），直接输出 JSON：`
+      : `请按【${activePillar.name}】方向先创作高评论转化文案（正文 70~180 字，含 1 个实拍证据 + 1 个真实小缺点 + 末尾【${activeCommentHook.name}】具体互动提问 + 8 个精准标签），再按文案挑选最匹配的素材 id 顺序，直接输出 JSON：`,
   ].filter(Boolean).join('\n\n');
 
   const { provider, model } = parsePolishModelKey(modelKey);
@@ -7076,6 +7153,7 @@ export async function composeOrderDrivenLiveNoteWithLlm({
     hashtags: parsed.hashtags || [],
     profile,
     isSingleVisual: isVideoNote || effectivePickIds.length <= 1,
+    commentHook: activeCommentHook.sample,
   });
   const { title, body, hashtags } = sanitized;
   if (!title || !body) {
@@ -7094,6 +7172,8 @@ export async function composeOrderDrivenLiveNoteWithLlm({
     factorMeta: {
       titleHook: activeHook.name,
       objection: activeObjection,
+      commentHook: activeCommentHook.name,
+      topicPillar: activePillar.name,
     },
   };
 }
